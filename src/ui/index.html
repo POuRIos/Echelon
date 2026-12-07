@@ -1,0 +1,1390 @@
+<!doctype html>
+<html lang="fa" dir="rtl" data-theme="dark" data-appearance="liquid_glass">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>MasqueLantern Studio v1.0.0</title>
+<link rel="icon" href="/favicon.ico">
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<div id="lgWallpaper" class="lg-wallpaper" aria-hidden="true"></div>
+<div id="lgBackdrop" class="lg-backdrop" aria-hidden="true"></div>
+<canvas id="spatial3dCanvas" class="spatial-3d-canvas" aria-hidden="true"></canvas>
+<div class="lg-grain" aria-hidden="true"></div>
+<svg id="lgSvgFilters" class="lg-svg-defs" aria-hidden="true" width="0" height="0">
+  <defs>
+    <filter id="lg-panel-refract" x="-4%" y="-4%" width="108%" height="108%" color-interpolation-filters="sRGB">
+      <feImage id="lgPanelMapImg" result="panelMap" preserveAspectRatio="none" />
+      <feDisplacementMap in="SourceGraphic" in2="panelMap" scale="10" xChannelSelector="R" yChannelSelector="G" />
+    </filter>
+    <filter id="lg-pill-refract" x="-8%" y="-8%" width="116%" height="116%" color-interpolation-filters="sRGB">
+      <feImage id="lgPillMapImg" result="pillMap" preserveAspectRatio="none" />
+      <feDisplacementMap in="SourceGraphic" in2="pillMap" scale="16" xChannelSelector="R" yChannelSelector="G" />
+    </filter>
+    <filter id="lg-lens-refract" x="-8%" y="-8%" width="116%" height="116%" color-interpolation-filters="sRGB">
+      <feImage id="lgLensMapImg" result="lensMap" preserveAspectRatio="none" />
+      <feDisplacementMap in="SourceGraphic" in2="lensMap" scale="14" xChannelSelector="R" yChannelSelector="G" />
+    </filter>
+  </defs>
+</svg>
+<div id="lgCursorLens" class="lg-cursor-lens" aria-hidden="true">
+  <div class="lg-lens-ring"></div>
+  <div class="lg-lens-rim"></div>
+  <div class="lg-lens-spec"></div>
+</div>
+<div class="app-shell">
+  <!-- Navigation Rail -->
+  <aside class="nav-rail" aria-label="Main navigation">
+    <div class="brand-box">
+      <div class="brand-logo ico3d ico3d-brand" aria-hidden="true">
+        <img src="/logo.png" alt="MasqueLantern Studio" class="brand-logo-img">
+      </div>
+      <div class="brand-text">
+        <div class="brand-title">MasqueLantern <span class="ver-pill">v1.0.0</span></div>
+        <div class="brand-sub" data-i18n="appSub">کلاینت VPN و استودیو ترکیب</div>
+      </div>
+    </div>
+
+    <nav class="nav-items">
+      <div class="nav-group-lbl" data-i18n="navGrpVpn">اتصال زنده</div>
+      <button class="nav-btn active" data-tab="vpn" type="button">
+        <span class="nav-ico ico3d ico3d-vpn" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none"><path d="M12 2.5v9" stroke="#fff" stroke-width="2.2" stroke-linecap="round"/><path d="M7.2 5.6a7.5 7.5 0 109.6 0" stroke="#fff" stroke-width="2" stroke-linecap="round"/></svg>
+        </span>
+        <span class="nav-lbl" data-i18n="navVpn">اتصال مستقیم VPN</span>
+        <kbd>Ctrl+1</kbd>
+      </button>
+      <div class="nav-group-lbl" data-i18n="navGrpStudio">استودیو</div>
+      <button class="nav-btn" data-tab="mixed" type="button">
+        <span class="nav-ico ico3d ico3d-mixed" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none"><path d="M13.5 2.5L5.5 13h6l-1 8.5 8-10.5h-6l1-8.5z" fill="#fff" fill-opacity=".92" stroke="#dbeafe" stroke-width="1.2" stroke-linejoin="round"/></svg>
+        </span>
+        <span class="nav-lbl" data-i18n="navMixed">استودیو ترکیبی</span>
+        <kbd>Ctrl+2</kbd>
+      </button>
+      <button class="nav-btn" data-tab="identities" type="button">
+        <span class="nav-ico ico3d ico3d-identities" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none"><circle cx="9.5" cy="8.5" r="3.4" fill="#fff" fill-opacity=".95"/><path d="M3.5 19c.4-3 2.8-4.8 6-4.8s5.6 1.8 6 4.8" stroke="#fff" stroke-width="1.9" stroke-linecap="round"/><circle cx="16.8" cy="9.5" r="2.5" fill="#fbcfe8"/><path d="M16.2 14.5c2.2.3 3.9 1.7 4.3 4" stroke="#fbcfe8" stroke-width="1.7" stroke-linecap="round"/></svg>
+        </span>
+        <span class="nav-lbl" data-i18n="navIdentities">هویت‌ها و کاربران</span>
+        <kbd>Ctrl+3</kbd>
+      </button>
+      <div class="nav-group-lbl" data-i18n="navGrpProto">پروتکل و شبکه</div>
+      <button class="nav-btn" data-tab="masque" type="button">
+        <span class="nav-ico ico3d ico3d-masque" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none"><path d="M12 3l7.5 3v5.5c0 4.7-3.2 8.4-7.5 9.8-4.3-1.4-7.5-5.1-7.5-9.8V6L12 3z" fill="#fff" fill-opacity=".25" stroke="#fff" stroke-width="1.7" stroke-linejoin="round"/><path d="M9.2 12.2l2 2 3.8-4" stroke="#fff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </span>
+        <span class="nav-lbl" data-i18n="navMasque">ساخت MASQUE</span>
+        <kbd>Ctrl+4</kbd>
+      </button>
+      <button class="nav-btn" data-tab="lantern" type="button">
+        <span class="nav-ico ico3d ico3d-lantern" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none"><path d="M9 4h6M8 7h8l1.6 4.2c.3.8.3 1.8 0 2.6L16 18H8l-1.6-4.2a4 4 0 010-2.6L8 7z" fill="#fff" fill-opacity=".28" stroke="#fff" stroke-width="1.6" stroke-linejoin="round"/><circle cx="12" cy="12.5" r="2.2" fill="#fff"/><path d="M9 20h6" stroke="#fff" stroke-width="1.7" stroke-linecap="round"/></svg>
+        </span>
+        <span class="nav-lbl" data-i18n="navLantern">سرورهای Lantern</span>
+        <kbd>Ctrl+5</kbd>
+      </button>
+      <button class="nav-btn" data-tab="builder" type="button">
+        <span class="nav-ico ico3d ico3d-builder" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none"><path d="M14.5 3.5c3.2 0 5.5 1.8 6 6-3.2 1.8-6.4 5-8.2 8.2-4.2-.5-6-2.8-6-6 3.2-1.8 6.4-5 8.2-8.2z" fill="#fff" fill-opacity=".9" stroke="#d1fae5" stroke-width="1.2" stroke-linejoin="round"/><circle cx="14.5" cy="9.5" r="1.7" fill="#059669"/><path d="M5 19l3-3" stroke="#fff" stroke-width="1.9" stroke-linecap="round"/></svg>
+        </span>
+        <span class="nav-lbl" data-i18n="navBuilder">سازنده Hysteria/TUIC</span>
+        <kbd>Ctrl+6</kbd>
+      </button>
+      <button class="nav-btn" data-tab="latency" type="button">
+        <span class="nav-ico ico3d ico3d-latency" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="8.2" stroke="#fff" stroke-opacity=".45" stroke-width="1.5"/><circle cx="12" cy="12" r="4.6" stroke="#fff" stroke-opacity=".8" stroke-width="1.5"/><path d="M12 12l5.2-5.2" stroke="#fff" stroke-width="1.9" stroke-linecap="round"/><circle cx="12" cy="12" r="1.8" fill="#fff"/></svg>
+        </span>
+        <span class="nav-lbl" data-i18n="navLatency">تست پینگ و اسکنر</span>
+        <kbd>Ctrl+7</kbd>
+      </button>
+      <div class="nav-group-lbl" data-i18n="navGrpSys">سیستم</div>
+      <button class="nav-btn" data-tab="settings" type="button">
+        <span class="nav-ico ico3d ico3d-settings" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none"><path d="M12 8.6a3.4 3.4 0 100 6.8 3.4 3.4 0 000-6.8z" fill="#fff" fill-opacity=".9"/><path d="M19.4 13.5a7.5 7.5 0 000-3l1.6-1.2-1.5-2.6-1.9.7a7.6 7.6 0 00-2.6-1.5l-.3-2h-3l-.3 2a7.6 7.6 0 00-2.6 1.5l-1.9-.7-1.5 2.6 1.6 1.2a7.5 7.5 0 000 3l-1.6 1.2 1.5 2.6 1.9-.7a7.6 7.6 0 002.6 1.5l.3 2h3l.3-2a7.6 7.6 0 002.6-1.5l1.9.7 1.5-2.6-1.6-1.2z" stroke="#fff" stroke-width="1.4" stroke-linejoin="round"/></svg>
+        </span>
+        <span class="nav-lbl" data-i18n="navSettings">تنظیمات و لاگ</span>
+        <kbd>Ctrl+8</kbd>
+      </button>
+    </nav>
+
+    <div class="nav-footer">
+      <div class="status-pill" id="globalStatus">
+        <span class="dot ok"></span>
+        <span id="globalStatusText">آماده</span>
+        <span class="dpapi-pill" id="dpapiBadge" hidden title="Windows DPAPI Encrypted At Rest">🔒 DPAPI</span>
+      </div>
+      <div class="rail-actions">
+        <button class="icon-btn" id="cmdPaletteBtn" type="button" title="Command Palette (Ctrl+K)">⌘</button>
+        <button class="icon-btn" id="appearanceToggleBtn" type="button" title="Liquid Glass / Static">💧</button>
+        <button class="icon-btn" id="themeToggleBtn" type="button" title="Cycle Theme (Dark / AMOLED / Light)">◐</button>
+        <button class="icon-btn" id="langToggleBtn" type="button" title="Switch Language">EN</button>
+      </div>
+    </div>
+  </aside>
+
+  <!-- Main Workspace -->
+  <main class="workspace">
+    <!-- TAB 1: BUILT-IN NATIVE VPN CLIENT -->
+    <section class="tab-view active" id="tab-vpn">
+      <header class="view-head">
+        <div>
+          <h1 data-i18n="vpnTitle">کلاینت داخلی VPN (System Proxy / TUN / Chain)</h1>
+          <p class="muted" data-i18n="vpnDesc">اجرای مستقیم تمام پروتکل‌ها (MASQUE، Lantern، Hysteria2، VLESS، TUIC، Psiphon) با تونل سراسری و زنجیره دودانه</p>
+        </div>
+        <div class="head-actions">
+          <span class="badge" id="vpnAdminBadge">Standard User</span>
+          <span class="badge" id="vpnWintunBadge">wintun.dll: Checking…</span>
+          <button class="btn sm" id="vpnElevateBtn" type="button" hidden>🛡️ اجرای با دسترسی ادمین (TUN)</button>
+        </div>
+      </header>
+
+      <div class="vpn-hero-card card">
+        <div class="vpn-orb-stage">
+          <button class="vpn-orb" id="vpnPowerOrb" data-state="disconnected" type="button" aria-label="Connect or Disconnect VPN">
+            <span class="vpn-orb-ring r1"></span>
+            <span class="vpn-orb-ring r2"></span>
+            <span class="vpn-orb-core">
+              <img src="/logo.png" alt="" class="vpn-orb-logo">
+              <span class="vpn-orb-label" id="vpnOrbLabel">اتصال</span>
+            </span>
+          </button>
+          <div class="vpn-orb-meta">
+            <div class="vpn-state-pill" id="vpnStateBadge">قطع است · Disconnected</div>
+            <div class="vpn-active-srv mono ltr" id="vpnActiveServerLbl">Select a server or press Connect</div>
+            <div class="vpn-chain-pill mono ltr" id="vpnActiveChainLbl" hidden></div>
+          </div>
+        </div>
+
+        <div class="vpn-controls-col">
+          <div class="field">
+            <label data-i18n="vpnModeLbl">حالت تونل ویندوز</label>
+            <div class="seg-tabs" id="vpnModeSeg">
+              <button type="button" class="active" data-vmode="system_proxy">🌐 System Proxy</button>
+              <button type="button" data-vmode="tun">🛡️ TUN Mode (کل سیستم)</button>
+              <button type="button" data-vmode="local_only">🔌 Local Port Only</button>
+            </div>
+          </div>
+          <div class="field" style="margin-top:10px">
+            <label data-i18n="vpnRouteLbl">مسیریابی زنده</label>
+            <div class="seg-tabs" id="vpnRouteSeg">
+              <button type="button" class="active" data-vroute="rule">🧭 Rule (هوشمند)</button>
+              <button type="button" data-vroute="global">🌍 Global (همه ترافیک)</button>
+              <button type="button" data-vroute="direct">⚡ Direct (مستقیم)</button>
+            </div>
+          </div>
+          <div class="grid2" style="margin-top:10px">
+            <div class="field">
+              <label for="vpnMixedPort">Local Mixed Port</label>
+              <input type="number" id="vpnMixedPort" class="mono ltr" value="17890" min="1024" max="65535">
+            </div>
+            <div class="field" style="justify-content:flex-end">
+              <label class="chk"><input type="checkbox" id="vpnAllowLan"><span>Allow LAN Sharing</span></label>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="vpn-telemetry-grid">
+        <div class="kpi-card kpi-cyan">
+          <div class="kpi-head"><span class="kpi-lbl">⬇️ دانلود زنده</span></div>
+          <strong class="kpi-val mono ltr" id="vpnDownRate">0 B/s</strong>
+          <span class="muted small mono ltr" id="vpnDownTotal">Total: 0 B</span>
+        </div>
+        <div class="kpi-card kpi-blue">
+          <div class="kpi-head"><span class="kpi-lbl">⬆️ آپلود زنده</span></div>
+          <strong class="kpi-val mono ltr" id="vpnUpRate">0 B/s</strong>
+          <span class="muted small mono ltr" id="vpnUpTotal">Total: 0 B</span>
+        </div>
+        <div class="kpi-card kpi-emerald">
+          <div class="kpi-head"><span class="kpi-lbl">⚡ پینگ واقعی</span></div>
+          <strong class="kpi-val mono ltr" id="vpnPingVal">— ms</strong>
+          <span class="muted small" id="vpnProtoVal">—</span>
+        </div>
+        <div class="kpi-card kpi-amber">
+          <div class="kpi-head"><span class="kpi-lbl">🌍 IP خروجی</span></div>
+          <strong class="kpi-val mono ltr" id="vpnExitIpVal">—</strong>
+          <span class="muted small mono ltr" id="vpnWarpVal">WARP: —</span>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-head"><span class="kpi-lbl">⏱️ زمان اتصال</span></div>
+          <strong class="kpi-val mono ltr" id="vpnUptimeVal">00:00:00</strong>
+          <span class="muted small mono ltr" id="vpnPortBadge">Port: 17890</span>
+        </div>
+      </div>
+
+      <div class="grid2">
+        <div class="card">
+          <div class="card-head-row">
+            <h2>🔗 زنجیره دوحالته (Chain VPN · Hop 1 → Hop 2)</h2>
+            <label class="chk"><input type="checkbox" id="vpnChainEnabled"><span>فعال‌سازی Chain VPN</span></label>
+          </div>
+          <div class="grid2" style="margin-top:8px">
+            <div class="field">
+              <label for="vpnChainFront">Hop 1 (سرور ورود / Front)</label>
+              <select id="vpnChainFront" class="ltr"></select>
+            </div>
+            <div class="field">
+              <label for="vpnChainExit">Hop 2 (سرور خروج / Exit)</label>
+              <select id="vpnChainExit" class="ltr"></select>
+            </div>
+          </div>
+          <p class="muted small" style="margin-top:8px">ترافیک ابتدا از سرور ورود (مثلاً MASQUE یا کلودفلر) عبور کرده و سپس از داخل تونل به سرور خروج منتقل می‌شود.</p>
+        </div>
+
+        <div class="card">
+          <div class="card-head-row">
+            <h2>🛰️ انتخاب سریع سرور</h2>
+            <input type="search" id="vpnServerSearch" class="small-input" placeholder="جستجوی سرور یا پروتکل…">
+          </div>
+          <div class="field" style="margin-top:8px">
+            <select id="vpnServerSelect" class="ltr"></select>
+          </div>
+          <div id="vpnServerGrid" class="vpn-server-grid" style="margin-top:10px"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head-row">
+          <h2>📜 لاگ زنده هسته VPN</h2>
+          <button class="btn sm" id="vpnRefreshLogsBtn" type="button">↻ بروزرسانی لاگ</button>
+        </div>
+        <pre id="vpnLogsBox" class="vpn-logs-box mono ltr">VPN engine idle.</pre>
+      </div>
+    </section>
+
+    <!-- TAB 2: MIXED STUDIO -->
+    <section class="tab-view" id="tab-mixed">
+      <header class="view-head">
+        <div>
+          <h1 data-i18n="mixedTitle">استودیو ترکیبی MASQUE + Lantern</h1>
+          <p class="muted" data-i18n="mixedDesc">ترکیب هم‌زمان کلیدهای WARP MASQUE، سرورهای زنده Lantern و نودهای شخصی با زنجیره دوحالته و خروجی معتبر</p>
+        </div>
+        <div class="head-actions">
+          <button class="btn" id="autoOptimizeBtn" type="button">
+            <span>🧠</span><span data-i18n="autoOptimize">بهینه‌سازی خودکار ISP</span>
+          </button>
+          <button class="btn" id="mixedQuickSetupBtn" type="button">
+            <span>✨</span><span data-i18n="quickSetup">آماده‌سازی خودکار (کلید + Lantern)</span>
+          </button>
+          <button class="btn primary" id="mixedGenBtn" type="button">
+            <span>⚡</span><span data-i18n="generateMixed">ساخت کانفیگ ترکیبی</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- Workspace Profiles Bar -->
+      <div class="profile-bar">
+        <span class="muted small" data-i18n="profilesLbl">پروفایل کاری:</span>
+        <select id="profileSelect" style="max-width:240px">
+          <option value="">— Default Workspace —</option>
+        </select>
+        <button class="btn sm" id="profileSaveBtn" type="button">💾 <span data-i18n="profileSave">ذخیره پروفایل</span></button>
+        <button class="btn sm" id="profileCopySubBtn" type="button">🔗 <span data-i18n="profileSub">لینک ساب پروفایل</span></button>
+        <button class="btn sm" id="profileDeleteBtn" type="button">🗑️</button>
+      </div>
+
+      <!-- 5 One-Click Pro Presets -->
+      <div class="preset-bar">
+        <span class="muted small" data-i18n="presetsLbl">پریست‌های سریع:</span>
+        <button class="chip-btn" data-preset="iran_anti" type="button">🇮🇷 <span data-i18n="presetIran">ضد فیلترینگ ایران</span></button>
+        <button class="chip-btn" data-preset="google_ag" type="button">🚀 <span data-i18n="presetGoogleAg">گوگل و Antigravity</span></button>
+        <button class="chip-btn" data-preset="gaming" type="button">🎮 <span data-i18n="presetGaming">گیمینگ کم‌پینگ (H3-L4)</span></button>
+        <button class="chip-btn" data-preset="mobile" type="button">📱 <span data-i18n="presetMobile">موبایل یونیورسال</span></button>
+        <button class="chip-btn" data-preset="privacy" type="button">🛡️ <span data-i18n="presetPrivacy">حریم خصوصی (Double-Hop)</span></button>
+      </div>
+
+      <!-- Unified Animated Topology Canvas -->
+      <div class="topology-hero" id="topologyBanner">
+        <div class="topo-pills ltr" id="topoPillsRow">
+          <div class="topo-node"><span>💻</span><strong data-i18n="topoDevice">Device</strong></div>
+          <div class="topo-arrow">━━▶</div>
+          <div class="topo-node accent" id="topoHop1"><span>🎭</span><strong>MASQUE Entry</strong></div>
+          <div class="topo-arrow" id="topoArrow2">━━▶</div>
+          <div class="topo-node violet" id="topoHop2"><span>🏮</span><strong>Lantern Exit</strong></div>
+          <div class="topo-arrow">━━▶</div>
+          <div class="topo-node ok"><span>🌐</span><strong>Internet</strong></div>
+        </div>
+        <div id="topoSvgWrap" class="topo-svg ltr"></div>
+        <div class="topo-telemetry ltr" id="topoTelemetry">
+          <span class="tele-pill" id="teleSni">SNI: consumer-masque.cloudflareclient.com</span>
+          <span class="tele-pill" id="telePort">Port: random</span>
+          <span class="tele-pill" id="teleMode">H2 (TCP/TLS)</span>
+          <span class="tele-pill ok" id="teleStealth">Stealth AdBlock</span>
+        </div>
+      </div>
+
+      <div class="kpi-strip">
+        <div class="kpi-card kpi-blue">
+          <div class="kpi-head"><span class="kpi-ico ico3d ico3d-masque" aria-hidden="true">🔑</span><span class="kpi-lbl" data-i18n="kpiMasque">کلید فعال MASQUE</span></div>
+          <strong class="kpi-val" id="kpiMasqueVal">—</strong>
+        </div>
+        <div class="kpi-card kpi-amber">
+          <div class="kpi-head"><span class="kpi-ico ico3d ico3d-lantern" aria-hidden="true">🏮</span><span class="kpi-lbl" data-i18n="kpiLantern">سرورهای Lantern</span></div>
+          <strong class="kpi-val" id="kpiLanternVal">0</strong>
+        </div>
+        <div class="kpi-card kpi-emerald">
+          <div class="kpi-head"><span class="kpi-ico ico3d ico3d-builder" aria-hidden="true">🧩</span><span class="kpi-lbl" data-i18n="kpiCustom">نودهای شخصی</span></div>
+          <strong class="kpi-val" id="kpiCustomVal">0</strong>
+        </div>
+        <div class="kpi-card kpi-cyan">
+          <div class="kpi-head"><span class="kpi-ico ico3d ico3d-latency" aria-hidden="true">📌</span><span class="kpi-lbl" data-i18n="kpiPinned">IPهای پین‌شده</span></div>
+          <strong class="kpi-val" id="kpiPinnedVal">Auto</strong>
+        </div>
+      </div>
+
+      <div class="grid2">
+        <div class="card">
+          <h2 data-i18n="mixSources">منابع و زنجیره‌سازی (Chaining)</h2>
+          <div class="check-row">
+            <label class="chk"><input type="checkbox" id="mixIncMasque" checked><span data-i18n="incMasque">شامل نودهای WARP MASQUE</span></label>
+            <label class="chk"><input type="checkbox" id="mixIncLantern" checked><span data-i18n="incLantern">شامل سرورهای زنده Lantern</span></label>
+            <label class="chk"><input type="checkbox" id="mixIncCustom" checked><span data-i18n="incCustom">شامل نودهای شخصی</span></label>
+            <label class="chk"><input type="checkbox" id="mixAdBlock" checked><span data-i18n="incAdBlock">مسدودسازی تبلیغات (AdBlock)</span></label>
+            <label class="chk"><input type="checkbox" id="mixBlockQuic"><span data-i18n="incBlockQuic">مسدودسازی QUIC (UDP 443)</span></label>
+          </div>
+          <div class="grid2" style="margin-top:12px">
+            <div class="field">
+              <label for="mixChainMode" data-i18n="chainModeLbl">حالت زنجیره (Double-Hop)</label>
+              <select id="mixChainMode">
+                <option value="masque_to_lantern" selected data-i18n="chainM2L">MASQUE → Lantern (ورود با MASQUE، خروج با Lantern)</option>
+                <option value="lantern_to_masque" data-i18n="chainL2M">Lantern → MASQUE (ورود با Lantern، خروج با MASQUE)</option>
+                <option value="both" data-i18n="chainBoth">هر دو زنجیره + استخر ترکیبی</option>
+                <option value="none" data-i18n="chainNone">فقط استخر ترکیبی (بدون زنجیره)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="mixRoutingMode" data-i18n="routingModeLbl">حالت مسیریابی</label>
+              <select id="mixRoutingMode">
+                <option value="bypass_local" selected data-i18n="routeBypass">عبور مستقیم سایت‌های داخلی (Bypass)</option>
+                <option value="global" data-i18n="routeGlobal">همه ترافیک از پروکسی (Global)</option>
+              </select>
+            </div>
+          </div>
+          <div class="field" style="margin-top:12px">
+            <label for="mixFormat" data-i18n="outFormatLbl">فرمت خروجی</label>
+            <select id="mixFormat">
+              <option value="clash" selected>Clash / Mihomo YAML (کامل + گروه‌های هوشمند)</option>
+              <option value="singbox">Hiddify JSON (با MASQUE + Hysteria2)</option>
+              <option value="singbox_std">sing-box Standard JSON (v1.12+ / NekoBox / Karing)</option>
+              <option value="xray_pc">Xray PC JSON (v2rayN / Throne / OneXray)</option>
+              <option value="xray_mobile">Xray Mobile JSON (v2rayNG / Happ / Streisand)</option>
+              <option value="links_std_b64">v2rayN / v2rayNG / Happ (Standard Base64)</option>
+              <option value="links">Mixed Share Links (لینک‌های خام)</option>
+              <option value="links_b64">Base64 Subscription (ساب کامل + MahsaNG)</option>
+            </select>
+          </div>
+
+          <div class="white-sni-panel" style="margin-top:12px">
+            <div class="card-head-row" style="margin-bottom:6px">
+              <strong class="small">🛡️ SNI و پورت‌های سفید کلودفلر (فیلترنشده)</strong>
+              <button class="btn sm primary" id="scanSniPortsBtn" type="button">🔍 اسکن SNI و پورت سفید (ISP)</button>
+            </div>
+            <div class="preset-bar" id="mixWhiteSniChips">
+              <span class="muted small">SNI:</span>
+              <button class="chip-btn" data-wsni="auto:whitelist" type="button">✨ چرخش سفید</button>
+              <button class="chip-btn" data-wsni="auto:iran_white" type="button">🇮🇷 سفید ایران</button>
+              <button class="chip-btn" data-wsni="consumer-masque.cloudflareclient.com" type="button">MASQUE رسمی</button>
+              <button class="chip-btn" data-wsni="varzesh3.com" type="button">varzesh3.com</button>
+              <button class="chip-btn" data-wsni="digikala.com" type="button">digikala.com</button>
+              <button class="chip-btn" data-wsni="shaparak.ir" type="button">shaparak.ir</button>
+              <button class="chip-btn" data-wsni="aparat.com" type="button">aparat.com</button>
+              <button class="chip-btn" data-wsni="www.deepseek.com" type="button">deepseek.com</button>
+              <button class="chip-btn" data-wsni="www.nvidia.com" type="button">nvidia.com</button>
+            </div>
+            <div class="preset-bar" id="mixWhitePortChips" style="margin-top:6px">
+              <span class="muted small">پورت سفید:</span>
+              <button class="chip-btn" data-wport="white" type="button">🛡️ پورت‌های سفید (443/8443/4443)</button>
+              <button class="chip-btn" data-wport="443" type="button">443</button>
+              <button class="chip-btn" data-wport="8443" type="button">8443</button>
+              <button class="chip-btn" data-wport="4443" type="button">4443</button>
+              <button class="chip-btn" data-wport="8095" type="button">8095</button>
+              <button class="chip-btn" data-wport="random" type="button">همه پورت‌ها</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2 data-i18n="mixSubCard">اشتراک‌گذاری سریع و QR کد</h2>
+          <p class="muted small" data-i18n="mixSubHint">این لینک را در کلاینت اضافه کنید تا همیشه آخرین ترکیب MASQUE + Lantern را دریافت کند.</p>
+          <div class="preset-bar" id="mixSubFmtBar" style="margin-bottom:8px">
+            <button class="chip-btn active" data-subfmt="auto" type="button">🤖 Auto-Detect</button>
+            <button class="chip-btn" data-subfmt="clash" type="button">Clash / Mihomo</button>
+            <button class="chip-btn" data-subfmt="singbox" type="button">Hiddify</button>
+            <button class="chip-btn" data-subfmt="singbox_std" type="button">sing-box Std</button>
+            <button class="chip-btn" data-subfmt="links_std_b64" type="button">v2rayNG / Happ</button>
+            <button class="chip-btn" data-subfmt="links_b64" type="button">MahsaNG</button>
+            <button class="chip-btn" data-subfmt="xray_pc" type="button">Xray PC</button>
+          </div>
+          <div id="mixCompatStrip" class="compat-strip" hidden></div>
+          <div class="copy-row">
+            <input type="text" id="mixSubUrl" class="mono ltr" readonly>
+            <button class="btn" id="mixSubCopyBtn" type="button" data-i18n="copy">کپی</button>
+            <button class="btn" id="mixVerifySubBtn" type="button">🧪 <span data-i18n="verifySub">تست زنده ساب</span></button>
+          </div>
+          <div class="row" id="mixLanBar" style="margin-top:6px; justify-content:space-between">
+            <span class="badge warn" id="mixLanReachPill">PC Only (127.0.0.1)</span>
+            <button class="btn sm" id="mixEnableLanBtn" type="button" hidden>📡 <span data-i18n="enableLanBtn">فعال‌سازی LAN برای گوشی</span></button>
+          </div>
+          <div class="qr-box-wrap">
+            <div id="mixQrBox" class="qr-box"></div>
+            <div class="qr-meta">
+              <div class="row">
+                <span class="badge" id="mixValidBadge">Ready</span>
+                <span class="badge" id="mixScoreBadge">—/100</span>
+                <span class="badge mono" id="mixHashBadge" hidden>#00000000</span>
+                <span class="badge warn" id="mixWarnBadge" hidden>0 warnings</span>
+              </div>
+              <p class="muted small" id="mixSummaryText">—</p>
+              <div class="row">
+                <button class="btn sm" id="mixCopyOutBtn" type="button" data-i18n="copyOut">کپی خروجی</button>
+                <button class="btn sm primary" id="mixQuickDlBtn" type="button">⬇️ <span data-i18n="quickDl">دانلود فایل</span></button>
+                <button class="btn sm" id="mixSaveOutBtn" type="button" data-i18n="saveAs">ذخیره فایل…</button>
+                <button class="btn sm" id="mixCoreVerifyBtn" type="button" data-i18n="coreVerify">تست هسته</button>
+                <button class="btn sm primary" id="mixLiveTestBtn" type="button">⚡ <span data-i18n="liveTunnelTest">تست اتصال واقعی 204</span></button>
+                <button class="btn sm" id="mixAssignUserBtn" type="button">👤 <span data-i18n="assignUser">ارسال به کاربر</span></button>
+              </div>
+            </div>
+          </div>
+          <div id="mixLiveTestResult" class="val-details" hidden></div>
+          <div id="mixValidationDetails" class="val-details" hidden></div>
+          <div id="mixChecksList" class="checks-list" hidden></div>
+        </div>
+      </div>
+
+      <div class="card" id="mixServerLinksCard" hidden>
+        <div class="card-head-row">
+          <h2 data-i18n="compiledLinksTitle">🔗 لینک‌های سرور ساخته‌شده (آماده کپی و دانلود)</h2>
+          <div class="row">
+            <span class="badge" id="mixLinksCountBadge">0</span>
+            <button class="btn sm" id="mixCopyAllLinksBtn" type="button" data-i18n="copyAllLinks">کپی همه لینک‌ها</button>
+            <button class="btn sm primary" id="mixOpenResultModalBtn" type="button">📦 <span data-i18n="openResultBox">پنجره لینک‌ها و دانلود</span></button>
+          </div>
+        </div>
+        <div id="mixServerLinksList" class="server-links-box"></div>
+      </div>
+
+      <div class="card" id="sniSpoofCard">
+        <div class="card-head-row">
+          <div>
+            <h2>🎭 SNI Spoofing &amp; Anti-DPI Engine (uTLS + TLS Fragment)</h2>
+            <p class="muted small">جعل SNI، تکه‌تکه‌سازی پکت TLS Hello، نویز UDP و شبیه‌سازی اثرانگشت مرورگر در خروجی‌های Clash، sing-box و Xray</p>
+          </div>
+          <label class="chk"><input type="checkbox" id="spoofEnabled"><span>فعال‌سازی SNI Spoofing</span></label>
+        </div>
+        <div class="grid3" style="margin-top:10px">
+          <div class="field">
+            <label for="spoofSni">Spoof / Front SNI</label>
+            <input type="text" id="spoofSni" class="mono ltr" value="www.cloudflare.com" placeholder="www.cloudflare.com">
+          </div>
+          <div class="field">
+            <label for="spoofUtls">uTLS Browser Fingerprint</label>
+            <select id="spoofUtls" class="ltr">
+              <option value="chrome" selected>Chrome (Recommended)</option>
+              <option value="firefox">Firefox</option>
+              <option value="safari">Safari</option>
+              <option value="edge">Edge</option>
+              <option value="ios">iOS</option>
+              <option value="android">Android</option>
+              <option value="random">Randomized</option>
+              <option value="none">Disabled</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="spoofFragLen">Fragment Length / Interval (ms)</label>
+            <div class="row" style="gap:6px">
+              <input type="text" id="spoofFragLen" class="mono ltr" value="20-80" placeholder="20-80">
+              <input type="text" id="spoofFragInt" class="mono ltr" value="10-20" placeholder="10-20">
+            </div>
+          </div>
+        </div>
+        <div class="check-row" style="margin-top:10px">
+          <label class="chk"><input type="checkbox" id="spoofReplaceSni"><span>جایگزینی اجباری SNI روی سرورها</span></label>
+          <label class="chk"><input type="checkbox" id="spoofTlsFrag" checked><span>TLS ClientHello Fragment</span></label>
+          <label class="chk"><input type="checkbox" id="spoofRecFrag"><span>TLS Record Fragment</span></label>
+          <label class="chk"><input type="checkbox" id="spoofPadding" checked><span>Anti-DPI Random Noise Padding</span></label>
+          <label class="chk"><input type="checkbox" id="spoofAllowInsecure"><span>Allow Insecure TLS</span></label>
+          <label class="chk"><input type="checkbox" id="spoofApplyMasque" checked><span>اعمال روی MASQUE</span></label>
+          <label class="chk"><input type="checkbox" id="spoofApplyProxies" checked><span>اعمال روی سرورهای دیگر</span></label>
+        </div>
+      </div>
+
+      <div class="card" id="sniPortScanCard" hidden>
+        <div class="card-head-row">
+          <div>
+            <h2>🔍 اسکن زنده SNIهای سفید و پورت‌های کلودفلر (TLS ServerHello + QUIC)</h2>
+            <p class="muted small" id="sniPortScanSummary">—</p>
+          </div>
+          <div class="row">
+            <button class="btn sm primary" id="applyBestWhiteBtn" type="button">⚡ اعمال سریع‌ترین ترکیب سفید</button>
+            <button class="btn sm" id="closeSniScanBtn" type="button">✕</button>
+          </div>
+        </div>
+        <div class="grid2">
+          <div>
+            <strong class="small muted">پورت‌های تست‌شده (H2 TLS + H3 QUIC)</strong>
+            <div id="sniScanPortsGrid" class="sni-scan-grid" style="margin-top:6px"></div>
+          </div>
+          <div>
+            <strong class="small muted">SNIهای سفید تاییدشده روی این اینترنت</strong>
+            <div id="sniScanListGrid" class="sni-scan-grid" style="margin-top:6px"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head-row">
+          <h2 data-i18n="exitPinTitle">📌 IP خروجی ثابت برای Google و Antigravity</h2>
+          <div class="row">
+            <label class="chk"><input type="checkbox" id="exitEnabled"><span data-i18n="exitEnabledLbl">فعال‌سازی پین خروجی</span></label>
+            <button class="btn sm" id="exitAutoPickBtn" type="button">⚡ <span data-i18n="exitAutoPick">انتخاب سریع‌ترین IP گوگل</span></button>
+            <button class="btn sm" id="exitProbeBtn" type="button">🛰️ <span data-i18n="exitProbeBtn">بررسی سرورهای خروجی</span></button>
+          </div>
+        </div>
+        <div class="grid3" style="margin-top:8px">
+          <div class="field span2">
+            <label for="exitServer" data-i18n="exitServerLbl">سرور خروجی Lantern</label>
+            <select id="exitServer" class="ltr">
+              <option value="">Auto (Google-friendly)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="exitCountry" data-i18n="exitCountryLbl">کشور ترجیحی (مثلاً QA, OM, AE, SA, DE, US)</label>
+            <input type="text" id="exitCountry" class="ltr" placeholder="QA, OM, AE, SA, DE, US, REGION:ARAB...">
+          </div>
+        </div>
+        <div class="preset-bar" id="regionQuickChips" style="margin-top:8px">
+          <span class="muted small">🌍 انتخاب سریع کشور/منطقه:</span>
+          <button class="chip-btn" data-region-pick="REGION:ARAB" type="button">🌴 خاورمیانه/عربی</button>
+          <button class="chip-btn" data-region-pick="QA" type="button">🇶🇦 قطر</button>
+          <button class="chip-btn" data-region-pick="OM" type="button">🇴🇲 عمان</button>
+          <button class="chip-btn" data-region-pick="AE" type="button">🇦🇪 امارات</button>
+          <button class="chip-btn" data-region-pick="SA" type="button">🇸🇦 عربستان</button>
+          <button class="chip-btn" data-region-pick="BH" type="button">🇧🇭 بحرین</button>
+          <button class="chip-btn" data-region-pick="KW" type="button">🇰🇼 کویت</button>
+          <button class="chip-btn" data-region-pick="TR" type="button">🇹🇷 ترکیه</button>
+          <button class="chip-btn" data-region-pick="REGION:EU" type="button">🇪🇺 اروپا</button>
+          <button class="chip-btn" data-region-pick="DE" type="button">🇩🇪 آلمان</button>
+          <button class="chip-btn" data-region-pick="NL" type="button">🇳🇱 هلند</button>
+          <button class="chip-btn" data-region-pick="GB" type="button">🇬🇧 انگلیس</button>
+          <button class="chip-btn" data-region-pick="CH" type="button">🇨🇭 سوئیس</button>
+          <button class="chip-btn" data-region-pick="US" type="button">🇺🇸 آمریکا</button>
+          <button class="chip-btn" data-region-pick="CA" type="button">🇨🇦 کانادا</button>
+          <button class="chip-btn" data-region-pick="JP" type="button">🇯🇵 ژاپن</button>
+          <button class="chip-btn" data-region-pick="SG" type="button">🇸🇬 سنگاپور</button>
+        </div>
+        <div class="check-row" style="margin-top:10px">
+          <label class="chk"><input type="checkbox" id="exitViaMasque" checked><span data-i18n="exitViaMasqueLbl">عبور از روی MASQUE (Double-Hop)</span></label>
+          <label class="chk"><input type="checkbox" id="exitStrict"><span data-i18n="exitStrictLbl">حالت سخت‌گیرانه (Kill-Switch)</span></label>
+          <label class="chk"><input type="checkbox" id="exitSvcGoogle" checked><span>Google</span></label>
+          <label class="chk"><input type="checkbox" id="exitSvcAntigravity" checked><span>Antigravity</span></label>
+          <label class="chk"><input type="checkbox" id="exitSvcGemini" checked><span>Gemini / AI Studio</span></label>
+          <label class="chk"><input type="checkbox" id="exitSvcYoutube"><span>YouTube</span></label>
+        </div>
+        <div class="field" style="margin-top:10px">
+          <label for="exitCustomDomains" data-i18n="exitCustomLbl">دامنه‌های دلخواه (هر خط یک دامنه)</label>
+          <textarea id="exitCustomDomains" class="mono ltr" rows="2" placeholder="claude.ai&#10;openai.com"></textarea>
+        </div>
+        <div class="psiphon-box" style="margin-top:12px">
+          <div class="card-head-row" style="margin-bottom:8px">
+            <strong data-i18n="psiphonTitle">🌀 سایفون (Psiphon) به عنوان IP خروجی جایگزین Lantern</strong>
+            <span class="badge" id="psiphonStatusBadge">—</span>
+          </div>
+          <div class="check-row" style="margin-bottom:8px">
+            <label class="chk"><input type="checkbox" id="psiphonEnabled"><span data-i18n="psiphonEnabledLbl">فعال‌سازی پل محلی Psiphon</span></label>
+            <label class="chk"><input type="checkbox" id="psiphonUseExit"><span data-i18n="psiphonUseExitLbl">استفاده از Psiphon به جای Lantern برای IP خروجی</span></label>
+          </div>
+          <div class="grid3">
+            <div class="field"><label for="psiphonHost">SOCKS5 Host</label><input type="text" id="psiphonHost" class="mono ltr" value="127.0.0.1"></div>
+            <div class="field"><label for="psiphonPort">SOCKS5 Port</label><input type="number" id="psiphonPort" class="mono ltr" value="1080" min="1" max="65535"></div>
+            <div class="field"><label for="psiphonRegion" data-i18n="psiphonRegionLbl">کشور خروجی Psiphon</label><select id="psiphonRegion" class="ltr">
+              <option value="AUTO">AUTO (Best)</option>
+              <optgroup label="Arab Gulf &amp; MENA">
+                <option value="QA">QA (Qatar)</option>
+                <option value="OM">OM (Oman)</option>
+                <option value="AE">AE (UAE)</option>
+                <option value="SA">SA (Saudi Arabia)</option>
+                <option value="BH">BH (Bahrain)</option>
+                <option value="KW">KW (Kuwait)</option>
+                <option value="JO">JO (Jordan)</option>
+                <option value="TR">TR (Turkey)</option>
+              </optgroup>
+              <optgroup label="Europe">
+                <option value="DE" selected>DE (Germany)</option>
+                <option value="NL">NL (Netherlands)</option>
+                <option value="GB">GB (United Kingdom)</option>
+                <option value="FR">FR (France)</option>
+                <option value="CH">CH (Switzerland)</option>
+                <option value="SE">SE (Sweden)</option>
+                <option value="FI">FI (Finland)</option>
+                <option value="AT">AT (Austria)</option>
+                <option value="NO">NO (Norway)</option>
+                <option value="PL">PL (Poland)</option>
+                <option value="IT">IT (Italy)</option>
+                <option value="ES">ES (Spain)</option>
+                <option value="IE">IE (Ireland)</option>
+              </optgroup>
+              <optgroup label="Americas &amp; Asia-Pacific">
+                <option value="US">US (United States)</option>
+                <option value="CA">CA (Canada)</option>
+                <option value="BR">BR (Brazil)</option>
+                <option value="JP">JP (Japan)</option>
+                <option value="SG">SG (Singapore)</option>
+                <option value="KR">KR (South Korea)</option>
+                <option value="AU">AU (Australia)</option>
+                <option value="TW">TW (Taiwan)</option>
+                <option value="IN">IN (India)</option>
+              </optgroup>
+            </select></div>
+          </div>
+          <div class="row" style="margin-top:8px">
+            <button class="btn sm" id="psiphonDetectBtn" type="button">🔍 <span data-i18n="psiphonDetect">شناسایی خودکار Psiphon</span></button>
+            <button class="btn sm primary" id="psiphonProbeBtn" type="button">🧪 <span data-i18n="psiphonProbe">تست 204 و IP خروجی Psiphon</span></button>
+          </div>
+          <p class="muted small" id="psiphonRecText" style="margin:6px 0 0" hidden></p>
+        </div>
+        <div id="exitCandidatesList" class="latency-table" style="margin-top:10px" hidden></div>
+      </div>
+
+      <!-- Professional Stealth Anti-Detection AdBlocker Card -->
+      <details class="card" id="adblockCard">
+        <summary class="card-head-row" style="cursor:pointer;list-style:none">
+          <h2 data-i18n="adblockProTitle">🥷 ادبلاکر فوق‌حرفه‌ای ضدشناسایی (Stealth Anti-AdBlock Shield)</h2>
+          <div class="row">
+            <span class="badge" id="abStealthBadge">Stealth 100/100</span>
+            <button class="btn sm" id="abTestSimBtn" type="button">🧪 <span data-i18n="abTestBtn">تست ادبلاکر</span></button>
+          </div>
+        </summary>
+        <div class="grid3" style="margin-top:10px">
+          <div class="field">
+            <label for="abMode" data-i18n="abModeLbl">حالت عملکرد</label>
+            <select id="abMode">
+              <option value="stealth" selected>🥷 Stealth (ضدشناسایی کامل سایت‌ها)</option>
+              <option value="balanced">⚖️ Balanced (متعادل)</option>
+              <option value="strict">🧱 Strict (مسدودسازی سخت‌گیرانه)</option>
+            </select>
+          </div>
+          <div class="field span2" style="justify-content:flex-end">
+            <div class="check-row">
+              <label class="chk"><input type="checkbox" id="abSilentDrop" checked><span data-i18n="abSilentDropLbl">حذف بی‌صدا (REJECT-DROP / بدون خطای RST)</span></label>
+              <label class="chk"><input type="checkbox" id="abAntiBypass" checked><span data-i18n="abAntiBypassLbl">بایپس تله‌های ضد-ادبلاکر سایت‌ها</span></label>
+              <label class="chk"><input type="checkbox" id="abDnsNoError" checked><span data-i18n="abDnsNoErrorLbl">DNS مخفی (NOERROR بدون لو رفتن)</span></label>
+            </div>
+          </div>
+        </div>
+        <div class="preset-bar" id="abProvidersBar" style="margin-top:10px">
+          <span class="muted small">موتورها و لیست‌ها:</span>
+          <label class="chk"><input type="checkbox" class="ab-prov" value="category_ads" checked><span>MetaCubeX Ads</span></label>
+          <label class="chk"><input type="checkbox" class="ab-prov" value="adguard" checked><span>AdGuard DNS</span></label>
+          <label class="chk"><input type="checkbox" class="ab-prov" value="oisd" checked><span>OISD Big</span></label>
+          <label class="chk"><input type="checkbox" class="ab-prov" value="hagezi_pro" checked><span>HaGeZi PRO</span></label>
+          <label class="chk"><input type="checkbox" class="ab-prov" value="iran_persian_ads" checked><span>تبلیغات فارسی/ایرانی</span></label>
+          <label class="chk"><input type="checkbox" class="ab-prov" value="telemetry_spy"><span>Telemetry / Spy</span></label>
+          <label class="chk"><input type="checkbox" class="ab-prov" value="malware_phishing"><span>Malware &amp; Phishing</span></label>
+          <label class="chk"><input type="checkbox" class="ab-prov" value="cryptominers"><span>Cryptominers</span></label>
+          <label class="chk"><input type="checkbox" class="ab-prov" value="loyalsoldier_reject"><span>Loyalsoldier</span></label>
+        </div>
+        <div class="grid3" style="margin-top:10px">
+          <div class="field">
+            <label for="abWhitelist">Whitelist (عدم بلاک — هر خط یک دامنه)</label>
+            <textarea id="abWhitelist" class="mono ltr" rows="2" placeholder="trusted-site.com"></textarea>
+          </div>
+          <div class="field">
+            <label for="abBlacklist">Blacklist (بلاک اضافه — هر خط یک دامنه)</label>
+            <textarea id="abBlacklist" class="mono ltr" rows="2" placeholder="ads.example.com"></textarea>
+          </div>
+          <div class="field">
+            <label for="abCustomLists">Custom HTTPS Blocklists (هر خط یک لینک)</label>
+            <textarea id="abCustomLists" class="mono ltr" rows="2" placeholder="https://example.com/blocklist.txt"></textarea>
+          </div>
+        </div>
+      </details>
+
+      <details class="card">
+        <summary class="sum-hdr" data-i18n="tunnelTuningTitle">🎛️ تنظیمات پیشرفته هسته و تانل (TUN / پورت‌ها / DNS / داشبورد)</summary>
+        <div class="grid3" style="margin-top:12px">
+          <div class="field"><label for="tunStack">TUN Stack</label><select id="tunStack"><option value="mixed" selected>mixed</option><option value="system">system</option><option value="gvisor">gvisor</option></select></div>
+          <div class="field"><label for="clashPort">Clash Mixed Port</label><input type="number" id="clashPort" class="mono ltr" value="7890" min="1024" max="65535"></div>
+          <div class="field"><label for="singboxPort">sing-box Mixed Port</label><input type="number" id="singboxPort" class="mono ltr" value="2080" min="1024" max="65535"></div>
+          <div class="field"><label for="dnsStrategy">sing-box DNS Strategy</label><select id="dnsStrategy"><option value="prefer_ipv4" selected>prefer_ipv4</option><option value="ipv4_only">ipv4_only</option><option value="prefer_ipv6">prefer_ipv6</option><option value="as_is">as_is</option></select></div>
+          <div class="field"><label for="clashDash">Clash Dashboard UI</label><select id="clashDash"><option value="metacubexd" selected>MetaCubeXD</option><option value="zashboard">Zashboard</option><option value="yacd">Yacd-Meta</option></select></div>
+          <div class="field"><label for="urlTestInt">URL-Test Interval (s)</label><input type="number" id="urlTestInt" class="mono ltr" value="300" min="30" max="3600"></div>
+        </div>
+        <div class="check-row" style="margin-top:10px">
+          <label class="chk"><input type="checkbox" id="tunEnabled"><span data-i18n="tunEnabledLbl">فعال‌سازی TUN در Clash</span></label>
+          <label class="chk"><input type="checkbox" id="allowLan" checked><span data-i18n="allowLanLbl">Allow LAN</span></label>
+          <label class="chk"><input type="checkbox" id="strictExitDns" checked><span data-i18n="strictExitDnsLbl">Strict Exit DNS (حل DNS گوگل/Antigravity از IP خروجی پین‌شده)</span></label>
+        </div>
+      </details>
+
+      <details class="card">
+        <summary class="sum-hdr" data-i18n="rulesSimTitle">🧭 قوانین مسیریابی دلخواه و شبیه‌ساز زنده مسیر (Route Simulator)</summary>
+        <div class="grid3" style="margin-top:12px">
+          <div class="field"><label for="ruleType">Match Type</label><select id="ruleType"><option value="domain_suffix" selected>DOMAIN-SUFFIX</option><option value="domain_keyword">DOMAIN-KEYWORD</option><option value="domain">DOMAIN (Exact)</option><option value="ip_cidr">IP-CIDR</option></select></div>
+          <div class="field"><label for="ruleValue">Domain / Keyword / IP</label><input type="text" id="ruleValue" class="mono ltr" placeholder="claude.ai"></div>
+          <div class="field"><label for="ruleAction">Action</label><div class="row"><select id="ruleAction" style="flex:1"><option value="pinned_exit">Pinned Exit</option><option value="proxy">Proxy Pool</option><option value="direct">DIRECT</option><option value="block">BLOCK</option></select><button class="btn sm primary" id="addRuleBtn" type="button">➕</button></div></div>
+        </div>
+        <div id="customRulesChips" class="rule-chips"></div>
+        <div class="copy-row" style="margin-top:12px">
+          <input type="text" id="simDomainInput" class="mono ltr" placeholder="antigravity.google, generativelanguage.googleapis.com, github.com">
+          <button class="btn sm" id="simRunBtn" type="button">▶ <span data-i18n="simRun">شبیه‌سازی</span></button>
+          <button class="btn sm primary" id="simSuiteBtn" type="button">🧪 <span data-i18n="simSuite">تست Google &amp; Antigravity</span></button>
+        </div>
+        <div id="simResultsList" class="latency-table" style="margin-top:10px" hidden></div>
+      </details>
+
+      <details class="card" id="snapshotsCard">
+        <summary class="card-head-row" style="cursor:pointer;list-style:none">
+          <h2 data-i18n="snapshotsTitle">🕒 تاریخچه اسنپ‌شات‌ها و بازگشت فوری (Snapshots &amp; Rollback)</h2>
+          <span class="badge" id="snapshotsCountBadge">0</span>
+        </summary>
+        <div id="snapshotsList" class="snapshots-list" style="margin-top:10px"></div>
+      </details>
+
+      <div class="card code-window-card">
+        <div class="code-win-bar ltr">
+          <div class="win-dots"><span></span><span></span><span></span></div>
+          <span class="win-title mono" id="mixWinTitle">masque-lantern-mixed.yaml</span>
+          <span class="muted mono small" id="mixByteInfo">0 bytes</span>
+        </div>
+        <div class="card-head-row" style="margin-top:10px">
+          <h2 data-i18n="livePreview">پیش‌نمایش زنده</h2>
+          <div class="row">
+            <input type="text" id="mixPreviewFilter" class="ltr small-input" placeholder="Search in output…">
+            <button class="btn sm" id="mixDiffBtn" type="button">⇄ <span data-i18n="diffToggle">Diff</span></button>
+            <button class="btn sm" id="mixWrapBtn" type="button" data-i18n="wrapToggle">Wrap</button>
+            <button class="btn sm" id="mixBundleBtn" type="button">📦 <span data-i18n="exportBundle">خروجی همه فرمت‌ها…</span></button>
+          </div>
+        </div>
+        <pre id="mixPreview" class="code-preview ltr"># Press "Generate Mixed Config" or "Auto Setup" ...</pre>
+        <div id="mixDiffView" class="diff-box ltr" hidden></div>
+      </div>
+    </section>
+
+    <!-- TAB 2: MULTI-USER IDENTITIES & PER-USER SUBSCRIPTIONS -->
+    <section class="tab-view" id="tab-identities">
+      <header class="view-head">
+        <div>
+          <h1 data-i18n="identitiesTitle">مدیریت هویت‌ها و لینک اشتراک اختصاصی کاربران</h1>
+          <p class="muted" data-i18n="identitiesDesc">برای هر کاربر یک هویت مجزا، کلید WARP MASQUE اختصاصی (اختیاری)، لیست سرورهای کامپایل‌شده و لینک ساب/دانلود یکتا بسازید</p>
+        </div>
+        <div class="head-actions">
+          <button class="btn" id="idRefreshListBtn" type="button">↻ <span data-i18n="refresh">به‌روزرسانی</span></button>
+        </div>
+      </header>
+
+      <div class="card">
+        <h2 data-i18n="createIdentityTitle">➕ ساخت هویت جدید و کامپایل سرورها</h2>
+        <div class="grid3" style="margin-top:10px">
+          <div class="field">
+            <label for="idNewName" data-i18n="idNameLbl">نام کاربر / هویت</label>
+            <input type="text" id="idNewName" placeholder="e.g. Ali-Phone, Office-PC">
+          </div>
+          <div class="field">
+            <label for="idNewNote" data-i18n="idNoteLbl">توضیح (اختیاری)</label>
+            <input type="text" id="idNewNote" placeholder="Optional note...">
+          </div>
+          <div class="field">
+            <label for="idNewExpDays" data-i18n="idExpLbl">اعتبار (روز، ۰=نامحدود)</label>
+            <input type="number" id="idNewExpDays" class="mono ltr" value="0" min="0" max="3650">
+          </div>
+        </div>
+        <div class="row" style="margin-top:12px; justify-content:space-between; flex-wrap:wrap">
+          <div class="row" style="gap:16px">
+            <label class="chk"><input type="checkbox" id="idNewKeyChk" checked><span data-i18n="idNewKeyLbl">ثبت کلید WARP MASQUE اختصاصی برای این کاربر</span></label>
+            <label class="chk"><input type="checkbox" id="idUseCurrentMixedChk" checked><span data-i18n="idUseMixedLbl">استفاده از تنظیمات فعلی استودیو ترکیبی</span></label>
+          </div>
+          <button class="btn primary" id="idCreateBtn" type="button">👤 <span data-i18n="idCreateBtn">ساخت هویت و کامپایل سرورها</span></button>
+        </div>
+      </div>
+
+      <div id="identitiesList" class="identities-grid"></div>
+    </section>
+
+    <!-- TAB 3: MASQUE STUDIO -->
+    <section class="tab-view" id="tab-masque">
+      <header class="view-head">
+        <div>
+          <h1 data-i18n="masqueTitle">استودیو کلید و کانفیگ WARP MASQUE</h1>
+          <p class="muted" data-i18n="masqueDesc">ثبت کلید از استخر ۴ API، ایمپورت از لیست عمومی یا فایل usque، و ساخت کانفیگ برای همه کلاینت‌ها</p>
+        </div>
+        <div class="head-actions">
+          <button class="btn" id="mOpenFileBtn" type="button">📂 <span data-i18n="openJson">باز کردن JSON…</span></button>
+          <button class="btn" id="mListImportBtn" type="button">📋 <span data-i18n="importList">ایمپورت از لیست</span></button>
+          <button class="btn primary" id="mRegisterBtn" type="button">🔑 <span data-i18n="genKey">ثبت کلید جدید</span></button>
+        </div>
+      </header>
+
+      <div class="card">
+        <div class="row" style="justify-content:space-between; margin-bottom:6px">
+          <div class="api-chips" id="mApiChips"></div>
+          <div class="row" id="mManualApiLinks"></div>
+        </div>
+        <div class="status-line" id="mKeyStatus" data-i18n="keyIdle">کلیدی انتخاب نشده؛ کلید جدید بسازید یا از خزانه انتخاب کنید.</div>
+
+        <div class="grid2" style="margin-top:12px">
+          <div class="field">
+            <label for="mVaultSelect" data-i18n="vaultSelect">خزانه کلیدهای ذخیره‌شده</label>
+            <div class="row">
+              <select id="mVaultSelect" style="flex:1"></select>
+              <button class="btn sm" id="mVaultSaveBtn" type="button" title="Save current fields to Vault">💾</button>
+              <button class="btn sm" id="mVaultRenameBtn" type="button" title="Rename key">✏️</button>
+              <button class="btn sm" id="mVaultExportBtn" type="button" title="Export usque JSON">📤</button>
+              <button class="btn sm" id="mVaultDeleteBtn" type="button" title="Delete key">🗑️</button>
+            </div>
+          </div>
+          <div class="field">
+            <label for="mPasteBox" data-i18n="pasteKey">یا JSON کلید را اینجا پیست کنید</label>
+            <input type="text" id="mPasteBox" class="mono ltr" placeholder='{"private_key": "...", "endpoint_pub_key": "...", "ipv4": "..."}'>
+          </div>
+          <div class="field"><label for="mPrivKey">Private Key (base64)</label><input id="mPrivKey" class="mono ltr"></div>
+          <div class="field"><label for="mPubKey">Endpoint Public Key</label><input id="mPubKey" class="mono ltr"></div>
+          <div class="field"><label for="mIpv4">Tunnel IPv4</label><input id="mIpv4" class="mono ltr" placeholder="172.16.0.2"></div>
+          <div class="field"><label for="mIpv6">Tunnel IPv6</label><input id="mIpv6" class="mono ltr" placeholder="2606:4700:110:..."></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head-row">
+          <h2 data-i18n="masqueSettings">تنظیمات کلاینت و شبکه</h2>
+          <div class="row">
+            <span class="badge" id="mPinnedBadge" hidden>Pinned IPs Active</span>
+            <button class="btn sm" id="mRerollBtn" type="button">🎲 <span data-i18n="rerollIps">تغییر IP رندوم</span></button>
+            <button class="btn sm" id="mClearPinnedBtn" type="button" hidden>✕ <span data-i18n="clearPinned">حذف پین‌ها</span></button>
+          </div>
+        </div>
+        <div class="seg-tabs" id="mOsTabs">
+          <button type="button" data-os="windows">Windows</button>
+          <button type="button" data-os="android" class="active">Android</button>
+          <button type="button" data-os="ios">iOS</button>
+        </div>
+        <div class="seg-tabs sub" id="mClientTabs"></div>
+        <p class="muted small" id="mClientHint"></p>
+
+        <div class="grid3" style="margin-top:12px">
+          <div class="field">
+            <label for="mMode">Transport</label>
+            <select id="mMode">
+              <option value="h2" selected>[ H2 ] TCP + TLS1.2 (default)</option>
+              <option value="h3">[ H3 ] QUIC + TLS1.3</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="mCount">Count (1-10)</label>
+            <select id="mCount">
+              <option value="1">1</option><option value="2">2</option><option value="3" selected>3</option>
+              <option value="4">4</option><option value="5">5</option><option value="6">6</option>
+              <option value="7">7</option><option value="8">8</option><option value="9">9</option><option value="10">10</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="mRegion">Routing Region</label>
+            <select id="mRegion">
+              <option value="ir" selected>Iran (default)</option>
+              <option value="cn">China</option>
+            </select>
+          </div>
+          <div class="field span2"><label for="mEndpoint">Endpoint</label><select id="mEndpoint" class="ltr"></select></div>
+          <div class="field"><label for="mPort">Port</label><select id="mPort" class="ltr"></select></div>
+          <div class="field"><label for="mSni">SNI Masking (Whitelisted)</label><select id="mSni" class="ltr"></select></div>
+          <div class="field"><label for="mCustomSni">Custom White SNI (Optional)</label><input id="mCustomSni" class="mono ltr" placeholder="e.g. varzesh3.com or digikala.com"></div>
+          <div class="field"><label for="mDns">DNS</label><select id="mDns" class="ltr"></select></div>
+          <div class="field"><label for="mNodeName">Node Name (Shadowrocket)</label><input id="mNodeName" class="ltr" value="WARP-MASQUE"></div>
+        </div>
+
+        <div class="row" style="margin-top:12px; gap:18px">
+          <label class="chk"><input type="checkbox" id="mWithV6" checked><span>Include IPv6</span></label>
+          <label class="chk"><input type="checkbox" id="mFragment"><span>Fragment Masking</span></label>
+          <label class="chk"><input type="checkbox" id="mL4"><span>Clash H3-L4 Low Latency</span></label>
+        </div>
+
+        <div class="grid3" id="mExtraOpts" style="margin-top:12px">
+          <div class="field"><label for="mGeoSource">Clash Geo Source</label><select id="mGeoSource" class="ltr">
+            <option value="metacubexIr" selected>MetaCubeX Geo full (Iran)</option>
+            <option value="metacubexFull">MetaCubeX Geo full + MRS</option>
+            <option value="loyalsoldier">Loyalsoldier Geo + MRS</option>
+            <option value="loyalsoldierGithub">Loyalsoldier GitHub + MRS</option>
+            <option value="metacubex">MetaCubeX Geo Lite</option>
+            <option value="dustinwin">DustinWin Geo + MRS</option>
+          </select></div>
+          <div class="field"><label for="mHdMode">Hiddify Transport</label><select id="mHdMode">
+            <option value="auto" selected>H3 + H2 Auto</option>
+            <option value="h3">H3 QUIC</option>
+            <option value="h2">H2 TCP</option>
+          </select></div>
+          <div class="field"><label for="mMahsaFmt">MahsaNG Format</label><select id="mMahsaFmt">
+            <option value="link" selected>masque:// links</option>
+            <option value="json">JSON configs</option>
+          </select></div>
+          <div class="field"><label for="mNoise">MahsaNG Noise (wnoise)</label><select id="mNoise">
+            <option value="" selected>none</option>
+            <option value="quic">quic</option>
+            <option value="quicv1">quicv1</option>
+            <option value="quicinit">quicinit</option>
+            <option value="random">random</option>
+          </select></div>
+          <div class="field"><label for="mMtu">MTU</label><input id="mMtu" class="mono ltr" value="1280"></div>
+          <div class="field"><label for="mKeepAlive">Keep Alive (s)</label><input id="mKeepAlive" class="mono ltr" value="5"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head-row">
+          <h2 data-i18n="masqueOutput">خروجی MASQUE</h2>
+          <div class="row">
+            <span class="badge" id="mOutPill">Ready</span>
+            <button class="btn sm" id="mCopyOutBtn" type="button" data-i18n="copy">کپی</button>
+            <button class="btn sm primary" id="mQuickDlBtn" type="button">⬇️ <span data-i18n="quickDl">دانلود فایل</span></button>
+            <button class="btn sm" id="mSaveOutBtn" type="button" data-i18n="saveAs">ذخیره فایل…</button>
+          </div>
+        </div>
+        <pre id="mPreview" class="code-preview ltr"># Generate or select a MASQUE key ...</pre>
+        <div id="mServerLinksBox" class="server-links-box" style="margin-top:10px" hidden></div>
+      </div>
+
+      <details class="card" id="clientsDirectory">
+        <summary class="sum-hdr" data-i18n="clientsDirTitle">دانلود کلاینت‌های پیشنهادی (Windows / Android / iOS)</summary>
+        <div class="clients-grid" id="clientsDirectoryBody" style="margin-top:12px"></div>
+      </details>
+    </section>
+
+    <!-- TAB 3: LANTERN LIVE -->
+    <section class="tab-view" id="tab-lantern">
+      <header class="view-head">
+        <div>
+          <h1 data-i18n="lanternTitle">سرورهای زنده Lantern</h1>
+          <p class="muted" data-i18n="lanternDesc">دریافت مستقیم سرورهای VLESS Reality، Shadowsocks 2022 و Hysteria2 از شبکه Lantern با خروجی ساب محلی</p>
+        </div>
+        <div class="head-actions">
+          <input type="text" id="lCountry" class="ltr" placeholder="Country (e.g. IR, DE)" style="width:140px">
+          <input type="text" id="lCity" class="ltr" placeholder="City (optional)" style="width:140px">
+          <button class="btn" id="lRefreshBtn" type="button">↻ <span data-i18n="refresh">به‌روزرسانی</span></button>
+          <button class="btn primary" id="lFetchBtn" type="button">⚡ <span data-i18n="fetchLantern">دریافت سرورها</span></button>
+        </div>
+      </header>
+
+      <div class="card sub-banner">
+        <div class="row" style="justify-content:space-between; width:100%">
+          <div>
+            <strong data-i18n="lanternSubTitle">لینک ساب Lantern محلی</strong>
+            <div class="muted small mono ltr" id="lSubUrl">http://127.0.0.1:8787/sub?mode=lantern</div>
+          </div>
+          <div class="row">
+            <button class="btn sm" id="lCopySubBtn" type="button" data-i18n="copy">کپی لینک ساب</button>
+            <button class="btn sm primary" id="lDlLinksBtn" type="button">⬇️ لینک‌ها (.txt)</button>
+            <button class="btn sm" id="lCopySingboxBtn" type="button">sing-box JSON</button>
+            <button class="btn sm" id="lDlSbBtn" type="button">⬇️ sing-box (.json)</button>
+            <button class="btn sm" data-lclient="v2rayng" type="button">v2rayNG</button>
+            <button class="btn sm" data-lclient="hiddify" type="button">Hiddify</button>
+            <button class="btn sm" data-lclient="happ" type="button">Happ</button>
+            <button class="btn sm" data-lclient="karing" type="button">Karing</button>
+            <button class="btn sm" data-lclient="singbox" type="button">sing-box</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="preset-bar" id="lCountryChips">
+        <span class="muted small">🌍 فیلتر سریع کشور Lantern:</span>
+        <button class="chip-btn active" data-lcountry="" type="button">🌐 همه</button>
+        <button class="chip-btn" data-lcountry="QA" type="button">🇶🇦 QA</button>
+        <button class="chip-btn" data-lcountry="OM" type="button">🇴🇲 OM</button>
+        <button class="chip-btn" data-lcountry="AE" type="button">🇦🇪 AE</button>
+        <button class="chip-btn" data-lcountry="SA" type="button">🇸🇦 SA</button>
+        <button class="chip-btn" data-lcountry="DE" type="button">🇩🇪 DE</button>
+        <button class="chip-btn" data-lcountry="NL" type="button">🇳🇱 NL</button>
+        <button class="chip-btn" data-lcountry="GB" type="button">🇬🇧 GB</button>
+        <button class="chip-btn" data-lcountry="CH" type="button">🇨🇭 CH</button>
+        <button class="chip-btn" data-lcountry="US" type="button">🇺🇸 US</button>
+        <button class="chip-btn" data-lcountry="CA" type="button">🇨🇦 CA</button>
+        <button class="chip-btn" data-lcountry="JP" type="button">🇯🇵 JP</button>
+        <button class="chip-btn" data-lcountry="SG" type="button">🇸🇬 SG</button>
+      </div>
+
+      <div class="row" style="justify-content:space-between">
+        <span class="muted small" data-i18n="lanternSelectHint">تیک کنار هر سرور، حضور آن را در کانفیگ ترکیبی کنترل می‌کند:</span>
+        <div class="row">
+          <button class="btn sm" id="lSelectAllBtn" type="button" data-i18n="selectAll">انتخاب همه</button>
+          <button class="btn sm" id="lClearSelBtn" type="button" data-i18n="selectNone">لغو انتخاب</button>
+        </div>
+      </div>
+
+      <div id="lErrorBox"></div>
+      <div class="server-grid" id="lCards"></div>
+    </section>
+
+    <!-- TAB 4: PROTOCOL BUILDER STUDIO (HYSTERIA2 / HYSTERIA1 / TUIC V5) -->
+    <section class="tab-view" id="tab-builder">
+      <header class="view-head">
+        <div>
+          <h1 data-i18n="builderTitle">استودیو ساخت سرورهای UDP (Hysteria2 / Hysteria v1 / TUIC v5)</h1>
+          <p class="muted" data-i18n="builderDesc">ساخت دقیق نودهای Hysteria2 (با Port Hopping و Salamander)، Hysteria v1 و TUIC v5 با خروجی هم‌زمان لینک، Clash، sing-box و کلاینت رسمی</p>
+        </div>
+        <div class="head-actions">
+          <button class="btn" id="bBuildBtn" type="button">🔧 <span data-i18n="bBuild">تولید خروجی</span></button>
+          <button class="btn primary" id="bAddBtn" type="button">➕ <span data-i18n="bAddMixed">افزودن و فعال‌سازی در استودیو</span></button>
+        </div>
+      </header>
+
+      <div class="card">
+        <div class="row" style="justify-content:space-between; margin-bottom:10px">
+          <div class="seg-tabs" id="bProtoTabs" style="margin-bottom:0">
+            <button type="button" data-proto="hysteria2" class="active">Hysteria2 (QUIC)</button>
+            <button type="button" data-proto="hysteria">Hysteria v1 (UDP)</button>
+            <button type="button" data-proto="tuic">TUIC v5 (QUIC)</button>
+          </div>
+          <div class="copy-row" style="flex:1; max-width:440px">
+            <input type="text" id="bImportUri" class="mono ltr" placeholder="Paste hysteria2://, hysteria://, or tuic:// to import...">
+            <button class="btn sm" id="bImportBtn" type="button" data-i18n="bImport">بارگذاری</button>
+          </div>
+        </div>
+
+        <div class="grid3">
+          <div class="field"><label for="bName">Name / Remark</label><input type="text" id="bName" placeholder="My Hysteria2 Server"></div>
+          <div class="field"><label for="bHost">Server Host / IP</label><input type="text" id="bHost" class="mono ltr" placeholder="1.2.3.4 or example.com"></div>
+          <div class="field">
+            <label for="bPort">Port (CF White: 443/2053/2083/2087/2096/8443)</label>
+            <input type="number" id="bPort" class="mono ltr" value="443" min="1" max="65535">
+            <div class="preset-bar" id="bWhitePortsBar" style="margin-top:4px;gap:4px">
+              <button class="chip-btn" data-bport="443" type="button">443</button>
+              <button class="chip-btn" data-bport="2053" type="button">2053</button>
+              <button class="chip-btn" data-bport="2083" type="button">2083</button>
+              <button class="chip-btn" data-bport="2087" type="button">2087</button>
+              <button class="chip-btn" data-bport="2096" type="button">2096</button>
+              <button class="chip-btn" data-bport="8443" type="button">8443</button>
+            </div>
+          </div>
+          <div class="field" id="bUuidWrap" hidden><label for="bUuid">TUIC UUID</label><input type="text" id="bUuid" class="mono ltr" placeholder="uuid-v4"></div>
+          <div class="field"><label for="bPassword" id="bPassLbl">Password / Auth</label><input type="text" id="bPassword" class="mono ltr" placeholder="secret-password"></div>
+          <div class="field"><label for="bSni">SNI / Peer</label><input type="text" id="bSni" class="mono ltr" placeholder="bing.com"></div>
+          <div class="field"><label for="bAlpn">ALPN (comma-separated)</label><input type="text" id="bAlpn" class="mono ltr" placeholder="h3"></div>
+          <div class="field" id="bHopWrap"><label for="bHop">Port Hopping (mport)</label><input type="text" id="bHop" class="mono ltr" placeholder="20000-30000"></div>
+          <div class="field" id="bObfsWrap"><label for="bObfs">Obfs Type</label><select id="bObfs"><option value="">none</option><option value="salamander">salamander</option></select></div>
+          <div class="field" id="bObfsPwWrap"><label for="bObfsPw">Obfs Password / Param</label><input type="text" id="bObfsPw" class="mono ltr"></div>
+          <div class="field" id="bUpWrap"><label for="bUp">Up Bandwidth (Mbps)</label><input type="number" id="bUp" class="mono ltr" value="50" min="0"></div>
+          <div class="field" id="bDownWrap"><label for="bDown">Down Bandwidth (Mbps)</label><input type="number" id="bDown" class="mono ltr" value="100" min="0"></div>
+          <div class="field" id="bCcWrap" hidden><label for="bCc">Congestion Control</label><select id="bCc"><option value="bbr" selected>bbr</option><option value="cubic">cubic</option><option value="new_reno">new_reno</option></select></div>
+          <div class="field" id="bUdpModeWrap" hidden><label for="bUdpMode">UDP Relay Mode</label><select id="bUdpMode"><option value="native" selected>native</option><option value="quic">quic</option></select></div>
+        </div>
+        <div class="check-row" style="margin-top:10px">
+          <label class="chk"><input type="checkbox" id="bInsecure"><span>Allow Insecure / Skip Cert Verify</span></label>
+          <label class="chk" id="bFastOpenWrap"><input type="checkbox" id="bFastOpen"><span>Fast Open</span></label>
+          <label class="chk" id="bZeroRttWrap" hidden><input type="checkbox" id="bZeroRtt"><span>Zero-RTT Handshake</span></label>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head-row">
+          <div class="seg-tabs" id="bOutTabs" style="margin-bottom:0">
+            <button type="button" data-bout="share_link" class="active">Share URI</button>
+            <button type="button" data-bout="clash_yaml">Clash YAML</button>
+            <button type="button" data-bout="singbox_json">sing-box JSON</button>
+            <button type="button" data-bout="native_client_yaml">Native Client</button>
+          </div>
+          <div class="row">
+            <span class="badge" id="bValidBadge">Ready</span>
+            <button class="btn sm" id="bCopyOutBtn" type="button" data-i18n="copy">کپی</button>
+            <button class="btn sm primary" id="bQuickDlBtn" type="button">⬇️ <span data-i18n="quickDl">دانلود فایل</span></button>
+            <button class="btn sm" id="bSaveOutBtn" type="button" data-i18n="saveAs">ذخیره فایل…</button>
+          </div>
+        </div>
+        <div class="copy-row" id="bShareLinkBar" style="margin-bottom:10px" hidden>
+          <input type="text" id="bShareLinkInput" class="mono ltr" readonly>
+          <button class="btn sm primary" id="bCopyShareLinkBtn" type="button" data-i18n="copy">کپی لینک</button>
+        </div>
+        <div class="qr-box-wrap" style="margin-top:0; margin-bottom:10px">
+          <div id="bQrBox" class="qr-box"></div>
+          <pre id="bPreview" class="code-preview ltr" style="flex:1"># Fill Host &amp; Password and click Build ...</pre>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 5: LATENCY, CLEAN IP SCANNER & SUBSCRIPTIONS -->
+    <section class="tab-view" id="tab-latency">
+      <header class="view-head">
+        <div>
+          <h1 data-i18n="latencyTitle">تست پینگ هم‌زمان، اسکنر Clean IP و اشتراک‌ها</h1>
+          <p class="muted" data-i18n="latencyDesc">اسکن ۳۲ آی‌پی کلودفلر برای MASQUE، تست تاخیر هم‌زمان همه سرورها، تست Trace و مدیریت نودهای شخصی</p>
+        </div>
+        <div class="head-actions">
+          <button class="btn" id="runTraceBtn" type="button">🌍 <span data-i18n="runTrace">تست IP و WARP</span></button>
+          <button class="btn" id="runDeepCheckBtn" type="button">🔬 <span data-i18n="runDeepCheck">تست عمیق ISP / QUIC</span></button>
+          <button class="btn" id="run204SuiteBtn" type="button">⚡ <span data-i18n="run204Suite">تست 204 گوگل/کلودفلر</span></button>
+          <button class="btn" id="runIpLeakAuditBtn" type="button">🛡️ <span data-i18n="runLeakAudit">تست ضد-نشت IP دوهاب</span></button>
+          <button class="btn" id="runScanBtn" type="button">🔍 <span data-i18n="runScan">اسکن ۳۲ IP تمیز</span></button>
+          <button class="btn" id="latScanSniPortsBtn" type="button">🛡️ اسکن SNI و پورت سفید</button>
+          <button class="btn primary" id="runLatencyBtn" type="button">📡 <span data-i18n="runPing">اجرای تست پینگ دقیق</span></button>
+        </div>
+      </header>
+
+      <div class="card" id="connectivity204Card">
+        <div class="card-head-row">
+          <h2 data-i18n="conn204Title">⚡ تست دقیق Connectivity 204 و Real-Delay</h2>
+          <div class="row">
+            <select id="latProbeMode" style="width:auto">
+              <option value="precision" selected>Precision 3x RTT + 204</option>
+              <option value="real_delay">Real-Delay (Xray Core 204)</option>
+            </select>
+          </div>
+        </div>
+        <div class="copy-row" style="margin-bottom:10px">
+          <input type="text" id="latTestUrl" class="mono ltr" value="http://connectivitycheck.gstatic.com/generate_204" placeholder="http://connectivitycheck.gstatic.com/generate_204">
+          <button class="btn sm primary" id="conn204RunBtn" type="button">▶ <span data-i18n="run204Check">اجرای تست 204</span></button>
+        </div>
+        <div id="connectivity204Grid" class="probe-204-grid" hidden></div>
+      </div>
+
+      <div class="card" id="ipLeakAuditCard">
+        <div class="card-head-row">
+          <h2 data-i18n="leakAuditTitle">🛡️ ممیزی ضد-نشت IP دوهاب (Direct vs Hop-1 vs Hop-2)</h2>
+          <span class="badge" id="ipLeakVerdictBadge">Ready</span>
+        </div>
+        <div class="grid3" style="margin-bottom:10px">
+          <div class="field"><label for="auditHop1Port">Hop 1 Local SOCKS5 Port (e.g. Clash 7890 / sing-box 2080)</label><input type="number" id="auditHop1Port" class="mono ltr" placeholder="Optional (7890)"></div>
+          <div class="field"><label for="auditHop2Port">Hop 2 Exit SOCKS5 Port (Psiphon 1080 / Exit)</label><input type="number" id="auditHop2Port" class="mono ltr" placeholder="Optional (1080)"></div>
+          <div class="field" style="justify-content:flex-end"><button class="btn sm primary" id="auditRunCardBtn" type="button">🛡️ <span data-i18n="runLeakAudit">تست ضد-نشت IP دوهاب</span></button></div>
+        </div>
+        <p class="muted small" id="ipLeakSummaryText" hidden></p>
+        <div id="ipLeakHopsGrid" class="leak-hop-grid" hidden></div>
+        <div id="ipLeakChecksList" class="checks-list" hidden></div>
+      </div>
+
+      <div class="card" id="traceResultCard" hidden>
+        <div class="card-head-row">
+          <h2 data-i18n="traceTitle">وضعیت اتصال و Cloudflare Trace</h2>
+          <span class="badge" id="traceStatusBadge">—</span>
+        </div>
+        <div id="traceBody" class="row" style="gap:16px"></div>
+      </div>
+
+      <div class="card" id="deepCheckCard" hidden>
+        <div class="card-head-row">
+          <h2 data-i18n="deepCheckTitle">تشخیص عمیق شبکه (Google / Antigravity / CF QUIC)</h2>
+          <span class="badge" id="deepCheckBadge">—</span>
+        </div>
+        <div id="deepCheckProbes" class="deep-probes-grid"></div>
+        <p class="muted small" id="deepCheckRec" style="margin-top:8px"></p>
+      </div>
+
+      <div class="grid2">
+        <div class="card">
+          <h2 data-i18n="subEndpoints">لینک‌های اشتراک (Subscription Endpoints)</h2>
+          <div class="sub-list" id="subEndpointsList"></div>
+        </div>
+
+        <div class="card">
+          <h2 data-i18n="customNodesTitle">نودهای شخصی و ایمپورت ساب (VLESS / VMess / SS / Hysteria2 / Trojan)</h2>
+          <div class="copy-row" style="margin-bottom:8px">
+            <input type="text" id="extSubUrlInput" class="mono ltr" placeholder="https://example.com/sub (Base64 or raw links)">
+            <button class="btn sm" id="importExtSubBtn" type="button" data-i18n="importSub">ایمپورت ساب</button>
+          </div>
+          <textarea id="customLinksInput" class="mono ltr" rows="3" placeholder="vless://...&#10;vmess://...&#10;ss://...&#10;hysteria://...&#10;hysteria2://..."></textarea>
+          <div class="row" style="margin-top:8px">
+            <button class="btn sm primary" id="addCustomBtn" type="button" data-i18n="addNodes">افزودن نودها</button>
+          </div>
+          <div id="customNodesList" class="custom-list" style="margin-top:10px"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head-row">
+          <h2 data-i18n="pingResults">نتایج تست پینگ / اسکنر (TCP / UDP RTT)</h2>
+          <div class="row">
+            <div class="preset-bar" id="latFilterBar">
+              <button class="chip-btn active" data-lfilter="all" type="button">All</button>
+              <button class="chip-btn" data-lfilter="ok" type="button">Reachable</button>
+              <button class="chip-btn" data-lfilter="udp" type="button">UDP/QUIC</button>
+              <button class="chip-btn" data-lfilter="masque" type="button">MASQUE</button>
+              <button class="chip-btn" data-lfilter="lantern" type="button">Lantern</button>
+              <button class="chip-btn" data-lfilter="psiphon" type="button">Psiphon</button>
+            </div>
+            <button class="btn sm" id="exportLatCsvBtn" type="button" hidden>⬇️ <span data-i18n="exportCsv">خروجی CSV</span></button>
+            <button class="btn sm primary" id="pinTop3Btn" type="button" hidden>📌 <span data-i18n="pinTop3">پین ۳ IP سریع‌تر به MASQUE</span></button>
+          </div>
+        </div>
+        <div id="latencyResults" class="latency-table"></div>
+      </div>
+    </section>
+
+    <!-- TAB 5: SETTINGS & DIAGNOSTICS -->
+    <section class="tab-view" id="tab-settings">
+      <header class="view-head">
+        <div>
+          <h1 data-i18n="settingsTitle">تنظیمات و گزارش رویدادها</h1>
+          <p class="muted" data-i18n="settingsDesc">تنظیمات بومی ویندوز، سینی سیستم، اجرای خودکار، بکاپ کامل و تاریخچه عملیات</p>
+        </div>
+        <div class="head-actions">
+          <button class="btn" id="openDataDirBtn" type="button">📁 <span data-i18n="openDataDir">پوشه داده‌ها</span></button>
+          <button class="btn" id="backupExportBtn" type="button">💾 <span data-i18n="backupExport">بکاپ کامل</span></button>
+          <button class="btn" id="backupImportBtn" type="button">📥 <span data-i18n="backupImport">بازیابی بکاپ</span></button>
+          <button class="btn" id="exportDiagBtn" type="button">📋 <span data-i18n="exportDiag">Diagnostics</span></button>
+          <button class="btn primary" id="saveSettingsBtn" type="button">✓ <span data-i18n="saveSettings">ذخیره تنظیمات</span></button>
+        </div>
+      </header>
+
+      <div class="grid2">
+        <div class="card">
+          <h2 data-i18n="winSettings">تنظیمات برنامه و ویندوز</h2>
+          <div class="grid2">
+            <div class="field">
+              <label for="sTheme" data-i18n="themeLbl">تم</label>
+              <select id="sTheme">
+                <option value="dark">Dark (تیره)</option>
+                <option value="amoled">AMOLED Black (مشکی مطلق)</option>
+                <option value="light">Light (روشن)</option>
+                <option value="system">System</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="sAppearance" data-i18n="appearanceLbl">ظاهر (Appearance)</label>
+              <select id="sAppearance">
+                <option value="liquid_glass" selected>Liquid Glass (شیشه مایع macOS)</option>
+                <option value="static">Static (ثابت و کلاسیک)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="sLang" data-i18n="langLbl">زبان</label>
+              <select id="sLang">
+                <option value="fa">فارسی (RTL)</option>
+                <option value="en">English (LTR)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="sPort" data-i18n="portLbl">پورت سرور محلی</label>
+              <input type="number" id="sPort" class="mono ltr" value="8787" min="1024" max="65535">
+            </div>
+            <div class="field">
+              <label for="sAutoRefresh" data-i18n="autoRefreshLbl">رفرش خودکار Lantern (دقیقه، ۰=خاموش)</label>
+              <input type="number" id="sAutoRefresh" class="mono ltr" value="15" min="0" max="1440">
+            </div>
+            <div class="field span2">
+              <label for="sSubToken" data-i18n="subTokenLbl">توکن امنیتی لینک اشتراک (اختیاری)</label>
+              <div class="copy-row">
+                <input type="text" id="sSubToken" class="mono ltr" placeholder="Leave empty for open local access">
+                <button class="btn sm" id="sGenTokenBtn" type="button">🎲</button>
+              </div>
+            </div>
+            <div class="field span2">
+              <label for="sCoreBinDir" data-i18n="coreBinDirLbl">مسیر هسته‌های محلی (mihomo / sing-box / xray)</label>
+              <div class="copy-row">
+                <input type="text" id="sCoreBinDir" class="mono ltr" placeholder="Optional folder path (or leave empty to search PATH)">
+                <button class="btn sm" id="sDetectCoresBtn" type="button" data-i18n="detectCores">شناسایی</button>
+              </div>
+              <div id="sDetectedCores" class="muted small" style="margin-top:4px"></div>
+            </div>
+          </div>
+          <div class="col-checks" style="margin-top:14px">
+            <label class="chk"><input type="checkbox" id="sLanShare"><span data-i18n="lanShareLbl">اشتراک‌گذاری در شبکه محلی (LAN) برای گوشی (نیازمند ری‌استارت)</span></label>
+            <label class="chk"><input type="checkbox" id="sCloseTray" checked><span data-i18n="closeTrayLbl">بستن پنجره، برنامه را در System Tray نگه دارد</span></label>
+            <label class="chk"><input type="checkbox" id="sAutostart"><span data-i18n="autostartLbl">اجرای خودکار همراه با روشن شدن ویندوز</span></label>
+          </div>
+          <p class="muted small" id="sDataDir" style="margin-top:12px"></p>
+        </div>
+
+        <div class="card">
+          <div class="card-head-row">
+            <h2 data-i18n="auditLogTitle">گزارش رویدادها (Audit Log)</h2>
+            <div class="row">
+              <span class="badge" id="auditChainBadge">Chain: —</span>
+              <button class="btn sm" id="clearAuditBtn" type="button" data-i18n="clearLog">پاک کردن</button>
+            </div>
+          </div>
+          <div id="auditLogList" class="audit-list"></div>
+        </div>
+      </div>
+
+      <div class="card" id="r7IntegrityCard" style="margin-top:16px">
+        <div class="card-head-row">
+          <div>
+            <h2>🛡️ یکپارچگی امنیتی و خودآزمایی مهندسی R7 (Integrity &amp; Self-Test)</h2>
+            <p class="muted small">بررسی زنجیرهٔ هش SHA-256 لاگ‌ها، سلامت DPAPI، آمار لحظه‌ای و اجرای ۱۰ آزمون زندهٔ هسته</p>
+          </div>
+          <div class="row">
+            <span class="badge" id="r7DpapiHealthBadge">DPAPI: —</span>
+            <button class="btn sm primary" id="runSelfTestBtn" type="button">🧪 اجرای خودآزمایی R7</button>
+          </div>
+        </div>
+        <div class="kpi-strip" id="r7MetricsStrip" style="margin-top:10px"></div>
+        <div id="selfTestResults" class="checks-list" style="margin-top:10px" hidden></div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<!-- Node Detail / QR Modal -->
+<div class="modal-backdrop" id="nodeModal" hidden>
+  <div class="modal-box">
+    <div class="card-head-row" style="margin-bottom:10px">
+      <strong id="nodeModalTitle">Node</strong>
+      <button class="btn sm" id="nodeModalClose" type="button">✕</button>
+    </div>
+    <div class="qr-box-wrap" style="margin-top:0">
+      <div id="nodeModalQr" class="qr-box"></div>
+      <div class="qr-meta" style="flex:1">
+        <div class="muted small mono ltr" id="nodeModalMeta"></div>
+        <div class="row">
+          <button class="btn sm primary" id="nodeModalCopy" type="button" data-i18n="copy">کپی لینک</button>
+          <button class="btn sm" id="nodeModalV2ray" type="button">v2rayNG</button>
+          <button class="btn sm" id="nodeModalHiddify" type="button">Hiddify</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Command Palette Modal -->
+<div class="modal-backdrop" id="cmdModal" hidden>
+  <div class="modal-box">
+    <input type="text" id="cmdSearch" class="cmd-input" placeholder="Search commands (Ctrl+K)...">
+    <div id="cmdList" class="cmd-list"></div>
+  </div>
+</div>
+
+<!-- Drop Overlay -->
+<div class="drop-overlay" id="dropOverlay" hidden>
+  <div class="drop-box" data-i18n="dropHint">فایل JSON کلید یا فایل لینک‌های پروکسی را اینجا رها کنید</div>
+</div>
+
+<!-- Reusable Input Modal (replaces window.prompt for WebView2 compatibility) -->
+<div class="modal-backdrop" id="inputModal" hidden>
+  <div class="modal-box">
+    <h3 id="inputModalTitle" style="margin:0 0 10px">Input</h3>
+    <input type="text" id="inputModalValue" class="cmd-input" autocomplete="off">
+    <div class="row" style="justify-content:flex-end;margin-top:10px">
+      <button class="btn sm" id="inputModalCancel" type="button" data-i18n="cancel">انصراف</button>
+      <button class="btn sm primary" id="inputModalOk" type="button" data-i18n="confirm">تایید</button>
+    </div>
+  </div>
+</div>
+
+<!-- Server Ready Result Modal -->
+<div class="modal-backdrop" id="resultModal" hidden>
+  <div class="modal-box wide">
+    <div class="card-head-row">
+      <h3 id="resultModalTitle" style="margin:0">سرورهای ساخته‌شده آماده استفاده</h3>
+      <div class="row">
+        <span class="badge" id="resultModalCountBadge">0 servers</span>
+        <button class="btn sm" id="resultModalClose" type="button">✕</button>
+      </div>
+    </div>
+    <p class="muted small" id="resultModalSummary" style="margin:6px 0 10px"></p>
+    <div class="row" style="margin-bottom:10px; flex-wrap:wrap">
+      <button class="btn sm primary" id="resultModalDlBtn" type="button">⬇️ دانلود مستقیم فایل</button>
+      <button class="btn sm" id="resultModalSaveAsBtn" type="button">💾 ذخیره در مسیر دلخواه…</button>
+      <button class="btn sm" id="resultModalCopyLinksBtn" type="button">🔗 کپی همه لینک‌ها</button>
+      <button class="btn sm" id="resultModalCopyOutBtn" type="button">📋 کپی متن کامل کانفیگ</button>
+    </div>
+    <div id="resultModalLinksList" class="server-links-box"></div>
+    <div class="row" id="resultModalAssignRow" style="margin-top:10px; justify-content:space-between" hidden>
+      <select id="resultModalUserSelect" style="max-width:260px"></select>
+      <button class="btn sm primary" id="resultModalAssignBtn" type="button">👤 ارسال و کامپایل برای کاربر</button>
+    </div>
+  </div>
+</div>
+
+<!-- Toast -->
+<div class="toast" id="toast" hidden></div>
+
+<script src="/app.js"></script>
+</body>
+</html>

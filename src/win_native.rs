@@ -1,0 +1,801 @@
+use crate::models::WindowGeometry;
+use std::ffi::OsStr;
+use std::os::windows::ffi::OsStrExt;
+
+#[cfg(windows)]
+use windows_sys::Win32::{
+    Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND},
+    Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE},
+    System::Registry::{
+        RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+        HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
+    },
+    UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN,
+    },
+};
+
+#[cfg(windows)]
+extern "system" {
+    fn CreateMutexW(
+        lp_mutex_attributes: *const core::ffi::c_void,
+        b_initial_owner: i32,
+        lp_name: *const u16,
+    ) -> HANDLE;
+}
+
+fn to_wide(s: &str) -> Vec<u16> {
+    OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+}
+
+pub struct SingleInstanceGuard {
+    #[cfg(windows)]
+    handle: HANDLE,
+}
+
+#[cfg(windows)]
+unsafe impl Send for SingleInstanceGuard {}
+#[cfg(windows)]
+unsafe impl Sync for SingleInstanceGuard {}
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        unsafe {
+            if !self.handle.is_null() {
+                CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
+/// Acquire a Windows named mutex. Returns `Ok(Some(guard))` if we are the primary instance,
+/// or `Ok(None)` if another instance is already running.
+pub fn acquire_single_instance(mutex_name: &str) -> Option<SingleInstanceGuard> {
+    #[cfg(windows)]
+    unsafe {
+        let wide = to_wide(mutex_name);
+        let handle = CreateMutexW(std::ptr::null(), 0, wide.as_ptr());
+        if handle.is_null() {
+            return Some(SingleInstanceGuard { handle });
+        }
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            CloseHandle(handle);
+            return None;
+        }
+        Some(SingleInstanceGuard { handle })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = mutex_name;
+        Some(SingleInstanceGuard {})
+    }
+}
+
+/// Enable Windows 11 dark title bar and rounded window corners.
+pub fn apply_windows_dwm(hwnd_raw: isize, dark: bool) {
+    #[cfg(windows)]
+    unsafe {
+        let hwnd = hwnd_raw as HWND;
+        let val: i32 = if dark { 1 } else { 0 };
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+            &val as *const i32 as *const _,
+            std::mem::size_of::<i32>() as u32,
+        );
+        // DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_ROUND = 2 (silently ignored on Win10)
+        let corner: i32 = 2;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            33,
+            &corner as *const i32 as *const _,
+            std::mem::size_of::<i32>() as u32,
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (hwnd_raw, dark);
+    }
+}
+
+pub fn open_folder_in_explorer(path: &std::path::Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg(path)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const APP_REG_NAME: &str = "MasqueLanternStudio";
+
+pub fn is_autostart_enabled() -> bool {
+    #[cfg(windows)]
+    unsafe {
+        let subkey = to_wide(RUN_KEY);
+        let val_name = to_wide(APP_REG_NAME);
+        let mut hkey = std::ptr::null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+            return false;
+        }
+        let mut size: u32 = 0;
+        let res = RegQueryValueExW(
+            hkey,
+            val_name.as_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut size,
+        );
+        RegCloseKey(hkey);
+        res == 0 && size > 0
+    }
+    #[cfg(not(windows))]
+    false
+}
+
+pub fn set_autostart(enabled: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    unsafe {
+        let subkey = to_wide(RUN_KEY);
+        let val_name = to_wide(APP_REG_NAME);
+        let mut hkey = std::ptr::null_mut();
+        let rc = RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_WRITE, &mut hkey);
+        if rc != 0 {
+            return Err(format!("Failed to open HKCU Run key (code {rc})"));
+        }
+        let res = if enabled {
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            let cmd = format!("\"{}\" --minimized", exe.display());
+            let wide_cmd = to_wide(&cmd);
+            let bytes_len = (wide_cmd.len() * 2) as u32;
+            RegSetValueExW(
+                hkey,
+                val_name.as_ptr(),
+                0,
+                REG_SZ,
+                wide_cmd.as_ptr() as *const u8,
+                bytes_len,
+            )
+        } else {
+            let r = RegDeleteValueW(hkey, val_name.as_ptr());
+            if r == 2 { 0 } else { r } // ERROR_FILE_NOT_FOUND is fine
+        };
+        RegCloseKey(hkey);
+        if res == 0 {
+            Ok(())
+        } else {
+            Err(format!("Registry write failed (code {res})"))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = enabled;
+        Ok(())
+    }
+}
+
+/// Validate saved window geometry against current virtual desktop bounds (multi-monitor safe).
+pub fn sanitize_geometry(g: WindowGeometry) -> WindowGeometry {
+    let width = g.width.clamp(820, 3840);
+    let height = g.height.clamp(560, 2160);
+    #[cfg(windows)]
+    unsafe {
+        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1280);
+        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(720);
+        let x = if g.x < vx - 100 || g.x > vx + vw - 120 {
+            100
+        } else {
+            g.x
+        };
+        let y = if g.y < vy - 40 || g.y > vy + vh - 120 {
+            80
+        } else {
+            g.y
+        };
+        WindowGeometry {
+            x,
+            y,
+            width,
+            height,
+            maximized: g.maximized,
+        }
+    }
+    #[cfg(not(windows))]
+    WindowGeometry {
+        x: g.x.max(0),
+        y: g.y.max(0),
+        width,
+        height,
+        maximized: g.maximized,
+    }
+}
+
+fn is_virtual_adapter_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        "vethernet",
+        "wsl",
+        "docker",
+        "hyper-v",
+        "loopback",
+        "virtual",
+        "tun",
+        "tap",
+        "wintun",
+        "wireguard",
+        "sing-box",
+        "meta",
+        "tailscale",
+        "zerotier",
+        "nordlynx",
+        "clash",
+        "mihomo",
+        "vmware",
+        "vbox",
+        "npcap",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+pub fn get_lan_ipv4() -> Option<String> {
+    if let Ok(ifaces) = local_ip_address::list_afinet_netifas() {
+        let mut candidates: Vec<(u8, String)> = Vec::new();
+        for (name, ip) in ifaces {
+            let std::net::IpAddr::V4(v4) = ip else { continue };
+            if v4.is_loopback() || v4.is_link_local() || v4.is_unspecified() {
+                continue;
+            }
+            if is_virtual_adapter_name(&name) {
+                continue;
+            }
+            let o = v4.octets();
+            // Skip CGNAT (100.64.0.0/10) and common virtual TUN/VPN adapters
+            if (o[0] == 100 && (o[1] & 0xC0) == 64)
+                || (o[0] == 10 && o[1] == 10 && o[2] == 1 && o[3] == 1)
+                || (o[0] == 172 && (o[1] == 16 || o[1] == 19) && o[2] == 0)
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+            {
+                continue;
+            }
+            let prio = if o[0] == 192 && o[1] == 168 {
+                0
+            } else if o[0] == 10 {
+                1
+            } else if o[0] == 172 && (16..=31).contains(&o[1]) {
+                2
+            } else {
+                3
+            };
+            candidates.push((prio, v4.to_string()));
+        }
+        candidates.sort_by_key(|(p, _)| *p);
+        if let Some((_, best)) = candidates.into_iter().next() {
+            return Some(best);
+        }
+    }
+    local_ip_address::local_ip().ok().and_then(|ip| {
+        if ip.is_ipv4() && !ip.is_loopback() {
+            Some(ip.to_string())
+        } else {
+            None
+        }
+    })
+}
+
+/// Return the embedded 64x64 RGBA flagship app/tray icon.
+pub fn generate_app_icon_rgba() -> (Vec<u8>, u32, u32) {
+    let bytes: &[u8] = include_bytes!("../assets/icon_64.rgba");
+    (bytes.to_vec(), 64, 64)
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct CryptoApiBlob {
+    cb_data: u32,
+    pb_data: *mut u8,
+}
+
+#[cfg(windows)]
+#[link(name = "crypt32")]
+extern "system" {
+    fn CryptProtectData(
+        p_data_in: *const CryptoApiBlob,
+        sz_data_descr: *const u16,
+        p_optional_entropy: *const CryptoApiBlob,
+        pv_reserved: *mut core::ffi::c_void,
+        p_prompt_struct: *mut core::ffi::c_void,
+        dw_flags: u32,
+        p_data_out: *mut CryptoApiBlob,
+    ) -> i32;
+
+    fn CryptUnprotectData(
+        p_data_in: *const CryptoApiBlob,
+        ppsz_data_descr: *mut *mut u16,
+        p_optional_entropy: *const CryptoApiBlob,
+        pv_reserved: *mut core::ffi::c_void,
+        p_prompt_struct: *mut core::ffi::c_void,
+        dw_flags: u32,
+        p_data_out: *mut CryptoApiBlob,
+    ) -> i32;
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn LocalFree(hmem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+    fn MoveFileExW(lp_existing_file_name: *const u16, lp_new_file_name: *const u16, dw_flags: u32) -> i32;
+    fn WaitForSingleObject(h_handle: HANDLE, dw_milliseconds: u32) -> u32;
+    fn ReleaseMutex(h_mutex: HANDLE) -> i32;
+}
+
+const DPAPI_PREFIX: &str = "enc:dpapi:";
+#[cfg(windows)]
+const DPAPI_ENTROPY: &[u8] = b"MasqueLanternStudio-DPAPI-v4";
+#[cfg(windows)]
+const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+
+pub fn is_dpapi_available() -> bool {
+    cfg!(windows)
+}
+
+pub fn is_dpapi_ciphertext(s: &str) -> bool {
+    s.starts_with(DPAPI_PREFIX)
+}
+
+pub struct CrossProcessLock {
+    #[cfg(windows)]
+    handle: HANDLE,
+}
+
+#[cfg(windows)]
+unsafe impl Send for CrossProcessLock {}
+#[cfg(windows)]
+unsafe impl Sync for CrossProcessLock {}
+
+impl Drop for CrossProcessLock {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        unsafe {
+            if !self.handle.is_null() {
+                ReleaseMutex(self.handle);
+                CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
+pub fn acquire_cross_process_lock(name: &str) -> Option<CrossProcessLock> {
+    #[cfg(windows)]
+    unsafe {
+        let wide = to_wide(name);
+        let handle = CreateMutexW(std::ptr::null(), 0, wide.as_ptr());
+        if handle.is_null() {
+            return None;
+        }
+        // Wait up to 5 seconds; WAIT_OBJECT_0 (0) or WAIT_ABANDONED (0x80) both grant ownership
+        let wait_res = WaitForSingleObject(handle, 5000);
+        if wait_res == 0 || wait_res == 0x80 {
+            Some(CrossProcessLock { handle })
+        } else {
+            CloseHandle(handle);
+            None
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = name;
+        Some(CrossProcessLock {})
+    }
+}
+
+pub fn dpapi_encrypt_string(plain: &str) -> Result<String, String> {
+    if plain.is_empty() || plain.starts_with(DPAPI_PREFIX) {
+        return Ok(plain.to_string());
+    }
+    #[cfg(windows)]
+    {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let mut in_bytes = plain.as_bytes().to_vec();
+        let mut entropy_bytes = DPAPI_ENTROPY.to_vec();
+        let in_blob = CryptoApiBlob {
+            cb_data: in_bytes.len() as u32,
+            pb_data: in_bytes.as_mut_ptr(),
+        };
+        let entropy_blob = CryptoApiBlob {
+            cb_data: entropy_bytes.len() as u32,
+            pb_data: entropy_bytes.as_mut_ptr(),
+        };
+        let mut out_blob = CryptoApiBlob {
+            cb_data: 0,
+            pb_data: std::ptr::null_mut(),
+        };
+        let ok = unsafe {
+            CryptProtectData(
+                &in_blob,
+                std::ptr::null(),
+                &entropy_blob,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out_blob,
+            )
+        };
+        crate::security::zeroize_bytes(&mut in_bytes);
+        crate::security::zeroize_bytes(&mut entropy_bytes);
+        if ok == 0 || out_blob.pb_data.is_null() {
+            return Err("DPAPI CryptProtectData failed".into());
+        }
+        let cipher = unsafe {
+            let slice = std::slice::from_raw_parts_mut(out_blob.pb_data, out_blob.cb_data as usize);
+            let copy = slice.to_vec();
+            crate::security::zeroize_bytes(slice);
+            LocalFree(out_blob.pb_data as *mut core::ffi::c_void);
+            copy
+        };
+        Ok(format!("{DPAPI_PREFIX}{}", STANDARD.encode(&cipher)))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(plain.to_string())
+    }
+}
+
+pub fn dpapi_decrypt_string(stored: &str) -> Result<String, String> {
+    let Some(b64) = stored.strip_prefix(DPAPI_PREFIX) else {
+        return Ok(stored.to_string());
+    };
+    #[cfg(windows)]
+    {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let mut cipher = STANDARD
+            .decode(b64.trim())
+            .map_err(|e| format!("Invalid DPAPI base64 payload: {e}"))?;
+        let mut entropy_bytes = DPAPI_ENTROPY.to_vec();
+        let in_blob = CryptoApiBlob {
+            cb_data: cipher.len() as u32,
+            pb_data: cipher.as_mut_ptr(),
+        };
+        let entropy_blob = CryptoApiBlob {
+            cb_data: entropy_bytes.len() as u32,
+            pb_data: entropy_bytes.as_mut_ptr(),
+        };
+        let mut out_blob = CryptoApiBlob {
+            cb_data: 0,
+            pb_data: std::ptr::null_mut(),
+        };
+        let ok = unsafe {
+            CryptUnprotectData(
+                &in_blob,
+                std::ptr::null_mut(),
+                &entropy_blob,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out_blob,
+            )
+        };
+        crate::security::zeroize_bytes(&mut entropy_bytes);
+        if ok == 0 || out_blob.pb_data.is_null() {
+            return Err("DPAPI CryptUnprotectData failed".into());
+        }
+        let plain_bytes = unsafe {
+            let slice = std::slice::from_raw_parts_mut(out_blob.pb_data, out_blob.cb_data as usize);
+            let copy = slice.to_vec();
+            crate::security::zeroize_bytes(slice);
+            LocalFree(out_blob.pb_data as *mut core::ffi::c_void);
+            copy
+        };
+        let res = String::from_utf8(plain_bytes).map_err(|e| format!("Invalid UTF-8 from DPAPI: {e}"));
+        res
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = b64;
+        Err("DPAPI encrypted secret cannot be decrypted on non-Windows host".into())
+    }
+}
+
+pub fn atomic_replace_file(src: &std::path::Path, dst: &std::path::Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+        const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+        let w_src = to_wide(&src.to_string_lossy());
+        let w_dst = to_wide(&dst.to_string_lossy());
+        let ok = unsafe {
+            MoveFileExW(
+                w_src.as_ptr(),
+                w_dst.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok != 0 {
+            Ok(())
+        } else {
+            Err(format!("MoveFileExW failed: {}", std::io::Error::last_os_error()))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(src, dst).map_err(|e| e.to_string())
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SystemProxySnapshot {
+    pub proxy_enable: u32,
+    pub proxy_server: String,
+    pub proxy_override: String,
+}
+
+#[cfg(windows)]
+#[link(name = "wininet")]
+extern "system" {
+    fn InternetSetOptionW(
+        h_internet: *mut core::ffi::c_void,
+        dw_option: u32,
+        lp_buffer: *mut core::ffi::c_void,
+        dw_buffer_length: u32,
+    ) -> i32;
+}
+
+#[cfg(windows)]
+#[link(name = "advapi32")]
+extern "system" {
+    fn OpenProcessToken(
+        process_handle: isize,
+        desired_access: u32,
+        token_handle: *mut isize,
+    ) -> i32;
+    fn GetTokenInformation(
+        token_handle: isize,
+        token_information_class: u32,
+        token_information: *mut core::ffi::c_void,
+        token_information_length: u32,
+        return_length: *mut u32,
+    ) -> i32;
+}
+
+#[cfg(windows)]
+#[link(name = "shell32")]
+extern "system" {
+    fn ShellExecuteW(
+        hwnd: isize,
+        lp_operation: *const u16,
+        lp_file: *const u16,
+        lp_parameters: *const u16,
+        lp_directory: *const u16,
+        n_show_cmd: i32,
+    ) -> isize;
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetCurrentProcess() -> isize;
+}
+
+pub fn is_elevated_admin() -> bool {
+    #[cfg(windows)]
+    unsafe {
+        const TOKEN_QUERY: u32 = 0x0008;
+        const TOKEN_ELEVATION_CLASS: u32 = 20;
+        let mut token: isize = 0;
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return false;
+        }
+        let mut elevation: u32 = 0;
+        let mut ret_len: u32 = 0;
+        let ok = GetTokenInformation(
+            token,
+            TOKEN_ELEVATION_CLASS,
+            (&mut elevation as *mut u32).cast::<core::ffi::c_void>(),
+            std::mem::size_of::<u32>() as u32,
+            &mut ret_len,
+        );
+        CloseHandle(token as HANDLE);
+        ok != 0 && elevation != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+pub fn relaunch_as_admin() -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        let arg_str = args.join(" ");
+        let w_verb = to_wide("runas");
+        let w_exe = to_wide(&exe.to_string_lossy());
+        let w_args = to_wide(&arg_str);
+        let rc = unsafe {
+            ShellExecuteW(
+                0,
+                w_verb.as_ptr(),
+                w_exe.as_ptr(),
+                if arg_str.is_empty() {
+                    core::ptr::null()
+                } else {
+                    w_args.as_ptr()
+                },
+                core::ptr::null(),
+                1,
+            )
+        };
+        if rc > 32 {
+            Ok(())
+        } else {
+            Err(format!("UAC elevation declined or failed (code {rc})"))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        Err("Admin elevation is only supported on Windows".into())
+    }
+}
+
+#[cfg(windows)]
+fn notify_wininet_proxy_changed() {
+    unsafe {
+        const INTERNET_OPTION_REFRESH: u32 = 37;
+        const INTERNET_OPTION_SETTINGS_CHANGED: u32 = 39;
+        InternetSetOptionW(core::ptr::null_mut(), INTERNET_OPTION_SETTINGS_CHANGED, core::ptr::null_mut(), 0);
+        InternetSetOptionW(core::ptr::null_mut(), INTERNET_OPTION_REFRESH, core::ptr::null_mut(), 0);
+    }
+}
+
+#[cfg(windows)]
+fn reg_query_value(name: &str) -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let out = std::process::Command::new("reg")
+        .args([
+            "query",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+            "/v",
+            name,
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with(name) {
+            let parts: Vec<&str> = trimmed.splitn(3, "    ").collect();
+            if parts.len() == 3 {
+                return Some(parts[2].trim().to_string());
+            }
+            if let Some(idx) = trimmed.find("REG_") {
+                let after = &trimmed[idx..];
+                if let Some(ws) = after.find(char::is_whitespace) {
+                    return Some(after[ws..].trim().to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn reg_set_value(name: &str, reg_type: &str, value: &str) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let out = std::process::Command::new("reg")
+        .args([
+            "add",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+            "/v",
+            name,
+            "/t",
+            reg_type,
+            "/d",
+            value,
+            "/f",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("reg add {name} failed: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "reg add {name} exited {}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        ))
+    }
+}
+
+pub fn enable_windows_system_proxy(listen_port: u16) -> Result<SystemProxySnapshot, String> {
+    #[cfg(windows)]
+    {
+        let prev_enable = reg_query_value("ProxyEnable")
+            .and_then(|v| {
+                let s = v.trim();
+                if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+                    u32::from_str_radix(hex, 16).ok()
+                } else {
+                    s.parse::<u32>().ok()
+                }
+            })
+            .unwrap_or(0);
+        let prev_server = reg_query_value("ProxyServer").unwrap_or_default();
+        let prev_override = reg_query_value("ProxyOverride").unwrap_or_default();
+        let snapshot = SystemProxySnapshot {
+            proxy_enable: prev_enable,
+            proxy_server: prev_server,
+            proxy_override: prev_override,
+        };
+
+        let server_str = format!("127.0.0.1:{listen_port}");
+        let bypass_str = "localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;192.168.*;<local>";
+        reg_set_value("ProxyEnable", "REG_DWORD", "1")?;
+        reg_set_value("ProxyServer", "REG_SZ", &server_str)?;
+        reg_set_value("ProxyOverride", "REG_SZ", bypass_str)?;
+        notify_wininet_proxy_changed();
+        Ok(snapshot)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = listen_port;
+        Ok(SystemProxySnapshot::default())
+    }
+}
+
+pub fn restore_windows_system_proxy(snapshot: &SystemProxySnapshot) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        reg_set_value("ProxyEnable", "REG_DWORD", &snapshot.proxy_enable.to_string())?;
+        reg_set_value("ProxyServer", "REG_SZ", &snapshot.proxy_server)?;
+        if !snapshot.proxy_override.is_empty() {
+            reg_set_value("ProxyOverride", "REG_SZ", &snapshot.proxy_override)?;
+        }
+        notify_wininet_proxy_changed();
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = snapshot;
+        Ok(())
+    }
+}
+
+pub fn find_wintun_dll() -> Option<std::path::PathBuf> {
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("wintun.dll"));
+            candidates.push(dir.join("core").join("wintun.dll"));
+            candidates.push(dir.join("data").join("wintun.dll"));
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("wintun.dll"));
+        candidates.push(cwd.join("data").join("wintun.dll"));
+    }
+    candidates.push(std::path::PathBuf::from(r"D:\Program Files\V2RayN\bin\Xray\wintun.dll"));
+    candidates.push(std::path::PathBuf::from(r"D:\Program Files\V2RayN\bin\mihomo\wintun.dll"));
+    candidates.push(std::path::PathBuf::from(r"D:\Program Files\V2RayN\bin\sing_box\wintun.dll"));
+    candidates.into_iter().find(|p| p.is_file())
+}

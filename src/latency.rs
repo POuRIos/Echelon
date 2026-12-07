@@ -1,0 +1,2517 @@
+use crate::core_check::detect_psiphon_binaries;
+use crate::mixed::exit_pin::{expand_country_preference, is_google_friendly};
+use crate::models::{
+    ConnectivityProbeResult, DeepCheckProbe, DeepCheckReport, HopIpCheck, IpCheckerSample,
+    IpLeakAuditReport, LatencyResult, LatencyTarget, MixedSettings, NetworkTrace,
+    PsiphonDetectReport, PsiphonPortProbe, ValidationCheck,
+};
+use rand::Rng;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{lookup_host, TcpStream, UdpSocket};
+use tokio::process::Command;
+use tokio::sync::Semaphore;
+
+pub const DEFAULT_CONNECTIVITY_URLS: &[(&str, &str)] = &[
+    ("Google Android 204", "http://connectivitycheck.gstatic.com/generate_204"),
+    ("Google Clients3 204", "http://clients3.google.com/generate_204"),
+    ("Google Static 204", "http://www.gstatic.com/generate_204"),
+    ("Cloudflare Captive 204", "http://cp.cloudflare.com/generate_204"),
+    ("Apple Captive Detect", "http://captive.apple.com/hotspot-detect.html"),
+    ("Microsoft NCSI Connect", "http://www.msftconnecttest.com/connecttest.txt"),
+    ("Firefox DetectPortal", "http://detectportal.firefox.com/success.txt"),
+];
+
+pub const PSIPHON_REGIONS: &[&str] = &[
+    "AUTO", "QA", "OM", "AE", "SA", "BH", "KW", "JO", "TR",
+    "DE", "NL", "GB", "FR", "CH", "SE", "FI", "AT", "NO", "PL", "IT", "ES", "IE",
+    "US", "CA", "BR",
+    "JP", "SG", "KR", "AU", "TW", "IN",
+];
+
+pub fn colo_to_region(colo: &str) -> Option<&'static str> {
+    match colo.trim().to_ascii_uppercase().as_str() {
+        "DOH" => Some("QA · Doha"),
+        "MCT" => Some("OM · Muscat"),
+        "DXB" => Some("AE · Dubai"),
+        "RUH" => Some("SA · Riyadh"),
+        "JED" => Some("SA · Jeddah"),
+        "DMM" => Some("SA · Dammam"),
+        "BAH" => Some("BH · Manama"),
+        "KWI" => Some("KW · Kuwait"),
+        "AMM" => Some("JO · Amman"),
+        "IST" => Some("TR · Istanbul"),
+        "FRA" => Some("DE · Frankfurt"),
+        "MUC" => Some("DE · Munich"),
+        "AMS" => Some("NL · Amsterdam"),
+        "LHR" => Some("GB · London"),
+        "CDG" => Some("FR · Paris"),
+        "ZRH" => Some("CH · Zurich"),
+        "ARN" => Some("SE · Stockholm"),
+        "HEL" => Some("FI · Helsinki"),
+        "VIE" => Some("AT · Vienna"),
+        "OSL" => Some("NO · Oslo"),
+        "WAW" => Some("PL · Warsaw"),
+        "MXP" => Some("IT · Milan"),
+        "MAD" => Some("ES · Madrid"),
+        "DUB" => Some("IE · Dublin"),
+        "IAD" => Some("US · Ashburn"),
+        "EWR" => Some("US · Newark"),
+        "LAX" => Some("US · Los Angeles"),
+        "SJC" => Some("US · San Jose"),
+        "YYZ" => Some("CA · Toronto"),
+        "NRT" => Some("JP · Tokyo"),
+        "SIN" => Some("SG · Singapore"),
+        "ICN" => Some("KR · Seoul"),
+        "SYD" => Some("AU · Sydney"),
+        _ => None,
+    }
+}
+
+static SHARED_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+fn shared_http_client() -> Result<&'static reqwest::Client, String> {
+    if let Some(c) = SHARED_HTTP_CLIENT.get() {
+        return Ok(c);
+    }
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent(concat!("MasqueLanternStudio/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let _ = SHARED_HTTP_CLIENT.set(client);
+    Ok(SHARED_HTTP_CLIENT.get().expect("initialized shared client"))
+}
+
+pub fn is_valid_quic_vn_packet(buf: &[u8]) -> bool {
+    buf.len() >= 7 && (buf[0] & 0x80) != 0 && buf[1..5] == [0, 0, 0, 0]
+}
+
+pub async fn probe_quic(host: &str, port: u16, timeout_ms: u64) -> Result<u64, String> {
+    let addrs: Vec<SocketAddr> = lookup_host((host, port))
+        .await
+        .map_err(|e| format!("DNS lookup failed: {e}"))?
+        .collect();
+    let remote = addrs
+        .into_iter()
+        .next()
+        .ok_or_else(|| "No address resolved".to_string())?;
+
+    let bind_addr = if remote.is_ipv6() {
+        "[::]:0"
+    } else {
+        "0.0.0.0:0"
+    };
+    let sock = UdpSocket::bind(bind_addr)
+        .await
+        .map_err(|e| format!("UDP bind failed: {e}"))?;
+    sock.connect(remote)
+        .await
+        .map_err(|e| format!("UDP connect failed: {e}"))?;
+
+    for attempt in 0..2 {
+        let mut pkt = [0u8; 1200];
+        {
+            let mut rng = rand::thread_rng();
+            pkt[0] = 0xC0 | (rng.gen::<u8>() & 0x0F);
+            pkt[1..5].copy_from_slice(&[0x1a, 0x1a, 0x1a, 0x1a]);
+            pkt[5] = 8;
+            rng.fill(&mut pkt[6..14]);
+            pkt[14] = 8;
+            rng.fill(&mut pkt[15..23]);
+        }
+
+        let start = Instant::now();
+        sock.send(&pkt)
+            .await
+            .map_err(|e| format!("UDP send failed: {e}"))?;
+
+        let mut buf = [0u8; 1500];
+        match tokio::time::timeout(Duration::from_millis(timeout_ms), sock.recv(&mut buf)).await {
+            Ok(Ok(n)) => {
+                if is_valid_quic_vn_packet(&buf[..n]) {
+                    return Ok(start.elapsed().as_millis().max(1) as u64);
+                } else {
+                    return Err("unexpected non-QUIC UDP reply".into());
+                }
+            }
+            Ok(Err(e)) => return Err(format!("UDP recv error: {e}")),
+            Err(_) => {
+                if attempt == 0 {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+            }
+        }
+    }
+    Err("no UDP/QUIC reply (obfuscated server or UDP filtered)".into())
+}
+
+pub fn compute_quality_grade(ok: bool, avg_ms: Option<u64>, jitter_ms: Option<u64>, loss_pct: u8) -> String {
+    if !ok || loss_pct >= 100 {
+        return "F".into();
+    }
+    let ms = avg_ms.unwrap_or(9999);
+    let j = jitter_ms.unwrap_or(0);
+    if loss_pct == 0 && ms <= 120 && j <= 25 {
+        "A+".into()
+    } else if loss_pct == 0 && ms <= 220 && j <= 50 {
+        "A".into()
+    } else if loss_pct <= 34 && ms <= 380 && j <= 90 {
+        "B".into()
+    } else if loss_pct <= 34 && ms <= 650 {
+        "C".into()
+    } else if ms <= 1200 {
+        "D".into()
+    } else {
+        "F".into()
+    }
+}
+
+fn parse_http_url_parts(raw: &str) -> Result<(bool, String, u16, String), String> {
+    let url = reqwest::Url::parse(raw.trim()).map_err(|e| format!("Invalid URL: {e}"))?;
+    let is_https = match url.scheme() {
+        "http" => false,
+        "https" => true,
+        other => return Err(format!("Unsupported scheme '{other}'")),
+    };
+    let host = url
+        .host_str()
+        .ok_or_else(|| "URL missing host".to_string())?
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string();
+    let port = url
+        .port_or_known_default()
+        .unwrap_or(if is_https { 443 } else { 80 });
+    let mut path = url.path().to_string();
+    if path.is_empty() {
+        path = "/".into();
+    }
+    if let Some(q) = url.query() {
+        path.push('?');
+        path.push_str(q);
+    }
+    Ok((is_https, host, port, path))
+}
+
+fn format_sock_addr(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// Pure-Rust RFC 1928 SOCKS5 + HTTP/1.1 GET prober (zero external dependencies).
+/// Returns `(status_code, body, real_delay_ms)`.
+pub async fn socks5_http_get(
+    socks_host: &str,
+    socks_port: u16,
+    target_host: &str,
+    target_port: u16,
+    path: &str,
+    timeout_ms: u64,
+) -> Result<(u16, String, u64), String> {
+    let socks_addr = format_sock_addr(socks_host.trim(), socks_port);
+    let fut = async move {
+        let mut stream = TcpStream::connect(&socks_addr)
+            .await
+            .map_err(|e| format!("SOCKS5 connect failed ({socks_addr}): {e}"))?;
+
+        // 1. RFC 1928 Greeting: VER=5, NMETHODS=1, NO_AUTH=0
+        stream
+            .write_all(&[0x05, 0x01, 0x00])
+            .await
+            .map_err(|e| format!("SOCKS5 greeting write failed: {e}"))?;
+        let mut greet_resp = [0u8; 2];
+        stream
+            .read_exact(&mut greet_resp)
+            .await
+            .map_err(|e| format!("SOCKS5 greeting read failed: {e}"))?;
+        if greet_resp != [0x05, 0x00] {
+            return Err(format!(
+                "SOCKS5 auth rejected (ver={}, method={})",
+                greet_resp[0], greet_resp[1]
+            ));
+        }
+
+        // 2. RFC 1928 CONNECT request
+        let mut req = Vec::with_capacity(64);
+        req.extend_from_slice(&[0x05, 0x01, 0x00]);
+        if let Ok(ip) = target_host.parse::<IpAddr>() {
+            match ip {
+                IpAddr::V4(v4) => {
+                    req.push(0x01);
+                    req.extend_from_slice(&v4.octets());
+                }
+                IpAddr::V6(v6) => {
+                    req.push(0x04);
+                    req.extend_from_slice(&v6.octets());
+                }
+            }
+        } else {
+            let hb = target_host.as_bytes();
+            if hb.len() > 255 {
+                return Err("Target hostname exceeds 255 bytes".into());
+            }
+            req.push(0x03);
+            req.push(hb.len() as u8);
+            req.extend_from_slice(hb);
+        }
+        req.extend_from_slice(&target_port.to_be_bytes());
+        stream
+            .write_all(&req)
+            .await
+            .map_err(|e| format!("SOCKS5 CONNECT write failed: {e}"))?;
+
+        let mut hdr = [0u8; 4];
+        stream
+            .read_exact(&mut hdr)
+            .await
+            .map_err(|e| format!("SOCKS5 CONNECT read failed: {e}"))?;
+        if hdr[0] != 0x05 {
+            return Err(format!("Invalid SOCKS5 reply version {}", hdr[0]));
+        }
+        if hdr[1] != 0x00 {
+            return Err(format!("SOCKS5 CONNECT error code 0x{:02X}", hdr[1]));
+        }
+        // Consume BND.ADDR + BND.PORT
+        match hdr[3] {
+            0x01 => {
+                let mut skip = [0u8; 6];
+                stream
+                    .read_exact(&mut skip)
+                    .await
+                    .map_err(|e| format!("SOCKS5 BND.ADDR read failed: {e}"))?;
+            }
+            0x03 => {
+                let mut len_b = [0u8; 1];
+                stream
+                    .read_exact(&mut len_b)
+                    .await
+                    .map_err(|e| format!("SOCKS5 BND domain len failed: {e}"))?;
+                let mut skip = vec![0u8; len_b[0] as usize + 2];
+                stream
+                    .read_exact(&mut skip)
+                    .await
+                    .map_err(|e| format!("SOCKS5 BND domain read failed: {e}"))?;
+            }
+            0x04 => {
+                let mut skip = [0u8; 18];
+                stream
+                    .read_exact(&mut skip)
+                    .await
+                    .map_err(|e| format!("SOCKS5 BND IPv6 read failed: {e}"))?;
+            }
+            other => return Err(format!("Unknown SOCKS5 ATYP 0x{other:02X}")),
+        }
+
+        // 3. Send HTTP/1.1 request and measure end-to-end RTT
+        if target_host.contains('\r')
+            || target_host.contains('\n')
+            || path.contains('\r')
+            || path.contains('\n')
+        {
+            return Err("Invalid CR/LF in HTTP target".into());
+        }
+        let req_path = if path.starts_with('/') {
+            path.to_string()
+        } else {
+            format!("/{path}")
+        };
+        let host_hdr = if target_host.contains(':') && !target_host.starts_with('[') {
+            if target_port == 80 {
+                format!("[{target_host}]")
+            } else {
+                format!("[{target_host}]:{target_port}")
+            }
+        } else if target_port == 80 {
+            target_host.to_string()
+        } else {
+            format!("{target_host}:{target_port}")
+        };
+        let http_req = format!(
+            "GET {req_path} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: MasqueLanternStudio/8.0.0\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+        );
+        let t0 = Instant::now();
+        stream
+            .write_all(http_req.as_bytes())
+            .await
+            .map_err(|e| format!("HTTP write failed: {e}"))?;
+
+        let mut buf = Vec::with_capacity(4096);
+        let mut chunk = [0u8; 2048];
+        loop {
+            let n = stream
+                .read(&mut chunk)
+                .await
+                .map_err(|e| format!("HTTP read failed: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            let take = n.min(16 * 1024 - buf.len());
+            buf.extend_from_slice(&chunk[..take]);
+            if buf.len() >= 16 * 1024 {
+                break;
+            }
+            if let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head_str = String::from_utf8_lossy(&buf[..hdr_end]);
+                let status_code = head_str
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .and_then(|s| s.parse::<u16>().ok());
+                if matches!(status_code, Some(204 | 304)) {
+                    break;
+                }
+                let content_len = head_str.lines().find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    if k.trim().eq_ignore_ascii_case("content-length") {
+                        v.trim().parse::<usize>().ok()
+                    } else {
+                        None
+                    }
+                });
+                if let Some(cl) = content_len {
+                    let body_len = buf.len().saturating_sub(hdr_end + 4);
+                    if body_len >= cl {
+                        break;
+                    }
+                }
+            }
+        }
+        let elapsed_ms = t0.elapsed().as_millis().max(1) as u64;
+        let text = String::from_utf8_lossy(&buf).into_owned();
+        let status_line = text.lines().next().unwrap_or("");
+        let status = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .ok_or_else(|| format!("Malformed HTTP response: {status_line}"))?;
+        let body = text
+            .split_once("\r\n\r\n")
+            .map(|(_, b)| b.to_string())
+            .unwrap_or_default();
+        Ok((status, body, elapsed_ms))
+    };
+
+    match tokio::time::timeout(Duration::from_millis(timeout_ms), fut).await {
+        Ok(res) => res,
+        Err(_) => Err(format!("SOCKS5 HTTP timeout ({timeout_ms}ms)")),
+    }
+}
+
+pub async fn probe_http_204_direct(url: &str, timeout_ms: u64) -> Result<(u16, u64), String> {
+    let client = shared_http_client()?;
+    let t0 = Instant::now();
+    let resp = tokio::time::timeout(Duration::from_millis(timeout_ms), client.get(url).send())
+        .await
+        .map_err(|_| format!("timeout ({timeout_ms}ms)"))?
+        .map_err(|e| e.to_string())?;
+    let code = resp.status().as_u16();
+    let ms = t0.elapsed().as_millis().max(1) as u64;
+    Ok((code, ms))
+}
+
+pub async fn run_connectivity_suite(
+    custom_url: Option<&str>,
+    socks_proxy: Option<(&str, u16)>,
+) -> Vec<ConnectivityProbeResult> {
+    let mut list: Vec<(String, String)> = DEFAULT_CONNECTIVITY_URLS
+        .iter()
+        .map(|(n, u)| {
+            if socks_proxy.is_some() && *u == "https://www.gstatic.com/generate_204" {
+                (
+                    "Google Static 204 (HTTP via SOCKS5)".to_string(),
+                    "http://www.gstatic.com/generate_204".to_string(),
+                )
+            } else {
+                ((*n).to_string(), (*u).to_string())
+            }
+        })
+        .collect();
+    if let Some(u) = custom_url.map(str::trim).filter(|s| !s.is_empty()) {
+        if !list.iter().any(|(_, existing)| existing == u) {
+            list.insert(0, ("Custom 204 URL".into(), u.to_string()));
+        }
+    }
+
+    let socks_owned = socks_proxy.map(|(h, p)| (h.to_string(), p));
+    let mut handles = Vec::with_capacity(list.len());
+    for (name, url) in list {
+        let sp = socks_owned.clone();
+        handles.push(tokio::spawn(async move {
+            if let Some((sh, sp_port)) = sp {
+                let via = format!("socks5://{sh}:{sp_port}");
+                match parse_http_url_parts(&url) {
+                    Ok((false, host, port, path)) => {
+                        match socks5_http_get(&sh, sp_port, &host, port, &path, 4500).await {
+                            Ok((code, body, ms)) => {
+                                let low = body.to_ascii_lowercase();
+                                let ok = code == 204
+                                    || (code == 200
+                                        && (low.contains("success")
+                                            || low.contains("microsoft connect test")));
+                                ConnectivityProbeResult {
+                                    name,
+                                    url,
+                                    ok,
+                                    status_code: Some(code),
+                                    latency_ms: Some(ms),
+                                    via,
+                                    detail: format!("SOCKS5 Real-Delay HTTP {code} ({ms}ms)"),
+                                }
+                            }
+                            Err(e) => ConnectivityProbeResult {
+                                name,
+                                url,
+                                ok: false,
+                                status_code: None,
+                                latency_ms: None,
+                                via,
+                                detail: e,
+                            },
+                        }
+                    }
+                    Ok((true, _, _, _)) => ConnectivityProbeResult {
+                        name,
+                        url,
+                        ok: false,
+                        status_code: None,
+                        latency_ms: None,
+                        via,
+                        detail: "Skipped: HTTPS URL cannot be probed over raw HTTP-over-SOCKS5; use http:// URL".into(),
+                    },
+                    Err(e) => ConnectivityProbeResult {
+                        name,
+                        url,
+                        ok: false,
+                        status_code: None,
+                        latency_ms: None,
+                        via,
+                        detail: e,
+                    },
+                }
+            } else {
+                match probe_http_204_direct(&url, 4500).await {
+                    Ok((code, ms)) => {
+                        let ok = code == 204 || code == 200 || code == 304;
+                        ConnectivityProbeResult {
+                            name,
+                            url,
+                            ok,
+                            status_code: Some(code),
+                            latency_ms: Some(ms),
+                            via: "direct".into(),
+                            detail: format!("HTTP {code} ({ms}ms)"),
+                        }
+                    }
+                    Err(e) => ConnectivityProbeResult {
+                        name,
+                        url,
+                        ok: false,
+                        status_code: None,
+                        latency_ms: None,
+                        via: "direct".into(),
+                        detail: e,
+                    },
+                }
+            }
+        }));
+    }
+
+    let mut out = Vec::with_capacity(handles.len());
+    for h in handles {
+        if let Ok(r) = h.await {
+            out.push(r);
+        }
+    }
+    out
+}
+
+fn summarize_samples(samples: &[u64]) -> (u64, u64, u64, u64) {
+    let mut sorted = samples.to_vec();
+    sorted.sort_unstable();
+    let min_ms = sorted[0];
+    let p95_ms = sorted[sorted.len() - 1];
+    let avg = (samples.iter().sum::<u64>() / samples.len() as u64).max(1);
+    let jitter = if samples.len() >= 2 {
+        let sum_diff: u64 = samples.windows(2).map(|w| w[0].abs_diff(w[1])).sum();
+        sum_diff / (samples.len() as u64 - 1)
+    } else {
+        0
+    };
+    (min_ms, avg, p95_ms, jitter)
+}
+
+pub async fn run_latency_probes(targets: Vec<LatencyTarget>) -> Vec<LatencyResult> {
+    run_precision_latency_probes(targets, "http://connectivitycheck.gstatic.com/generate_204").await
+}
+
+pub async fn run_precision_latency_probes(
+    targets: Vec<LatencyTarget>,
+    test_url: &str,
+) -> Vec<LatencyResult> {
+    let (test_host, test_port, test_path) = match parse_http_url_parts(test_url) {
+        Ok((_, h, p, path)) => (h, p, path),
+        Err(_) => (
+            "connectivitycheck.gstatic.com".to_string(),
+            80,
+            "/generate_204".to_string(),
+        ),
+    };
+
+    let sem = Arc::new(Semaphore::new(16));
+    let mut handles = Vec::with_capacity(targets.len());
+
+    for target in targets {
+        let permit = sem.clone();
+        let t_host = test_host.clone();
+        let t_path = test_path.clone();
+        handles.push(tokio::spawn(async move {
+            let _guard = permit.acquire().await.ok();
+
+            if target.transport == "socks5"
+                || target.protocol.eq_ignore_ascii_case("socks5")
+                || target.source == "psiphon"
+            {
+                let mut samples = Vec::new();
+                let mut last_status = None;
+                let mut last_err = None;
+                let max_attempts = 3u8;
+                let mut made_attempts = 0u8;
+                for i in 0..max_attempts {
+                    made_attempts += 1;
+                    match socks5_http_get(
+                        &target.host,
+                        target.port,
+                        &t_host,
+                        if test_port == 443 { 80 } else { test_port },
+                        &t_path,
+                        3500,
+                    )
+                    .await
+                    {
+                        Ok((code, _, ms)) => {
+                            last_status = Some(code);
+                            if code == 204 || code == 200 {
+                                samples.push(ms);
+                            } else {
+                                last_err = Some(format!("HTTP {code}"));
+                            }
+                        }
+                        Err(e) => {
+                            last_err = Some(e);
+                            if i == 0 {
+                                break;
+                            }
+                        }
+                    }
+                    if i + 1 < max_attempts {
+                        tokio::time::sleep(Duration::from_millis(45)).await;
+                    }
+                }
+                if !samples.is_empty() {
+                    let denom = (made_attempts as usize).max(1);
+                    let loss_pct = ((denom.saturating_sub(samples.len()) * 100) / denom) as u8;
+                    let (min_ms, avg, p95_ms, jitter) = summarize_samples(&samples);
+                    let grade = compute_quality_grade(true, Some(avg), Some(jitter), loss_pct);
+                    LatencyResult {
+                        id: target.id,
+                        name: target.name,
+                        host: target.host,
+                        port: target.port,
+                        source: target.source,
+                        protocol: target.protocol,
+                        transport: target.transport,
+                        latency_ms: Some(avg),
+                        ok: true,
+                        error: None,
+                        min_ms: Some(min_ms),
+                        jitter_ms: Some(jitter),
+                        attempts: made_attempts,
+                        p95_ms: Some(p95_ms),
+                        loss_pct,
+                        http_status: last_status,
+                        real_delay_ms: Some(avg),
+                        probe_method: "socks5_204".into(),
+                        grade,
+                        exit_ip: None,
+                    }
+                } else {
+                    LatencyResult {
+                        id: target.id,
+                        name: target.name,
+                        host: target.host,
+                        port: target.port,
+                        source: target.source,
+                        protocol: target.protocol,
+                        transport: target.transport,
+                        latency_ms: None,
+                        ok: false,
+                        error: last_err.or_else(|| Some("SOCKS5 204 failed".into())),
+                        min_ms: None,
+                        jitter_ms: None,
+                        attempts: 1,
+                        p95_ms: None,
+                        loss_pct: 100,
+                        http_status: last_status,
+                        real_delay_ms: None,
+                        probe_method: "socks5_204".into(),
+                        grade: "F".into(),
+                        exit_ip: None,
+                    }
+                }
+            } else if target.transport == "udp" {
+                let mut samples = Vec::new();
+                let mut last_err = None;
+                let mut made_attempts = 0u8;
+                for i in 0..3u8 {
+                    made_attempts += 1;
+                    match probe_quic(&target.host, target.port, 1800).await {
+                        Ok(ms) => samples.push(ms),
+                        Err(e) => {
+                            last_err = Some(e);
+                            if i == 0 {
+                                break;
+                            }
+                        }
+                    }
+                    if i < 2 {
+                        tokio::time::sleep(Duration::from_millis(35)).await;
+                    }
+                }
+                if !samples.is_empty() {
+                    let loss_pct = (((made_attempts as usize - samples.len()) * 100) / made_attempts as usize) as u8;
+                    let (min_ms, avg, p95_ms, jitter) = summarize_samples(&samples);
+                    let grade = compute_quality_grade(true, Some(avg), Some(jitter), loss_pct);
+                    LatencyResult {
+                        id: target.id,
+                        name: target.name,
+                        host: target.host,
+                        port: target.port,
+                        source: target.source,
+                        protocol: target.protocol,
+                        transport: target.transport,
+                        latency_ms: Some(avg),
+                        ok: true,
+                        error: None,
+                        min_ms: Some(min_ms),
+                        jitter_ms: Some(jitter),
+                        attempts: made_attempts,
+                        p95_ms: Some(p95_ms),
+                        loss_pct,
+                        http_status: None,
+                        real_delay_ms: None,
+                        probe_method: "quic_vn_3x".into(),
+                        grade,
+                        exit_ip: None,
+                    }
+                } else {
+                    LatencyResult {
+                        id: target.id,
+                        name: target.name,
+                        host: target.host,
+                        port: target.port,
+                        source: target.source,
+                        protocol: target.protocol,
+                        transport: target.transport,
+                        latency_ms: None,
+                        ok: false,
+                        error: last_err,
+                        min_ms: None,
+                        jitter_ms: None,
+                        attempts: made_attempts,
+                        p95_ms: None,
+                        loss_pct: 100,
+                        http_status: None,
+                        real_delay_ms: None,
+                        probe_method: "quic_vn_3x".into(),
+                        grade: "F".into(),
+                        exit_ip: None,
+                    }
+                }
+            } else {
+                let addr = format_sock_addr(&target.host, target.port);
+                let mut samples = Vec::new();
+                let mut last_err = None;
+                let mut made_attempts = 0u8;
+                for i in 0..3u8 {
+                    made_attempts += 1;
+                    let start = Instant::now();
+                    match tokio::time::timeout(Duration::from_millis(2200), TcpStream::connect(&addr)).await {
+                        Ok(Ok(stream)) => {
+                            drop(stream);
+                            let ms = start.elapsed().as_millis().max(1) as u64;
+                            samples.push(ms);
+                            if ms >= 900 {
+                                break;
+                            }
+                        }
+                        Ok(Err(e)) => {
+                            last_err = Some(e.to_string());
+                            if i == 0 {
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            last_err = Some("timeout (2.2s)".into());
+                            if i == 0 {
+                                break;
+                            }
+                        }
+                    }
+                    if i < 2 {
+                        tokio::time::sleep(Duration::from_millis(35)).await;
+                    }
+                }
+                if !samples.is_empty() {
+                    let loss_pct = (((made_attempts as usize - samples.len()) * 100) / made_attempts as usize) as u8;
+                    let (min_ms, avg, p95_ms, jitter) = summarize_samples(&samples);
+                    let grade = compute_quality_grade(true, Some(avg), Some(jitter), loss_pct);
+                    LatencyResult {
+                        id: target.id,
+                        name: target.name,
+                        host: target.host,
+                        port: target.port,
+                        source: target.source,
+                        protocol: target.protocol,
+                        transport: target.transport,
+                        latency_ms: Some(avg),
+                        ok: true,
+                        error: None,
+                        min_ms: Some(min_ms),
+                        jitter_ms: Some(jitter),
+                        attempts: made_attempts,
+                        p95_ms: Some(p95_ms),
+                        loss_pct,
+                        http_status: None,
+                        real_delay_ms: None,
+                        probe_method: "tcp_3x".into(),
+                        grade,
+                        exit_ip: None,
+                    }
+                } else {
+                    LatencyResult {
+                        id: target.id,
+                        name: target.name,
+                        host: target.host,
+                        port: target.port,
+                        source: target.source,
+                        protocol: target.protocol,
+                        transport: target.transport,
+                        latency_ms: None,
+                        ok: false,
+                        error: last_err,
+                        min_ms: None,
+                        jitter_ms: None,
+                        attempts: made_attempts,
+                        p95_ms: None,
+                        loss_pct: 100,
+                        http_status: None,
+                        real_delay_ms: None,
+                        probe_method: "tcp_3x".into(),
+                        grade: "F".into(),
+                        exit_ip: None,
+                    }
+                }
+            }
+        }));
+    }
+
+    let mut results = Vec::with_capacity(handles.len());
+    for h in handles {
+        if let Ok(res) = h.await {
+            results.push(res);
+        }
+    }
+    results.sort_by_key(|r| (!r.ok, r.real_delay_ms.or(r.latency_ms).unwrap_or(u64::MAX)));
+    results
+}
+
+struct EphemeralFileGuard(PathBuf);
+impl Drop for EphemeralFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Optional ephemeral Xray core real-delay prober (`http://connectivitycheck.gstatic.com/generate_204`).
+/// Maps target_id -> `(real_delay_ms, http_status)`.
+pub async fn probe_outbounds_with_xray_core(
+    outbounds: Vec<(String, Value)>,
+    xray_path: &str,
+    test_url: &str,
+) -> HashMap<String, (u64, u16)> {
+    let mut map = HashMap::new();
+    if outbounds.is_empty() {
+        return map;
+    }
+    let (test_host, test_port, test_path) = match parse_http_url_parts(test_url) {
+        Ok((_, h, p, path)) => (h, if p == 443 { 80 } else { p }, path),
+        Err(_) => (
+            "connectivitycheck.gstatic.com".to_string(),
+            80,
+            "/generate_204".to_string(),
+        ),
+    };
+
+    let mut reserved_listeners: Vec<std::net::TcpListener> = Vec::new();
+    let mut bindings: Vec<(String, u16, Value)> = Vec::new();
+    for (idx, (id, mut ob)) in outbounds.into_iter().take(12).enumerate() {
+        if let Ok(listener) = std::net::TcpListener::bind("127.0.0.1:0") {
+            if let Ok(addr) = listener.local_addr() {
+                let port = addr.port();
+                reserved_listeners.push(listener);
+                let ob_tag = format!("probe_ob_{idx}");
+                if let Some(obj) = ob.as_object_mut() {
+                    obj.insert("tag".into(), json!(ob_tag));
+                }
+                bindings.push((id, port, ob));
+            }
+        }
+    }
+    drop(reserved_listeners);
+    if bindings.is_empty() {
+        return map;
+    }
+
+    let mut inbounds = Vec::new();
+    let mut xray_outbounds = Vec::new();
+    let mut rules = Vec::new();
+    for (idx, (_, port, ob)) in bindings.iter().enumerate() {
+        let in_tag = format!("probe_in_{idx}");
+        let ob_tag = format!("probe_ob_{idx}");
+        inbounds.push(json!({
+            "tag": in_tag,
+            "listen": "127.0.0.1",
+            "port": port,
+            "protocol": "socks",
+            "settings": { "auth": "noauth", "udp": true }
+        }));
+        xray_outbounds.push(ob.clone());
+        rules.push(json!({
+            "type": "field",
+            "inboundTag": [in_tag],
+            "outboundTag": ob_tag
+        }));
+    }
+    xray_outbounds.push(json!({ "tag": "direct", "protocol": "freedom" }));
+
+    let cfg = json!({
+        "log": { "loglevel": "none" },
+        "inbounds": inbounds,
+        "outbounds": xray_outbounds,
+        "routing": { "domainStrategy": "AsIs", "rules": rules }
+    });
+    let tmp_path = std::env::temp_dir().join(format!("mls-xray-probe-{}.json", uuid::Uuid::new_v4()));
+    let _guard = EphemeralFileGuard(tmp_path.clone());
+    if std::fs::write(&tmp_path, serde_json::to_string(&cfg).unwrap_or_default()).is_err() {
+        return map;
+    }
+
+    let mut cmd = Command::new(xray_path);
+    cmd.args(["run", "-c", &tmp_path.display().to_string()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(0x0800_0000);
+    }
+    let Ok(mut child) = cmd.spawn() else {
+        return map;
+    };
+
+    let first_port = bindings[0].1;
+    let deadline = Instant::now() + Duration::from_millis(2500);
+    loop {
+        if let Ok(Some(_)) = child.try_wait() {
+            return map;
+        }
+        if tokio::net::TcpStream::connect(("127.0.0.1", first_port))
+            .await
+            .is_ok()
+        {
+            break;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+
+    let mut futs = Vec::with_capacity(bindings.len());
+    for (id, port, _) in &bindings {
+        let id_c = id.clone();
+        let port_c = *port;
+        let h_c = test_host.clone();
+        let p_c = test_path.clone();
+        futs.push(tokio::spawn(async move {
+            let res = socks5_http_get("127.0.0.1", port_c, &h_c, test_port, &p_c, 4000).await;
+            (id_c, res)
+        }));
+    }
+    for f in futs {
+        if let Ok((id, Ok((code, _, ms)))) = f.await {
+            if code == 204 || code == 200 {
+                map.insert(id, (ms, code));
+            }
+        }
+    }
+
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+    map
+}
+
+fn parse_trace_kv(body: &str) -> HashMap<String, String> {
+    let mut kv = HashMap::new();
+    for line in body.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            kv.insert(k.trim().to_string(), v.trim().to_string());
+        }
+    }
+    kv
+}
+
+fn ips_equal(a: &str, b: &str) -> bool {
+    match (
+        a.trim().parse::<std::net::IpAddr>(),
+        b.trim().parse::<std::net::IpAddr>(),
+    ) {
+        (Ok(ia), Ok(ib)) => ia == ib,
+        _ => a.trim().eq_ignore_ascii_case(b.trim()),
+    }
+}
+
+/// Fetch trace IP/location over a SOCKS5 proxy using plain-HTTP 200 endpoints
+/// (avoids `http://1.1.1.1/cdn-cgi/trace` which returns 301 Moved Permanently).
+pub async fn socks5_fetch_trace(
+    host: &str,
+    port: u16,
+    timeout_ms: u64,
+) -> Result<HashMap<String, String>, String> {
+    let mut first_err: Option<String> = None;
+
+    for cf_host in ["cp.cloudflare.com", "www.cloudflare.com"] {
+        match socks5_http_get(host, port, cf_host, 80, "/cdn-cgi/trace", timeout_ms).await {
+            Ok((200, body, _)) => {
+                let kv = parse_trace_kv(&body);
+                if kv.get("ip").is_some_and(|s| !s.is_empty()) {
+                    return Ok(kv);
+                }
+                first_err.get_or_insert_with(|| format!("{cf_host} trace missing ip="));
+            }
+            Ok((code, _, _)) => {
+                first_err.get_or_insert_with(|| format!("{cf_host} trace HTTP {code}"));
+            }
+            Err(e) => {
+                first_err.get_or_insert(e);
+            }
+        }
+    }
+
+    match socks5_http_get(
+        host,
+        port,
+        "ip-api.com",
+        80,
+        "/line/?fields=query,countryCode",
+        timeout_ms,
+    )
+    .await
+    {
+        Ok((200, body, _)) => {
+            let mut lines = body.lines().map(str::trim).filter(|l| !l.is_empty());
+            if let Some(ip_str) = lines.next() {
+                if ip_str.parse::<std::net::IpAddr>().is_ok() {
+                    let mut kv = HashMap::new();
+                    kv.insert("ip".to_string(), ip_str.to_string());
+                    if let Some(cc) = lines.next() {
+                        if cc.len() == 2 && cc.chars().all(|c| c.is_ascii_alphabetic()) {
+                            kv.insert("loc".to_string(), cc.to_ascii_uppercase());
+                        }
+                    }
+                    return Ok(kv);
+                }
+            }
+            Err(first_err.unwrap_or_else(|| "ip-api.com returned invalid IP".into()))
+        }
+        Ok((code, _, _)) => Err(first_err.unwrap_or_else(|| format!("ip-api.com HTTP {code}"))),
+        Err(e) => Err(first_err.unwrap_or(e)),
+    }
+}
+
+pub async fn probe_psiphon_socks(host: &str, port: u16, timeout_ms: u64) -> PsiphonPortProbe {
+    match socks5_http_get(host, port, "connectivitycheck.gstatic.com", 80, "/generate_204", timeout_ms).await {
+        Ok((code, _, ms)) => {
+            let ok = code == 204 || code == 200;
+            let (exit_ip, exit_loc) = if ok {
+                if let Ok(mut kv) = socks5_fetch_trace(host, port, timeout_ms).await {
+                    (kv.remove("ip"), kv.remove("loc"))
+                } else {
+                    (None, None)
+                }
+            } else {
+                (None, None)
+            };
+            PsiphonPortProbe {
+                host: host.to_string(),
+                port,
+                ok,
+                http_204_ms: Some(ms),
+                http_status: Some(code),
+                exit_ip,
+                exit_loc,
+                detail: if ok {
+                    format!("SOCKS5 generate_204 OK ({code}, {ms}ms)")
+                } else {
+                    format!("Unexpected HTTP {code}")
+                },
+            }
+        }
+        Err(e) => PsiphonPortProbe {
+            host: host.to_string(),
+            port,
+            ok: false,
+            http_204_ms: None,
+            http_status: None,
+            exit_ip: None,
+            exit_loc: None,
+            detail: e,
+        },
+    }
+}
+
+pub async fn detect_psiphon_status(
+    configured_host: &str,
+    configured_port: u16,
+    custom_core_dir: Option<&str>,
+) -> PsiphonDetectReport {
+    let host = if configured_host.trim().is_empty() {
+        "127.0.0.1".to_string()
+    } else {
+        configured_host.trim().to_string()
+    };
+    let mut ports = Vec::new();
+    let mut seen = HashSet::new();
+    for p in [configured_port, 1080, 1081, 1010, 8086, 10808, 10809] {
+        if p > 0 && seen.insert(p) {
+            ports.push(p);
+        }
+    }
+
+    let mut handles = Vec::with_capacity(ports.len());
+    for p in ports {
+        let h = host.clone();
+        handles.push(tokio::spawn(async move { probe_psiphon_socks(&h, p, 1800).await }));
+    }
+    let binaries = detect_psiphon_binaries(custom_core_dir).await;
+    let mut scanned_ports = Vec::new();
+    for h in handles {
+        if let Ok(res) = h.await {
+            scanned_ports.push(res);
+        }
+    }
+    let active_socks = scanned_ports.iter().find(|p| p.ok).cloned();
+    let ok = active_socks.is_some();
+    let recommendation = if let Some(ref active) = active_socks {
+        format!(
+            "Active local SOCKS5/Psiphon bridge detected at {}:{} ({}ms{}).",
+            active.host,
+            active.port,
+            active.http_204_ms.unwrap_or(0),
+            active
+                .exit_loc
+                .as_deref()
+                .map(|c| format!(", Exit {c}"))
+                .unwrap_or_default()
+        )
+    } else if !binaries.is_empty() {
+        format!(
+            "Found {} binary ({}) — start Psiphon / warp-plus --cfon to expose a local SOCKS5 port, then click Probe.",
+            binaries[0].kind, binaries[0].path
+        )
+    } else {
+        "No active Psiphon SOCKS5 listener detected on 1080/1081/1010/8086. Start Psiphon 3 or psiphon-tunnel-core or enter your SOCKS5 host/port manually.".into()
+    };
+
+    PsiphonDetectReport {
+        ok,
+        active_socks,
+        scanned_ports,
+        binaries,
+        regions: PSIPHON_REGIONS.iter().map(|s| (*s).to_string()).collect(),
+        recommendation,
+    }
+}
+
+fn parse_ip_checker_response(provider: &str, code: u16, body: &str, ms: u64) -> IpCheckerSample {
+    if code != 200 {
+        return IpCheckerSample {
+            provider: provider.to_string(),
+            ok: false,
+            latency_ms: Some(ms),
+            error: Some(format!("HTTP {code}")),
+            ..Default::default()
+        };
+    }
+    match provider {
+        "Cloudflare CP" | "Cloudflare WWW" => {
+            let mut kv = parse_trace_kv(body);
+            let ip = kv.remove("ip").filter(|s| s.parse::<IpAddr>().is_ok());
+            IpCheckerSample {
+                provider: provider.to_string(),
+                ok: ip.is_some(),
+                ip,
+                country: kv.remove("loc"),
+                colo: kv.remove("colo"),
+                latency_ms: Some(ms),
+                error: None,
+                ..Default::default()
+            }
+        }
+        "ip-api.com" => {
+            if let Ok(v) = serde_json::from_str::<Value>(body) {
+                let ip = v
+                    .get("query")
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|s| s.parse::<IpAddr>().is_ok())
+                    .map(str::to_string);
+                IpCheckerSample {
+                    provider: provider.to_string(),
+                    ok: ip.is_some(),
+                    ip,
+                    country: v.get("countryCode").and_then(|x| x.as_str()).map(|s| s.trim().to_ascii_uppercase()),
+                    city: v.get("city").and_then(|x| x.as_str()).map(str::to_string),
+                    isp: v.get("isp").and_then(|x| x.as_str()).map(str::to_string),
+                    asn: v.get("as").and_then(|x| x.as_str()).map(str::to_string),
+                    is_proxy: v.get("proxy").and_then(|x| x.as_bool()),
+                    is_hosting: v.get("hosting").and_then(|x| x.as_bool()),
+                    latency_ms: Some(ms),
+                    error: None,
+                    ..Default::default()
+                }
+            } else {
+                IpCheckerSample {
+                    provider: provider.to_string(),
+                    ok: false,
+                    latency_ms: Some(ms),
+                    error: Some("Invalid JSON from ip-api.com".into()),
+                    ..Default::default()
+                }
+            }
+        }
+        _ => {
+            let ip = body
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .filter(|s| s.parse::<IpAddr>().is_ok())
+                .map(str::to_string);
+            let ok = ip.is_some();
+            IpCheckerSample {
+                provider: provider.to_string(),
+                ok,
+                ip,
+                latency_ms: Some(ms),
+                error: if ok { None } else { Some("No IP in response".into()) },
+                ..Default::default()
+            }
+        }
+    }
+}
+
+const IP_CHECKER_ENDPOINTS: &[(&str, &str, &str)] = &[
+    ("Cloudflare CP", "cp.cloudflare.com", "/cdn-cgi/trace"),
+    ("Cloudflare WWW", "www.cloudflare.com", "/cdn-cgi/trace"),
+    (
+        "ip-api.com",
+        "ip-api.com",
+        "/json/?fields=status,countryCode,regionName,city,isp,org,as,hosting,proxy,query",
+    ),
+    ("ipify", "api.ipify.org", "/?format=text"),
+    ("icanhazip", "icanhazip.com", "/"),
+];
+
+pub async fn probe_all_ip_checkers_direct() -> Vec<IpCheckerSample> {
+    let client = match shared_http_client() {
+        Ok(c) => c.clone(),
+        Err(_) => return Vec::new(),
+    };
+    let mut handles = Vec::with_capacity(IP_CHECKER_ENDPOINTS.len());
+    for &(name, host, path) in IP_CHECKER_ENDPOINTS {
+        let cl = client.clone();
+        handles.push(tokio::spawn(async move {
+            let url = format!("http://{host}{path}");
+            let t0 = Instant::now();
+            match tokio::time::timeout(Duration::from_millis(4000), cl.get(&url).send()).await {
+                Ok(Ok(resp)) => {
+                    let code = resp.status().as_u16();
+                    let body = resp.text().await.unwrap_or_default();
+                    let ms = t0.elapsed().as_millis().max(1) as u64;
+                    parse_ip_checker_response(name, code, &body, ms)
+                }
+                Ok(Err(e)) => IpCheckerSample {
+                    provider: name.to_string(),
+                    ok: false,
+                    error: Some(e.to_string()),
+                    ..Default::default()
+                },
+                Err(_) => IpCheckerSample {
+                    provider: name.to_string(),
+                    ok: false,
+                    error: Some("timeout (4000ms)".into()),
+                    ..Default::default()
+                },
+            }
+        }));
+    }
+    let mut out = Vec::with_capacity(handles.len());
+    for h in handles {
+        if let Ok(s) = h.await {
+            out.push(s);
+        }
+    }
+    out
+}
+
+pub async fn probe_all_ip_checkers_socks(
+    socks_host: &str,
+    socks_port: u16,
+    timeout_ms: u64,
+) -> Vec<IpCheckerSample> {
+    let mut handles = Vec::with_capacity(IP_CHECKER_ENDPOINTS.len());
+    for &(name, target_host, target_path) in IP_CHECKER_ENDPOINTS {
+        let sh = socks_host.to_string();
+        handles.push(tokio::spawn(async move {
+            match socks5_http_get(&sh, socks_port, target_host, 80, target_path, timeout_ms).await {
+                Ok((code, body, ms)) => parse_ip_checker_response(name, code, &body, ms),
+                Err(e) => IpCheckerSample {
+                    provider: name.to_string(),
+                    ok: false,
+                    error: Some(e),
+                    ..Default::default()
+                },
+            }
+        }));
+    }
+    let mut out = Vec::with_capacity(handles.len());
+    for h in handles {
+        if let Ok(s) = h.await {
+            out.push(s);
+        }
+    }
+    out
+}
+
+pub async fn check_dns_poisoning() -> (bool, Vec<String>) {
+    let domains = [
+        "google.com",
+        "youtube.com",
+        "antigravity.google",
+        "cloudflare.com",
+        "telegram.org",
+    ];
+    let mut poisoned = false;
+    let mut details = Vec::new();
+    for dom in domains {
+        if let Ok(Ok(addrs)) = tokio::time::timeout(
+            Duration::from_millis(2000),
+            lookup_host((dom, 443)),
+        )
+        .await
+        {
+            for addr in addrs {
+                let ip = addr.ip();
+                let is_dpi_sinkhole = match ip {
+                    IpAddr::V4(v4) => {
+                        let o = v4.octets();
+                        (o[0] == 10 && o[1] == 10 && o[2] == 34 && (34..=37).contains(&o[3]))
+                            || v4.is_private()
+                            || v4.is_loopback()
+                    }
+                    IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified(),
+                };
+                if is_dpi_sinkhole {
+                    poisoned = true;
+                    details.push(format!("{dom} -> {ip} (DPI Sinkhole / Hijack)"));
+                }
+            }
+        }
+    }
+    (poisoned, details)
+}
+
+pub fn analyze_hop_checkers(
+    checkers: &[IpCheckerSample],
+    direct_ips: &[String],
+    hop1_ips: &[String],
+    multi_site_passed: usize,
+    multi_site_total: usize,
+    g204_ok: bool,
+) -> (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<bool>,
+    Option<bool>,
+    bool,
+    bool,
+    bool,
+    u8,
+    String,
+) {
+    let ok_ips: Vec<String> = checkers
+        .iter()
+        .filter(|c| c.ok)
+        .filter_map(|c| c.ip.clone())
+        .collect();
+
+    let primary_ip = ok_ips.first().cloned();
+    let consensus_ok = if ok_ips.is_empty() {
+        false
+    } else {
+        let first = &ok_ips[0];
+        ok_ips.iter().all(|ip| ips_equal(ip, first))
+    };
+
+    let country = checkers
+        .iter()
+        .find_map(|c| c.country.clone())
+        .or_else(|| None);
+    let colo = checkers.iter().find_map(|c| c.colo.clone());
+    let city = checkers
+        .iter()
+        .find_map(|c| c.city.clone())
+        .or_else(|| colo.as_deref().and_then(colo_to_region).map(str::to_string));
+    let isp = checkers.iter().find_map(|c| c.isp.clone());
+    let asn = checkers.iter().find_map(|c| c.asn.clone());
+    let is_proxy = checkers.iter().find_map(|c| c.is_proxy);
+    let is_hosting = checkers.iter().find_map(|c| c.is_hosting);
+
+    let leaks_direct_ip = ok_ips
+        .iter()
+        .any(|ip| direct_ips.iter().any(|d| ips_equal(ip, d)));
+    let same_as_hop1 = ok_ips
+        .iter()
+        .any(|ip| hop1_ips.iter().any(|h| ips_equal(ip, h)));
+
+    let mut score: i32 = 100;
+    if ok_ips.is_empty() {
+        score = 0;
+    } else {
+        if leaks_direct_ip {
+            score = 10;
+        } else {
+            if same_as_hop1 {
+                score -= 35;
+            }
+            if !consensus_ok {
+                score -= 25;
+            }
+            if !g204_ok {
+                score -= 25;
+            }
+            if !country.as_deref().map(is_google_friendly).unwrap_or(false) {
+                score -= 30;
+            }
+            if is_proxy == Some(true) {
+                score -= 15;
+            }
+            if multi_site_total > 0 && multi_site_passed < multi_site_total {
+                let missed = (multi_site_total - multi_site_passed) as i32;
+                score -= missed * 6;
+            }
+        }
+    }
+    let hygiene_score = score.clamp(0, 100) as u8;
+    let hygiene_grade = if ok_ips.is_empty() || leaks_direct_ip {
+        "F"
+    } else if hygiene_score >= 95 {
+        "A+"
+    } else if hygiene_score >= 85 {
+        "A"
+    } else if hygiene_score >= 72 {
+        "B"
+    } else if hygiene_score >= 55 {
+        "C"
+    } else {
+        "D"
+    }
+    .to_string();
+
+    (
+        primary_ip,
+        country,
+        colo,
+        city,
+        isp,
+        asn,
+        is_proxy,
+        is_hosting,
+        consensus_ok,
+        leaks_direct_ip,
+        same_as_hop1,
+        hygiene_score,
+        hygiene_grade,
+    )
+}
+
+pub async fn probe_hop_via_socks_with_ips(
+    label: &str,
+    host: &str,
+    port: u16,
+    direct_ips: &[String],
+    hop1_ips: &[String],
+) -> HopIpCheck {
+    let via = format!("socks5://{host}:{port}");
+    let (checkers, g204_res, suite) = tokio::join!(
+        probe_all_ip_checkers_socks(host, port, 4000),
+        socks5_http_get(host, port, "connectivitycheck.gstatic.com", 80, "/generate_204", 4000),
+        run_connectivity_suite(None, Some((host, port))),
+    );
+
+    let (generate_204_ok, generate_204_ms, generate_204_status, g_err) = match g204_res {
+        Ok((code, _, ms)) => (code == 204 || code == 200, Some(ms), Some(code), None),
+        Err(e) => (false, None, None, Some(e)),
+    };
+
+    let multi_site_total = suite.len();
+    let multi_site_passed = suite.iter().filter(|s| s.ok).count();
+
+    let (
+        ip,
+        loc,
+        colo,
+        city,
+        isp,
+        asn,
+        is_proxy_flagged,
+        is_hosting,
+        consensus_ok,
+        leaks_direct_ip,
+        same_as_hop1,
+        hygiene_score,
+        hygiene_grade,
+    ) = analyze_hop_checkers(
+        &checkers,
+        direct_ips,
+        hop1_ips,
+        multi_site_passed,
+        multi_site_total,
+        generate_204_ok,
+    );
+
+    let reachable = ip.is_some() || generate_204_ok;
+    let google_clean = generate_204_ok
+        && !leaks_direct_ip
+        && consensus_ok
+        && loc.as_deref().map(is_google_friendly).unwrap_or(false);
+
+    let ok_count = checkers.iter().filter(|c| c.ok).count();
+    let detail = if !reachable {
+        checkers
+            .iter()
+            .find_map(|c| c.error.clone())
+            .or(g_err)
+            .unwrap_or_else(|| "Unreachable SOCKS5 hop".into())
+    } else if leaks_direct_ip {
+        "LEAK: At least one IP checker returned your direct system IP!".into()
+    } else if !consensus_ok && ok_count >= 2 {
+        "WARNING: IP checkers disagree on exit IP (split-routing leak risk)!".into()
+    } else if same_as_hop1 {
+        "WARNING: Hop 2 exit IP is identical to Hop 1 IP".into()
+    } else if google_clean {
+        format!(
+            "Clean {} ({}/{} IP checkers · {}/{} sites · 204 {}ms)",
+            loc.as_deref().unwrap_or("?"),
+            ok_count,
+            checkers.len(),
+            multi_site_passed,
+            multi_site_total,
+            generate_204_ms.unwrap_or(0)
+        )
+    } else {
+        format!(
+            "Reachable ({}) · {}/{} checkers · 204={}",
+            ip.as_deref().unwrap_or("unknown"),
+            ok_count,
+            checkers.len(),
+            if generate_204_ok { "OK" } else { "FAIL" }
+        )
+    };
+
+    HopIpCheck {
+        label: label.to_string(),
+        via,
+        reachable,
+        ip,
+        loc,
+        colo,
+        warp: None,
+        generate_204_ok,
+        generate_204_ms,
+        generate_204_status,
+        google_clean,
+        leaks_direct_ip,
+        same_as_hop1,
+        detail,
+        checkers,
+        consensus_ok,
+        isp,
+        asn,
+        city,
+        is_hosting,
+        is_proxy_flagged,
+        multi_site_passed,
+        multi_site_total,
+        hygiene_score,
+        hygiene_grade,
+    }
+}
+
+pub async fn probe_hop_via_socks(
+    label: &str,
+    host: &str,
+    port: u16,
+    direct_ip: Option<&str>,
+    hop1_ip: Option<&str>,
+) -> HopIpCheck {
+    let direct_ips: Vec<String> = direct_ip.map(|s| vec![s.to_string()]).unwrap_or_default();
+    let hop1_ips: Vec<String> = hop1_ip.map(|s| vec![s.to_string()]).unwrap_or_default();
+    probe_hop_via_socks_with_ips(label, host, port, &direct_ips, &hop1_ips).await
+}
+
+pub fn evaluate_ip_leak_verdict(
+    direct: HopIpCheck,
+    hop1: Option<HopIpCheck>,
+    hop2: Option<HopIpCheck>,
+    mixed: &MixedSettings,
+) -> IpLeakAuditReport {
+    let mut checks = Vec::new();
+    let mut score: i32 = 100;
+
+    let strict_dns = mixed.tunnel.strict_exit_dns;
+    if !strict_dns {
+        score -= 20;
+    }
+    checks.push(ValidationCheck {
+        name: "Strict Exit DNS Anti-Leak".into(),
+        passed: strict_dns,
+        detail: if strict_dns {
+            "Google/Antigravity DNS resolves through Pinned-Exit (no ISP DNS leak)".into()
+        } else {
+            "strict_exit_dns is off — enable it to prevent local DNS leaks".into()
+        },
+        status: if strict_dns { "pass".into() } else { "warn".into() },
+    });
+
+    let pin_on = mixed.exit_pin.enabled;
+    if !pin_on {
+        score -= 15;
+    }
+    checks.push(ValidationCheck {
+        name: "Pinned Exit Isolation".into(),
+        passed: pin_on,
+        detail: if pin_on {
+            if mixed.psiphon.enabled && mixed.psiphon.use_as_exit {
+                format!("Pinned Exit active via Psiphon ({})", mixed.psiphon.region)
+            } else {
+                "Pinned Exit active via Lantern".into()
+            }
+        } else {
+            "Pinned Exit is disabled; Google/Antigravity shares general pool".into()
+        },
+        status: if pin_on { "pass".into() } else { "warn".into() },
+    });
+
+    let kill_switch = mixed.exit_pin.strict;
+    checks.push(ValidationCheck {
+        name: "Kill-Switch (No Direct/Pool Fallback)".into(),
+        passed: kill_switch,
+        detail: if kill_switch {
+            "Strict Kill-Switch enabled: blocks fallback if Pinned Exit drops".into()
+        } else {
+            "Non-strict mode: may fall back to Proxy-Select if exit drops".into()
+        },
+        status: if kill_switch { "pass".into() } else { "warn".into() },
+    });
+
+    let ab_stealth = crate::mixed::adblock::stealth_score(&mixed.adblock, mixed.ad_block);
+    checks.push(ValidationCheck {
+        name: "Stealth Anti-AdBlock Shield".into(),
+        passed: !mixed.ad_block || ab_stealth >= 65,
+        detail: if !mixed.ad_block {
+            "AdBlocker disabled".into()
+        } else {
+            format!(
+                "Stealth score {ab_stealth}/100 ({} · {} providers)",
+                mixed.adblock.mode,
+                mixed.adblock.providers.len()
+            )
+        },
+        status: if !mixed.ad_block || ab_stealth >= 65 {
+            "pass".into()
+        } else {
+            "warn".into()
+        },
+    });
+
+    let bad_country = mixed
+        .exit_pin
+        .country
+        .as_deref()
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .map(|raw| {
+            let prefs = expand_country_preference(raw);
+            !prefs.is_empty() && prefs.iter().all(|c| !is_google_friendly(c))
+        })
+        .unwrap_or(false);
+    if bad_country {
+        score -= 25;
+    }
+    checks.push(ValidationCheck {
+        name: "Exit Country Cleanliness".into(),
+        passed: !bad_country,
+        detail: if bad_country {
+            "Configured exit country is geo-restricted for Google/Antigravity".into()
+        } else {
+            "Exit region is Google/Antigravity compatible".into()
+        },
+        status: if bad_country { "fail".into() } else { "pass".into() },
+    });
+
+    let any_leak = hop1.as_ref().map(|h| h.leaks_direct_ip).unwrap_or(false)
+        || hop2.as_ref().map(|h| h.leaks_direct_ip).unwrap_or(false);
+    let same_hops = hop2.as_ref().map(|h| h.same_as_hop1).unwrap_or(false);
+    let split_leak = hop1
+        .as_ref()
+        .map(|h| !h.checkers.is_empty() && !h.consensus_ok)
+        .unwrap_or(false)
+        || hop2
+            .as_ref()
+            .map(|h| !h.checkers.is_empty() && !h.consensus_ok)
+            .unwrap_or(false);
+
+    if any_leak {
+        score = score.min(20);
+    }
+    if same_hops {
+        score -= 25;
+    }
+    if split_leak {
+        score -= 20;
+    }
+
+    let hop1_clean = hop1
+        .as_ref()
+        .map(|h| h.reachable && !h.leaks_direct_ip && (h.checkers.is_empty() || h.consensus_ok));
+    let hop2_clean = hop2
+        .as_ref()
+        .map(|h| h.reachable && !h.leaks_direct_ip && !h.same_as_hop1 && h.google_clean);
+
+    let (ok, verdict, summary) = if any_leak {
+        (
+            false,
+            "LEAK_DETECTED".to_string(),
+            "CRITICAL: A probed proxy hop returned your direct system IP!".to_string(),
+        )
+    } else if split_leak {
+        (
+            false,
+            "SPLIT_ROUTING_WARN".to_string(),
+            "WARNING: Multi-IP checkers returned conflicting exit IPs on a probed hop!".to_string(),
+        )
+    } else if let (Some(h1), Some(h2)) = (&hop1, &hop2) {
+        if h1.reachable && h2.reachable && !h2.same_as_hop1 && h2.google_clean {
+            (
+                true,
+                "CLEAN_DUAL_HOP".to_string(),
+                format!(
+                    "Verified zero leak: Direct ({}) ≠ Hop 1 ({}) ≠ Hop 2 ({} / {}) · 204 OK",
+                    direct.ip.as_deref().unwrap_or("?"),
+                    h1.ip.as_deref().unwrap_or("?"),
+                    h2.ip.as_deref().unwrap_or("?"),
+                    h2.loc.as_deref().unwrap_or("?"),
+                ),
+            )
+        } else if same_hops {
+            (
+                false,
+                "SAME_EXIT_IP_WARN".to_string(),
+                "Hop 1 and Hop 2 report the same IP — dual-hop separation is not active.".into(),
+            )
+        } else {
+            (
+                false,
+                "HOP_INCOMPLETE".to_string(),
+                "One or both hops were unreachable or failed Google 204 check.".into(),
+            )
+        }
+    } else if let Some(h2) = &hop2 {
+        if h2.reachable && h2.google_clean {
+            (
+                true,
+                "CLEAN_EXIT_VERIFIED".to_string(),
+                format!(
+                    "Exit verified clean: Direct ({}) ≠ Exit ({} / {}) · 204 OK",
+                    direct.ip.as_deref().unwrap_or("?"),
+                    h2.ip.as_deref().unwrap_or("?"),
+                    h2.loc.as_deref().unwrap_or("?"),
+                ),
+            )
+        } else {
+            (
+                false,
+                "EXIT_UNREACHABLE".to_string(),
+                h2.detail.clone(),
+            )
+        }
+    } else if let Some(h1) = &hop1 {
+        if h1.reachable && !h1.leaks_direct_ip {
+            (
+                true,
+                "HOP1_CLEAN_VERIFIED".to_string(),
+                format!(
+                    "Hop 1 verified clean: Direct ({}) ≠ Hop 1 ({})",
+                    direct.ip.as_deref().unwrap_or("?"),
+                    h1.ip.as_deref().unwrap_or("?"),
+                ),
+            )
+        } else {
+            (false, "HOP1_UNREACHABLE".to_string(), h1.detail.clone())
+        }
+    } else if !direct.reachable {
+        (
+            false,
+            "DIRECT_UNREACHABLE".to_string(),
+            "Direct ISP baseline could not be reached to capture your real IP.".into(),
+        )
+    } else if bad_country {
+        (
+            false,
+            "EXIT_COUNTRY_BLOCKED".to_string(),
+            "Configured exit country is geo-restricted for Google/Antigravity.".into(),
+        )
+    } else {
+        (
+            true,
+            "DIRECT_BASELINE_ONLY".to_string(),
+            "Direct IP baseline captured & config leak checks passed. Enter local Hop-1/Hop-2 SOCKS5 ports to probe live tunnel exit IPs.".into(),
+        )
+    };
+
+    IpLeakAuditReport {
+        ok,
+        verdict,
+        clean_score: score.clamp(0, 100) as u8,
+        direct,
+        hop1,
+        hop2,
+        config_leak_checks: checks,
+        summary,
+        direct_all_ips: Vec::new(),
+        dns_poison_detected: false,
+        dns_poison_details: Vec::new(),
+        protocol_checks: Vec::new(),
+        site_checks: Vec::new(),
+        hop1_clean,
+        hop2_clean,
+    }
+}
+
+pub async fn run_ip_leak_audit(
+    hop1_socks: Option<(String, u16)>,
+    hop2_socks: Option<(String, u16)>,
+    mixed: &MixedSettings,
+) -> IpLeakAuditReport {
+    let (trace, direct_checkers, g204_direct, dns_res, deep, site_suite) = tokio::join!(
+        run_network_trace(),
+        probe_all_ip_checkers_direct(),
+        probe_http_204_direct("http://connectivitycheck.gstatic.com/generate_204", 3500),
+        check_dns_poisoning(),
+        run_deep_network_check(),
+        run_connectivity_suite(None, None),
+    );
+
+    let mut direct_all_ips: Vec<String> = Vec::new();
+    if let Some(ref ip) = trace.ip {
+        direct_all_ips.push(ip.clone());
+    }
+    for c in &direct_checkers {
+        if c.ok {
+            if let Some(ref ip) = c.ip {
+                if !direct_all_ips.iter().any(|x| ips_equal(x, ip)) {
+                    direct_all_ips.push(ip.clone());
+                }
+            }
+        }
+    }
+
+    let (g204_ok, g204_ms, g204_code) = match g204_direct {
+        Ok((code, ms)) => (code == 204 || code == 200, Some(ms), Some(code)),
+        Err(_) => (false, None, None),
+    };
+    let direct_city = direct_checkers.iter().find_map(|c| c.city.clone());
+    let direct_isp = direct_checkers.iter().find_map(|c| c.isp.clone());
+    let direct_asn = direct_checkers.iter().find_map(|c| c.asn.clone());
+    let direct_ok_count = direct_checkers.iter().filter(|c| c.ok).count();
+    let direct_site_ok = site_suite.iter().filter(|s| s.ok).count();
+
+    let direct = HopIpCheck {
+        label: "Direct System ISP".into(),
+        via: "direct".into(),
+        reachable: trace.ok || !direct_all_ips.is_empty(),
+        ip: trace.ip.clone().or_else(|| direct_all_ips.first().cloned()),
+        loc: trace.loc.clone().or_else(|| direct_checkers.iter().find_map(|c| c.country.clone())),
+        colo: trace.colo.clone(),
+        warp: trace.warp.clone(),
+        generate_204_ok: g204_ok,
+        generate_204_ms: g204_ms,
+        generate_204_status: g204_code,
+        google_clean: g204_ok && trace.loc.as_deref().map(is_google_friendly).unwrap_or(false),
+        leaks_direct_ip: false,
+        same_as_hop1: false,
+        detail: if trace.ok || !direct_all_ips.is_empty() {
+            format!(
+                "Baseline ISP IP: {} ({}) · {}/{} checkers",
+                trace.ip.as_deref().or_else(|| direct_all_ips.first().map(String::as_str)).unwrap_or("?"),
+                trace.loc.as_deref().unwrap_or("?"),
+                direct_ok_count,
+                direct_checkers.len()
+            )
+        } else {
+            trace.error.unwrap_or_else(|| "Direct trace failed".into())
+        },
+        checkers: direct_checkers,
+        consensus_ok: true,
+        isp: direct_isp,
+        asn: direct_asn,
+        city: direct_city,
+        is_hosting: None,
+        is_proxy_flagged: None,
+        multi_site_passed: direct_site_ok,
+        multi_site_total: site_suite.len(),
+        hygiene_score: 100,
+        hygiene_grade: "BASE".into(),
+    };
+
+    let hop1 = if let Some((h, p)) = hop1_socks {
+        Some(probe_hop_via_socks_with_ips("Hop 1 (Entry / MASQUE)", &h, p, &direct_all_ips, &[]).await)
+    } else {
+        None
+    };
+    let mut hop1_ips: Vec<String> = Vec::new();
+    if let Some(ref h1) = hop1 {
+        for c in &h1.checkers {
+            if c.ok {
+                if let Some(ref ip) = c.ip {
+                    if !hop1_ips.iter().any(|x| ips_equal(x, ip)) {
+                        hop1_ips.push(ip.clone());
+                    }
+                }
+            }
+        }
+        if let Some(ref ip) = h1.ip {
+            if !hop1_ips.iter().any(|x| ips_equal(x, ip)) {
+                hop1_ips.push(ip.clone());
+            }
+        }
+    }
+
+    let hop2 = if let Some((h, p)) = hop2_socks {
+        Some(
+            probe_hop_via_socks_with_ips(
+                "Hop 2 (Exit / Lantern or Psiphon)",
+                &h,
+                p,
+                &direct_all_ips,
+                &hop1_ips,
+            )
+            .await,
+        )
+    } else {
+        None
+    };
+
+    let mut report = evaluate_ip_leak_verdict(direct, hop1, hop2, mixed);
+    report.direct_all_ips = direct_all_ips;
+    report.dns_poison_detected = dns_res.0;
+    report.dns_poison_details = dns_res.1;
+    report.protocol_checks = deep.probes;
+    report.site_checks = site_suite;
+    report.config_leak_checks.push(ValidationCheck {
+        name: "Local DNS Sinkhole / Poison Check".into(),
+        passed: !report.dns_poison_detected,
+        detail: if report.dns_poison_detected {
+            format!("DPI Sinkhole detected: {}", report.dns_poison_details.join(", "))
+        } else {
+            "No Iranian 10.10.34.x DNS sinkholes detected on core domains".into()
+        },
+        status: if report.dns_poison_detected {
+            "warn".into()
+        } else {
+            "pass".into()
+        },
+    });
+    report
+}
+
+pub async fn run_network_trace() -> NetworkTrace {
+    let client = match shared_http_client() {
+        Ok(c) => c,
+        Err(e) => {
+            return NetworkTrace {
+                ok: false,
+                ip: None,
+                loc: None,
+                colo: None,
+                warp: None,
+                http: None,
+                tls: None,
+                latency_ms: None,
+                error: Some(e),
+            }
+        }
+    };
+
+    let t0 = Instant::now();
+    match client.get("https://cloudflare.com/cdn-cgi/trace").send().await {
+        Ok(resp) => {
+            let ms = t0.elapsed().as_millis().max(1) as u64;
+            match resp.text().await {
+                Ok(body) => {
+                    let mut kv = HashMap::new();
+                    for line in body.lines() {
+                        if let Some((k, v)) = line.split_once('=') {
+                            kv.insert(k.trim().to_string(), v.trim().to_string());
+                        }
+                    }
+                    NetworkTrace {
+                        ok: true,
+                        ip: kv.remove("ip"),
+                        loc: kv.remove("loc"),
+                        colo: kv.remove("colo"),
+                        warp: kv.remove("warp"),
+                        http: kv.remove("http"),
+                        tls: kv.remove("tls"),
+                        latency_ms: Some(ms),
+                        error: None,
+                    }
+                }
+                Err(e) => NetworkTrace {
+                    ok: false,
+                    ip: None,
+                    loc: None,
+                    colo: None,
+                    warp: None,
+                    http: None,
+                    tls: None,
+                    latency_ms: Some(ms),
+                    error: Some(e.to_string()),
+                },
+            }
+        }
+        Err(e) => NetworkTrace {
+            ok: false,
+            ip: None,
+            loc: None,
+            colo: None,
+            warp: None,
+            http: None,
+            tls: None,
+            latency_ms: None,
+            error: Some(e.to_string()),
+        },
+    }
+}
+
+async fn probe_tcp(name: &str, host: &str, port: u16, timeout_ms: u64) -> DeepCheckProbe {
+    let addr = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let t0 = Instant::now();
+    match tokio::time::timeout(Duration::from_millis(timeout_ms), TcpStream::connect(&addr)).await {
+        Ok(Ok(s)) => {
+            drop(s);
+            DeepCheckProbe {
+                name: name.into(),
+                target: addr,
+                transport: "tcp".into(),
+                ok: true,
+                latency_ms: Some(t0.elapsed().as_millis().max(1) as u64),
+                detail: "TCP connected".into(),
+                tls_verified: false,
+            }
+        }
+        Ok(Err(e)) => DeepCheckProbe {
+            name: name.into(),
+            target: addr,
+            transport: "tcp".into(),
+            ok: false,
+            latency_ms: None,
+            detail: e.to_string(),
+            tls_verified: false,
+        },
+        Err(_) => DeepCheckProbe {
+            name: name.into(),
+            target: addr,
+            transport: "tcp".into(),
+            ok: false,
+            latency_ms: None,
+            detail: format!("timeout ({timeout_ms}ms)"),
+            tls_verified: false,
+        },
+    }
+}
+
+async fn probe_https_tls(name: &str, url: &str, timeout_ms: u64) -> DeepCheckProbe {
+    let t0 = Instant::now();
+    let Ok(c) = shared_http_client() else {
+        return DeepCheckProbe {
+            name: name.into(),
+            target: url.into(),
+            transport: "https".into(),
+            ok: false,
+            latency_ms: None,
+            detail: "HTTP client error".into(),
+            tls_verified: false,
+        };
+    };
+    match tokio::time::timeout(Duration::from_millis(timeout_ms), c.get(url).send()).await {
+        Ok(Ok(r)) => {
+            let code = r.status().as_u16();
+            let ms = t0.elapsed().as_millis().max(1) as u64;
+            let geo_blocked = code == 403 || code == 451;
+            let ok = code < 500 && !geo_blocked;
+            let detail = if geo_blocked {
+                format!("HTTP {code} (Geo-restricted / blocked)")
+            } else {
+                format!("TLS OK · HTTP {code}")
+            };
+            DeepCheckProbe {
+                name: name.into(),
+                target: url.into(),
+                transport: "https".into(),
+                ok,
+                latency_ms: Some(ms),
+                detail,
+                tls_verified: true,
+            }
+        }
+        Ok(Err(e)) => {
+            let msg = e.to_string();
+            let lower = msg.to_ascii_lowercase();
+            let detail = if lower.contains("reset") || lower.contains("eof") || lower.contains("tls") {
+                format!("TLS reset / DPI interference ({msg})")
+            } else {
+                msg
+            };
+            DeepCheckProbe {
+                name: name.into(),
+                target: url.into(),
+                transport: "https".into(),
+                ok: false,
+                latency_ms: None,
+                detail,
+                tls_verified: false,
+            }
+        }
+        Err(_) => DeepCheckProbe {
+            name: name.into(),
+            target: url.into(),
+            transport: "https".into(),
+            ok: false,
+            latency_ms: None,
+            detail: format!("timeout ({timeout_ms}ms)"),
+            tls_verified: false,
+        },
+    }
+}
+
+pub async fn run_deep_network_check() -> DeepCheckReport {
+    let (trace, g_probe, ag_probe, gem_probe, cf_tcp, cf_quic) = tokio::join!(
+        run_network_trace(),
+        probe_https_tls("Google 204", "https://www.gstatic.com/generate_204", 5000),
+        probe_https_tls("Antigravity TLS", "https://antigravity.google", 5000),
+        probe_https_tls("Gemini API TLS", "https://generativelanguage.googleapis.com", 5000),
+        probe_tcp("CF MASQUE TCP (H2)", "162.159.198.2", 443, 3000),
+        probe_quic("162.159.198.2", 443, 3000),
+    );
+
+    let quic_probe = match cf_quic {
+        Ok(ms) => DeepCheckProbe {
+            name: "CF MASQUE UDP (H3/QUIC)".into(),
+            target: "162.159.198.2:443".into(),
+            transport: "udp".into(),
+            ok: true,
+            latency_ms: Some(ms),
+            detail: "RFC 9000 QUIC Version Negotiation OK".into(),
+            tls_verified: false,
+        },
+        Err(e) => DeepCheckProbe {
+            name: "CF MASQUE UDP (H3/QUIC)".into(),
+            target: "162.159.198.2:443".into(),
+            transport: "udp".into(),
+            ok: false,
+            latency_ms: None,
+            detail: e,
+            tls_verified: false,
+        },
+    };
+
+    let udp_quic_open = quic_probe.ok;
+    let google_direct_ok = g_probe.ok;
+    let antigravity_direct_ok = ag_probe.ok && gem_probe.ok;
+
+    let recommendation = if !udp_quic_open && cf_tcp.ok {
+        "UDP/QUIC appears filtered on this ISP; use MASQUE H2 (TCP) + Fragment Masking + Pinned Lantern Exit."
+    } else if udp_quic_open && !antigravity_direct_ok {
+        "UDP/QUIC is open, but Google/Antigravity needs Pinned Exit on a non-restricted Lantern country."
+    } else if !cf_tcp.ok && !udp_quic_open {
+        "Cloudflare MASQUE endpoints are currently unreachable directly; try scanning Clean IPs or using Lantern-first chaining."
+    } else {
+        "Network healthy: both TCP/H2 and UDP/QUIC are reachable; Pinned Exit recommended for stable Google/Antigravity IP."
+    };
+
+    DeepCheckReport {
+        ok: trace.ok || cf_tcp.ok || udp_quic_open,
+        trace,
+        probes: vec![g_probe, ag_probe, gem_probe, cf_tcp, quic_probe],
+        udp_quic_open,
+        google_direct_ok,
+        antigravity_direct_ok,
+        recommendation: recommendation.into(),
+    }
+}
+
+/// Build an RFC 8446 / 5246 TLS 1.3+1.2 ClientHello packet with SNI, ALPN (`h2`, `http/1.1`), and x25519 key_share.
+pub fn build_tls_client_hello(sni: &str) -> Vec<u8> {
+    let mut rng = rand::thread_rng();
+    let mut exts = Vec::with_capacity(192);
+
+    // 1. server_name (0x0000)
+    let sni_bytes = sni.trim().as_bytes();
+    if !sni_bytes.is_empty() && sni_bytes.len() <= 253 {
+        let entry_len = sni_bytes.len() + 3;
+        let ext_len = entry_len + 2;
+        exts.extend_from_slice(&[0x00, 0x00]);
+        exts.extend_from_slice(&(ext_len as u16).to_be_bytes());
+        exts.extend_from_slice(&(entry_len as u16).to_be_bytes());
+        exts.push(0x00); // host_name
+        exts.extend_from_slice(&(sni_bytes.len() as u16).to_be_bytes());
+        exts.extend_from_slice(sni_bytes);
+    }
+
+    // 2. supported_groups (0x000a): x25519 (0x001d), secp256r1 (0x0017)
+    exts.extend_from_slice(&[0x00, 0x0a, 0x00, 0x06, 0x00, 0x04, 0x00, 0x1d, 0x00, 0x17]);
+
+    // 3. signature_algorithms (0x000d)
+    exts.extend_from_slice(&[
+        0x00, 0x0d, 0x00, 0x0a, 0x00, 0x08, 0x04, 0x03, 0x08, 0x04, 0x04, 0x01, 0x08, 0x05,
+    ]);
+
+    // 4. ALPN (0x0010): "h2", "http/1.1"
+    exts.extend_from_slice(&[
+        0x00, 0x10, 0x00, 0x0e, 0x00, 0x0c, 0x02, b'h', b'2', 0x08, b'h', b't', b't', b'p', b'/',
+        b'1', b'.', b'1',
+    ]);
+
+    // 5. supported_versions (0x002b): TLS 1.3 (0x0304), TLS 1.2 (0x0303)
+    exts.extend_from_slice(&[0x00, 0x2b, 0x00, 0x05, 0x04, 0x03, 0x04, 0x03, 0x03]);
+
+    // 6. key_share (0x0033): x25519 (0x001d, 32 random bytes)
+    exts.extend_from_slice(&[0x00, 0x33, 0x00, 0x26, 0x00, 0x24, 0x00, 0x1d, 0x00, 0x20]);
+    let mut pub_k = [0u8; 32];
+    rng.fill(&mut pub_k);
+    exts.extend_from_slice(&pub_k);
+
+    // ClientHello body
+    let mut body = Vec::with_capacity(100 + exts.len());
+    body.extend_from_slice(&[0x03, 0x03]); // TLS 1.2 legacy
+    let mut random = [0u8; 32];
+    rng.fill(&mut random);
+    body.extend_from_slice(&random);
+    body.push(32); // session_id len
+    let mut sess = [0u8; 32];
+    rng.fill(&mut sess);
+    body.extend_from_slice(&sess);
+    // Cipher suites
+    body.extend_from_slice(&[
+        0x00, 0x08, 0x13, 0x01, 0x13, 0x02, 0xc0, 0x2f, 0xc0, 0x2b,
+    ]);
+    // Compression: null
+    body.extend_from_slice(&[0x01, 0x00]);
+    // Extensions
+    body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+    body.extend_from_slice(&exts);
+
+    // Handshake wrapper (type 0x01 + 24-bit len)
+    let body_len = body.len() as u32;
+    let mut hs = Vec::with_capacity(4 + body.len());
+    hs.push(0x01);
+    hs.push(((body_len >> 16) & 0xff) as u8);
+    hs.push(((body_len >> 8) & 0xff) as u8);
+    hs.push((body_len & 0xff) as u8);
+    hs.extend_from_slice(&body);
+
+    // TLS Record wrapper (0x16, 0x03, 0x01, len)
+    let mut record = Vec::with_capacity(5 + hs.len());
+    record.extend_from_slice(&[0x16, 0x03, 0x01]);
+    record.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+    record.extend_from_slice(&hs);
+    record
+}
+
+pub async fn probe_tls_sni_handshake(
+    endpoint: &str,
+    port: u16,
+    sni: &str,
+    timeout_ms: u64,
+) -> Value {
+    let ep = endpoint.trim().to_string();
+    let sni_str = sni.trim().to_string();
+    let t0 = Instant::now();
+    let fut = async move {
+        let addr_str = format_sock_addr(&ep, port);
+        let mut stream = TcpStream::connect(&addr_str)
+            .await
+            .map_err(|e| format!("TCP connect failed: {e}"))?;
+        let hello = build_tls_client_hello(&sni_str);
+        stream
+            .write_all(&hello)
+            .await
+            .map_err(|e| format!("TLS write failed: {e}"))?;
+        let mut buf = [0u8; 96];
+        let n = stream
+            .read(&mut buf)
+            .await
+            .map_err(|e| format!("TLS read failed: {e}"))?;
+        if n < 6 {
+            return Err("Empty/truncated TLS response (DPI reset)".to_string());
+        }
+        let ms = t0.elapsed().as_millis().max(1) as u64;
+        if buf[0] == 0x16 && buf[5] == 0x02 {
+            let ver = if buf[1] == 0x03 && buf[2] >= 0x03 {
+                "TLS 1.3/1.2"
+            } else {
+                "TLS"
+            };
+            Ok((ms, format!("ServerHello OK ({ver})")))
+        } else if buf[0] == 0x15 {
+            let alert_code = if n >= 7 { buf[6] } else { 0 };
+            Err(format!("TLS Alert (code {alert_code})"))
+        } else {
+            Err(format!("Unexpected TLS record 0x{:02x}", buf[0]))
+        }
+    };
+
+    match tokio::time::timeout(Duration::from_millis(timeout_ms), fut).await {
+        Ok(Ok((rtt_ms, status))) => json!({
+            "endpoint": endpoint,
+            "port": port,
+            "sni": sni,
+            "ok": true,
+            "rtt_ms": rtt_ms,
+            "status": status,
+        }),
+        Ok(Err(e)) => json!({
+            "endpoint": endpoint,
+            "port": port,
+            "sni": sni,
+            "ok": false,
+            "rtt_ms": Value::Null,
+            "status": e,
+        }),
+        Err(_) => json!({
+            "endpoint": endpoint,
+            "port": port,
+            "sni": sni,
+            "ok": false,
+            "rtt_ms": Value::Null,
+            "status": "DPI Filtered / Timeout",
+        }),
+    }
+}
+
+pub async fn scan_cloudflare_sni_and_ports(endpoint: Option<&str>, mode: &str) -> Value {
+    let ep = endpoint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("162.159.199.2")
+        .to_string();
+    let sem = Arc::new(Semaphore::new(4));
+
+    let port_list: &[u16] = &[443, 8443, 4443, 8095, 500, 1701, 4500];
+    let mut port_futs = Vec::with_capacity(port_list.len());
+    for &p in port_list {
+        let sem_c = sem.clone();
+        let ep_c = ep.clone();
+        let is_white = matches!(p, 443 | 8443 | 4443);
+        port_futs.push(tokio::spawn(async move {
+            let _permit = sem_c.acquire_owned().await;
+            let (tcp_res, quic_res) = tokio::join!(
+                probe_tls_sni_handshake(&ep_c, p, "consumer-masque.cloudflareclient.com", 3000),
+                probe_quic(&ep_c, p, 2200)
+            );
+            let tcp_ok = tcp_res["ok"].as_bool().unwrap_or(false);
+            let tcp_ms = tcp_res["rtt_ms"].as_u64();
+            let (quic_ok, quic_ms) = match quic_res {
+                Ok(ms) => (true, Some(ms)),
+                Err(_) => (false, None),
+            };
+            json!({
+                "port": p,
+                "white_https": is_white,
+                "h2_ok": tcp_ok,
+                "h2_ms": tcp_ms,
+                "h3_ok": quic_ok,
+                "h3_ms": quic_ms,
+                "status": tcp_res["status"],
+            })
+        }));
+    }
+
+    let mut ports_out = Vec::new();
+    for f in port_futs {
+        if let Ok(v) = f.await {
+            ports_out.push(v);
+        }
+    }
+    ports_out.sort_by(|a, b| {
+        let a_ok = a["h2_ok"].as_bool().unwrap_or(false);
+        let b_ok = b["h2_ok"].as_bool().unwrap_or(false);
+        b_ok.cmp(&a_ok).then_with(|| {
+            a["h2_ms"]
+                .as_u64()
+                .unwrap_or(99999)
+                .cmp(&b["h2_ms"].as_u64().unwrap_or(99999))
+        })
+    });
+
+    let scan_port = ports_out
+        .iter()
+        .find(|p| p["h2_ok"].as_bool().unwrap_or(false))
+        .and_then(|p| p["port"].as_u64())
+        .unwrap_or(443) as u16;
+
+    const PROBE_SNIS: &[(&str, &str)] = &[
+        ("consumer-masque.cloudflareclient.com", "official"),
+        ("zt-masque.cloudflareclient.com", "official"),
+        ("engage.cloudflareclient.com", "official"),
+        ("speed.cloudflare.com", "official"),
+        ("one.one.one.one", "official"),
+        ("varzesh3.com", "iran_white"),
+        ("digikala.com", "iran_white"),
+        ("aparat.com", "iran_white"),
+        ("shaparak.ir", "iran_white"),
+        ("snapp.ir", "iran_white"),
+        ("divar.ir", "iran_white"),
+        ("torob.com", "iran_white"),
+        ("bale.ai", "iran_white"),
+        ("arvancloud.ir", "iran_white"),
+        ("www.nvidia.com", "global_white"),
+        ("www.deepseek.com", "global_white"),
+        ("www.apple.com", "global_white"),
+        ("store.steampowered.com", "global_white"),
+    ];
+
+    let mut sni_futs = Vec::with_capacity(PROBE_SNIS.len());
+    for &(dom, tier) in PROBE_SNIS {
+        let sem_c = sem.clone();
+        let ep_c = ep.clone();
+        sni_futs.push(tokio::spawn(async move {
+            let _permit = sem_c.acquire_owned().await;
+            let mut r = probe_tls_sni_handshake(&ep_c, scan_port, dom, 3000).await;
+            if let Some(obj) = r.as_object_mut() {
+                obj.insert("tier".into(), json!(tier));
+            }
+            r
+        }));
+    }
+
+    let mut snis_out = Vec::new();
+    for f in sni_futs {
+        if let Ok(v) = f.await {
+            snis_out.push(v);
+        }
+    }
+    snis_out.sort_by(|a, b| {
+        let a_ok = a["ok"].as_bool().unwrap_or(false);
+        let b_ok = b["ok"].as_bool().unwrap_or(false);
+        b_ok.cmp(&a_ok).then_with(|| {
+            a["rtt_ms"]
+                .as_u64()
+                .unwrap_or(99999)
+                .cmp(&b["rtt_ms"].as_u64().unwrap_or(99999))
+        })
+    });
+
+    let best_port = ports_out
+        .iter()
+        .find(|p| p["h2_ok"].as_bool().unwrap_or(false))
+        .and_then(|p| p["port"].as_u64())
+        .unwrap_or(443);
+    let best_sni = snis_out
+        .iter()
+        .find(|s| s["ok"].as_bool().unwrap_or(false))
+        .and_then(|s| s["sni"].as_str())
+        .unwrap_or("consumer-masque.cloudflareclient.com")
+        .to_string();
+    let best_iran_sni = snis_out
+        .iter()
+        .find(|s| {
+            s["ok"].as_bool().unwrap_or(false) && s["tier"].as_str() == Some("iran_white")
+        })
+        .and_then(|s| s["sni"].as_str())
+        .map(str::to_string);
+    let best_official_sni = snis_out
+        .iter()
+        .find(|s| {
+            s["ok"].as_bool().unwrap_or(false) && s["tier"].as_str() == Some("official")
+        })
+        .and_then(|s| s["sni"].as_str())
+        .map(str::to_string);
+    let any_h3 = ports_out.iter().any(|p| p["h3_ok"].as_bool().unwrap_or(false));
+    let recommended_mode = if mode == "h3" && any_h3 { "h3" } else { "h2" };
+    let open_ports_cnt = ports_out
+        .iter()
+        .filter(|p| p["h2_ok"].as_bool().unwrap_or(false))
+        .count();
+    let ok_snis_cnt = snis_out
+        .iter()
+        .filter(|s| s["ok"].as_bool().unwrap_or(false))
+        .count();
+
+    json!({
+        "ok": open_ports_cnt > 0 && ok_snis_cnt > 0,
+        "endpoint": ep,
+        "ports": ports_out,
+        "snis": snis_out,
+        "best_port": best_port,
+        "best_sni": best_sni,
+        "best_iran_sni": best_iran_sni,
+        "best_official_sni": best_official_sni,
+        "recommended_mode": recommended_mode,
+        "summary": format!(
+            "{open_ports_cnt}/{} ports open · {ok_snis_cnt}/{} white SNIs verified · best {ep}:{best_port} ({best_sni})",
+            port_list.len(),
+            PROBE_SNIS.len()
+        ),
+    })
+}

@@ -1,0 +1,3741 @@
+use crate::builder::build_protocol_node;
+use crate::core_check::{detect_cores, detect_single_core, live_tunnel_test, verify_with_core};
+use crate::lantern::{
+    is_udp_protocol, parse_clash_yaml_proxies, parse_custom_link, LanternClient,
+};
+use crate::latency::{
+    detect_psiphon_status, probe_outbounds_with_xray_core, probe_psiphon_socks,
+    run_connectivity_suite, run_deep_network_check, run_ip_leak_audit, run_latency_probes,
+    run_network_trace, run_precision_latency_probes, scan_cloudflare_sni_and_ports,
+};
+use crate::masque::data::{
+    generate_masque_scan_candidates, is_verified_white_sni, pem_body, resolve_nodes,
+    single_endpoints, sni_catalog, AUTO_IRAN_WHITE_SNI, AUTO_OFFICIAL_SNI, AUTO_WHITELIST_SNI,
+    CF_CDN_WHITE_HTTP_PORTS, CF_CDN_WHITE_HTTPS_PORTS, DNSES, H2_VERIFIED_PORTS, MASQUE_APIS,
+    PORTS, SNIS, WHITE_HTTPS_PORTS,
+};
+use crate::masque::generator::{collect_masque_server_items, generate_masque_config};
+use crate::masque::{export_usque_json, parse_key_json, MasqueClient};
+use crate::mixed::exit_pin::{is_google_friendly, is_xray_compatible_outbound, simulate_route};
+use crate::mixed::{
+    collect_mixed_server_items, compile_identity_bundle, generate_mixed_config,
+    identity_compile_fingerprint,
+};
+use crate::models::{
+    AppBackup, AppSettings, AutoOptimizeResult, BuilderSpec, ChainMode, CompiledServerItem,
+    ConfigSnapshot, CustomNode, LanternPayload, LatencyTarget, MasqueKey, MasqueSettings,
+    MixedSettings, SelfTestItem, SelfTestReport, UserIdentity, WorkspaceProfile,
+};
+use crate::security::{hmac_sha256_hex, redact_secrets, sha256_hex, AuthRateLimiter, RuntimeMetrics};
+use crate::storage::AppStorage;
+use crate::sync_util::{ct_eq, fnv1a_128_hex, lock_unpoison};
+use crate::validator::validate_output;
+use crate::vpn::{build_vpn_clash_config, VpnConnectRequest, VpnManager};
+use crate::win_native::{
+    dpapi_decrypt_string, dpapi_encrypt_string, get_lan_ipv4, is_autostart_enabled,
+    is_dpapi_available, is_dpapi_ciphertext, open_folder_in_explorer, relaunch_as_admin,
+    set_autostart,
+};
+use axum::{
+    body::Body,
+    extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State},
+    http::{header, HeaderMap, HeaderValue, Method, Request, StatusCode},
+    middleware::{self, Next},
+    response::{Html, IntoResponse, Response},
+    routing::{delete, get, post},
+    Json, Router,
+};
+use base64::{engine::general_purpose, Engine as _};
+use chrono::Utc;
+use rand::Rng;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+use tower_http::cors::{AllowOrigin, CorsLayer};
+
+pub const UI_HTML: &str = include_str!("ui/index.html");
+pub const UI_CSS: &str = include_str!("ui/styles.css");
+pub const UI_JS: &str = include_str!("ui/app.js");
+
+/// Lock acquisition order (strictly obey to prevent deadlocks):
+/// identities -> vault -> custom_nodes -> profiles -> snapshots -> last_mixed_settings -> last_masque_settings -> settings
+pub struct AppState {
+    pub storage: AppStorage,
+    pub masque_client: MasqueClient,
+    pub lantern_client: LanternClient,
+    pub settings: Mutex<AppSettings>,
+    pub vault: Mutex<Vec<MasqueKey>>,
+    pub custom_nodes: Mutex<Vec<CustomNode>>,
+    pub profiles: Mutex<Vec<WorkspaceProfile>>,
+    pub snapshots: Mutex<Vec<ConfigSnapshot>>,
+    pub identities: Mutex<Vec<UserIdentity>>,
+    pub last_masque_settings: Mutex<MasqueSettings>,
+    pub last_mixed_settings: Mutex<MixedSettings>,
+    pub runtime_port: AtomicU16,
+    pub rate_limiter: AuthRateLimiter,
+    pub metrics: RuntimeMetrics,
+    pub vpn: Arc<VpnManager>,
+    pub identities_dirty: AtomicBool,
+    pub started_at: Instant,
+    pub focus_tx: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub theme_tx: Option<Arc<dyn Fn(bool) + Send + Sync>>,
+}
+
+impl AppState {
+    pub fn new(
+        focus_tx: Option<Arc<dyn Fn() + Send + Sync>>,
+        theme_tx: Option<Arc<dyn Fn(bool) + Send + Sync>>,
+    ) -> Arc<Self> {
+        Self::new_with_storage(AppStorage::new(), focus_tx, theme_tx)
+    }
+
+    pub fn new_with_storage(
+        storage: AppStorage,
+        focus_tx: Option<Arc<dyn Fn() + Send + Sync>>,
+        theme_tx: Option<Arc<dyn Fn(bool) + Send + Sync>>,
+    ) -> Arc<Self> {
+        let mut settings = storage.load_settings();
+        settings.autostart = is_autostart_enabled();
+        let vault = storage.load_vault();
+        let custom_nodes = storage.load_custom_nodes();
+        let profiles = storage.load_profiles();
+        let snapshots = storage.load_snapshots();
+        let identities = storage.load_identities();
+        let mixed_settings = storage.load_mixed_settings();
+        let initial_port = settings.port;
+        Arc::new(Self {
+            storage,
+            masque_client: MasqueClient::new(),
+            lantern_client: LanternClient::new(),
+            settings: Mutex::new(settings),
+            vault: Mutex::new(vault),
+            custom_nodes: Mutex::new(custom_nodes),
+            profiles: Mutex::new(profiles),
+            snapshots: Mutex::new(snapshots),
+            identities: Mutex::new(identities),
+            last_masque_settings: Mutex::new(MasqueSettings::default()),
+            last_mixed_settings: Mutex::new(mixed_settings),
+            runtime_port: AtomicU16::new(initial_port),
+            rate_limiter: AuthRateLimiter::default_limiter(),
+            metrics: RuntimeMetrics::default(),
+            vpn: Arc::new(VpnManager::new()),
+            identities_dirty: AtomicBool::new(false),
+            started_at: Instant::now(),
+            focus_tx,
+            theme_tx,
+        })
+    }
+
+    pub fn flush_dirty_identities(&self) {
+        if self
+            .identities_dirty
+            .compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let list = lock_unpoison(&self.identities);
+            let _ = self.storage.save_identities(&list);
+        }
+    }
+
+    pub fn active_key(&self) -> Option<MasqueKey> {
+        let vault = lock_unpoison(&self.vault);
+        let active_id = lock_unpoison(&self.settings).active_key_id.clone();
+        if let Some(id) = active_id {
+            if let Some(k) = vault.iter().find(|k| k.id == id) {
+                return Some(k.clone());
+            }
+        }
+        vault.first().cloned()
+    }
+
+    pub fn add_or_activate_key(&self, key: MasqueKey) {
+        let mut vault = lock_unpoison(&self.vault);
+        if let Some(existing) = vault.iter_mut().find(|k| k.private_key == key.private_key) {
+            *existing = key.clone();
+        } else {
+            vault.insert(0, key.clone());
+            vault.truncate(50);
+        }
+        let _ = self.storage.save_vault(&vault);
+        drop(vault);
+
+        let mut settings = lock_unpoison(&self.settings);
+        settings.active_key_id = Some(key.id);
+        let _ = self.storage.save_settings(&settings);
+    }
+}
+
+fn is_trusted_host_header(host_raw: &str, is_sub_get: bool) -> bool {
+    let trimmed = host_raw.trim();
+    let host_only = if trimmed.starts_with('[') {
+        trimmed
+            .split(']')
+            .next()
+            .unwrap_or("")
+            .trim_start_matches('[')
+    } else {
+        trimmed.split(':').next().unwrap_or("")
+    };
+    let lower = host_only.to_ascii_lowercase();
+    if matches!(lower.as_str(), "127.0.0.1" | "localhost" | "::1") {
+        return true;
+    }
+    if is_sub_get {
+        if let Some(lan_ip) = get_lan_ipv4() {
+            if lower == lan_ip {
+                return true;
+            }
+        }
+        if let Ok(IpAddr::V4(v4)) = lower.parse::<IpAddr>() {
+            if v4.is_private() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+async fn security_guard_middleware(
+    State(state): State<Arc<AppState>>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    state.metrics.http_requests.fetch_add(1, Ordering::Relaxed);
+    let path = req.uri().path().to_string();
+    let is_sub_get = req.method() == Method::GET
+        && (matches!(
+            path.as_str(),
+            "/sub" | "/config" | "/health" | "/api/download/mixed"
+        ) || path.starts_with("/u/"));
+
+    if let Some(host_hdr) = req.headers().get(header::HOST).and_then(|v| v.to_str().ok()) {
+        if !is_trusted_host_header(host_hdr, is_sub_get) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "ok": false, "error": "Untrusted Host header (DNS rebinding protection)" })),
+            )
+                .into_response();
+        }
+    }
+
+    if let Some(ConnectInfo(addr)) = req.extensions().get::<ConnectInfo<SocketAddr>>() {
+        if !addr.ip().is_loopback() && !is_sub_get {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "ok": false, "error": "LAN clients may only access subscription endpoints" })),
+            )
+                .into_response();
+        }
+    }
+
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    headers.insert("X-Content-Type-Options", HeaderValue::from_static("nosniff"));
+    headers.insert("X-Frame-Options", HeaderValue::from_static("DENY"));
+    headers.insert("Referrer-Policy", HeaderValue::from_static("no-referrer"));
+    if path == "/" {
+        headers.insert(
+            "Content-Security-Policy",
+            HeaderValue::from_static("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'"),
+        );
+    }
+    resp
+}
+
+pub fn build_router(state: Arc<AppState>) -> Router {
+    let cors = CorsLayer::new()
+        .allow_origin(AllowOrigin::predicate(|origin: &HeaderValue, _| {
+            let Ok(s) = origin.to_str() else {
+                return false;
+            };
+            s == "http://127.0.0.1"
+                || s.starts_with("http://127.0.0.1:")
+                || s == "http://localhost"
+                || s.starts_with("http://localhost:")
+                || s == "http://[::1]"
+                || s.starts_with("http://[::1]:")
+        }))
+        .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
+        .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION]);
+
+    Router::new()
+        .route("/", get(serve_index))
+        .route("/styles.css", get(serve_css))
+        .route("/app.js", get(serve_js))
+        .route("/logo.png", get(serve_logo_png))
+        .route("/favicon.ico", get(serve_favicon_ico))
+        .route("/health", get(get_health))
+        .route("/sub", get(get_sub))
+        .route("/u/:slug", get(get_user_sub))
+        .route("/u/:slug/download", get(get_user_download))
+        .route("/config", get(get_config))
+        .route("/api/download/mixed", get(get_download_mixed))
+        .route("/api/sub/verify", post(post_sub_verify))
+        .route("/api/identities", get(get_identities).post(post_identities))
+        .route("/api/identities/:id", delete(delete_identity))
+        .route("/api/identities/:id/update", post(post_identity_update))
+        .route("/api/identities/:id/compile", post(post_identity_compile))
+        .route("/api/identities/:id/rotate-token", post(post_identity_rotate_token))
+        .route("/api/identities/:id/toggle", post(post_identity_toggle))
+        .route("/api/meta", get(get_meta))
+        .route("/api/masque/register", post(post_masque_register))
+        .route("/api/masque/list-import", post(post_masque_list_import))
+        .route("/api/masque/import-json", post(post_masque_import_json))
+        .route("/api/masque/generate", post(post_masque_generate))
+        .route("/api/masque/scan", post(post_masque_scan))
+        .route("/api/masque/scan-sni-ports", post(post_masque_scan_sni_ports))
+        .route("/api/masque/reroll", post(post_masque_reroll))
+        .route("/api/vault", get(get_vault).post(post_vault))
+        .route("/api/vault/:id", delete(delete_vault))
+        .route("/api/vault/:id/export", get(get_vault_export))
+        .route("/api/vault/select", post(post_vault_select))
+        .route("/api/vault/rename", post(post_vault_rename))
+        .route("/api/lantern/fetch", get(get_lantern_fetch))
+        .route("/api/exit/candidates", get(get_exit_candidates))
+        .route("/api/mixed/settings", get(get_mixed_settings))
+        .route("/api/mixed/generate", post(post_mixed_generate))
+        .route("/api/mixed/export-bundle", post(post_mixed_export_bundle))
+        .route("/api/route/simulate", post(post_route_simulate))
+        .route("/api/builder/build", post(post_builder_build))
+        .route("/api/builder/add", post(post_builder_add))
+        .route("/api/profiles", get(get_profiles).post(post_profiles))
+        .route("/api/profiles/:id", delete(delete_profile))
+        .route("/api/profiles/:id/load", post(post_profile_load))
+        .route("/api/latency/test", post(post_latency_test))
+        .route("/api/latency/connectivity", post(post_latency_connectivity))
+        .route("/api/psiphon/detect", get(get_psiphon_detect))
+        .route("/api/psiphon/probe", post(post_psiphon_probe))
+        .route("/api/network/trace", get(get_network_trace))
+        .route("/api/network/deep-check", post(post_network_deep_check))
+        .route("/api/network/ip-leak-audit", post(post_network_ip_leak_audit))
+        .route("/api/network/auto-optimize", post(post_network_auto_optimize))
+        .route("/api/snapshots", get(get_snapshots))
+        .route("/api/snapshots/:id/restore", post(post_snapshot_restore))
+        .route("/api/snapshots/:id", delete(delete_snapshot))
+        .route("/api/mixed/audit", post(post_mixed_audit))
+        .route("/api/core/detect", get(get_core_detect))
+        .route("/api/vpn/status", get(get_vpn_status))
+        .route("/api/vpn/connect", post(post_vpn_connect))
+        .route("/api/vpn/disconnect", post(post_vpn_disconnect))
+        .route("/api/vpn/mode", post(post_vpn_mode))
+        .route("/api/vpn/select", post(post_vpn_select))
+        .route("/api/vpn/elevate", post(post_vpn_elevate))
+        .route("/api/vpn/logs", get(get_vpn_logs))
+        .route("/api/core/verify", post(post_core_verify))
+        .route("/api/core/live-test", post(post_core_live_test))
+        .route("/api/custom", get(get_custom).post(post_custom))
+        .route("/api/custom/import-sub", post(post_custom_import_sub))
+        .route("/api/custom/:id", delete(delete_custom))
+        .route("/api/custom/:id/toggle", post(post_custom_toggle))
+        .route("/api/settings", get(get_settings).post(post_settings))
+        .route("/api/native/save-file", post(post_native_save_file))
+        .route("/api/native/open-file", post(post_native_open_file))
+        .route("/api/native/copy", post(post_native_copy))
+        .route("/api/native/open-data-dir", post(post_native_open_data_dir))
+        .route("/api/backup/export", get(get_backup_export))
+        .route("/api/backup/import", post(post_backup_import))
+        .route("/api/audit/clear", post(post_audit_clear))
+        .route("/api/audit/verify", get(get_audit_verify))
+        .route("/api/metrics", get(get_metrics))
+        .route("/api/selftest", post(post_selftest))
+        .route("/api/diagnostics", get(get_diagnostics))
+        .route("/api/qr", get(get_qr))
+        .route("/api/internal/focus", post(post_internal_focus))
+        .layer(DefaultBodyLimit::max(4 * 1024 * 1024))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            security_guard_middleware,
+        ))
+        .layer(cors)
+        .with_state(state)
+}
+
+async fn serve_index() -> Html<&'static str> {
+    Html(UI_HTML)
+}
+
+async fn serve_css() -> Response {
+    (
+        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        UI_CSS,
+    )
+        .into_response()
+}
+
+async fn serve_js() -> Response {
+    (
+        [(
+            header::CONTENT_TYPE,
+            "application/javascript; charset=utf-8",
+        )],
+        UI_JS,
+    )
+        .into_response()
+}
+
+async fn serve_logo_png() -> Response {
+    let bytes: &'static [u8] = include_bytes!("../assets/logo.png");
+    (
+        [
+            (header::CONTENT_TYPE, "image/png"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
+async fn serve_favicon_ico() -> Response {
+    let bytes: &'static [u8] = include_bytes!("../assets/icon.ico");
+    (
+        [
+            (header::CONTENT_TYPE, "image/x-icon"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
+async fn get_health(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+) -> Json<Value> {
+    if let Some(ConnectInfo(addr)) = connect_info {
+        if !addr.ip().is_loopback() {
+            return Json(json!({
+                "ok": true,
+                "app": "MasqueLantern Studio",
+                "version": env!("CARGO_PKG_VERSION"),
+                "time": Utc::now().to_rfc3339()
+            }));
+        }
+    }
+
+    let settings = lock_unpoison(&state.settings).clone();
+    let port = state.runtime_port.load(Ordering::Relaxed);
+    let key = state
+        .active_key()
+        .filter(|k| !is_dpapi_ciphertext(&k.private_key));
+    let lantern_cached = state.lantern_client.cached_default();
+    let lan_ip = get_lan_ipv4();
+    let local_url = format!("http://127.0.0.1:{port}");
+    let lan_url = lan_ip.as_ref().map(|ip| format!("http://{ip}:{port}"));
+
+    let profile_count = lock_unpoison(&state.profiles).len();
+    let snapshot_count = lock_unpoison(&state.snapshots).len();
+    let identity_count = lock_unpoison(&state.identities).len();
+    let has_sub_token = settings
+        .sub_token
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    let storage_health = state.storage.health_snapshot();
+    let audit_chain = state.storage.verify_audit_chain();
+
+    Json(json!({
+        "ok": true,
+        "app": "MasqueLantern Studio",
+        "version": env!("CARGO_PKG_VERSION"),
+        "uptime_secs": state.started_at.elapsed().as_secs(),
+        "has_masque_key": key.is_some(),
+        "active_key_label": key.as_ref().map(|k| k.label.clone()),
+        "lantern_cached": lantern_cached.as_ref().map(|l| l.entries.len()).unwrap_or(0),
+        "port": port,
+        "configured_port": settings.port,
+        "lan_share": settings.lan_share,
+        "has_sub_token": has_sub_token,
+        "dpapi_protected": is_dpapi_available(),
+        "storage_health": storage_health,
+        "audit_chain_valid": audit_chain.valid,
+        "metrics": state.metrics.snapshot(),
+        "snapshot_count": snapshot_count,
+        "identity_count": identity_count,
+        "profile_count": profile_count,
+        "local_url": local_url,
+        "lan_url": lan_url,
+        "data_dir": state.storage.data_dir().display().to_string(),
+        "time": Utc::now().to_rfc3339()
+    }))
+}
+
+async fn get_meta(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let idx = lock_unpoison(&state.settings).masque_api_idx;
+    let chips = state.masque_client.chip_statuses(idx, None);
+    Json(json!({
+        "ok": true,
+        "apis": MASQUE_APIS,
+        "api_chips": chips,
+        "ports": PORTS,
+        "h2_verified_ports": H2_VERIFIED_PORTS,
+        "white_https_ports": WHITE_HTTPS_PORTS,
+        "cf_cdn_https_ports": CF_CDN_WHITE_HTTPS_PORTS,
+        "cf_cdn_http_ports": CF_CDN_WHITE_HTTP_PORTS,
+        "snis": SNIS,
+        "sni_catalog": sni_catalog(),
+        "auto_sni_modes": [AUTO_WHITELIST_SNI, AUTO_IRAN_WHITE_SNI, AUTO_OFFICIAL_SNI],
+        "dnses": DNSES,
+        "singles": single_endpoints(),
+        "region_catalog": crate::mixed::exit_pin::region_catalog(),
+        "adblock_providers": crate::mixed::adblock::provider_catalog(),
+    }))
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct SubQuery {
+    mode: Option<String>,    // mixed | masque | lantern
+    format: Option<String>,  // links | singbox | clash | xray
+    encode: Option<String>,  // base64
+    chain: Option<String>,   // none | masque-to-lantern | lantern-to-masque | both
+    country: Option<String>,
+    city: Option<String>,
+    refresh: Option<String>,
+    profile: Option<String>,
+    token: Option<String>,
+}
+
+fn client_ip_from_opt(ci: Option<&ConnectInfo<SocketAddr>>) -> Option<IpAddr> {
+    ci.map(|ConnectInfo(addr)| addr.ip())
+}
+
+fn rate_limited_response(retry_after: u64) -> Response {
+    let mut resp = (
+        StatusCode::TOO_MANY_REQUESTS,
+        Json(json!({ "ok": false, "error": "Too many authentication failures; try again later", "retry_after_secs": retry_after })),
+    )
+        .into_response();
+    if let Ok(v) = HeaderValue::from_str(&retry_after.to_string()) {
+        resp.headers_mut().insert(header::RETRY_AFTER, v);
+    }
+    resp
+}
+
+fn check_sub_auth(
+    state: &AppState,
+    req_headers: &HeaderMap,
+    query_token: Option<&str>,
+    client_ip: Option<IpAddr>,
+) -> Result<(), Response> {
+    if let Some(ip) = client_ip.filter(|ip| !ip.is_loopback()) {
+        if let Some(retry_after) = state.rate_limiter.check_blocked(ip) {
+            state.metrics.rate_limited.fetch_add(1, Ordering::Relaxed);
+            return Err(rate_limited_response(retry_after));
+        }
+    }
+
+    let req_tok_opt = {
+        let settings = lock_unpoison(&state.settings);
+        settings
+            .sub_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let Some(req_tok) = req_tok_opt else {
+        return Ok(());
+    };
+    let bearer = req_headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
+        .map(str::trim);
+    let provided = query_token.or(bearer).unwrap_or("");
+    if !ct_eq(provided.as_bytes(), req_tok.as_bytes()) {
+        state.metrics.auth_failures.fetch_add(1, Ordering::Relaxed);
+        if let Some(ip) = client_ip.filter(|ip| !ip.is_loopback()) {
+            state.rate_limiter.record_failure(ip);
+        }
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "error": "Invalid or missing subscription token" })),
+        )
+            .into_response());
+    }
+    if let Some(ip) = client_ip.filter(|ip| !ip.is_loopback()) {
+        state.rate_limiter.record_success(ip);
+    }
+    Ok(())
+}
+
+fn resolve_auto_format(requested: Option<&str>, headers: &HeaderMap) -> &'static str {
+    let req = requested.unwrap_or("auto").trim().to_ascii_lowercase();
+    match req.as_str() {
+        "clash" | "yaml" => return "clash",
+        "singbox" | "hiddify" => return "singbox",
+        "singbox_std" | "nekobox" => return "singbox_std",
+        "xray" | "xray_pc" => return "xray_pc",
+        "links_std" => return "links_std",
+        "links_std_b64" | "v2ray" => return "links_std_b64",
+        "links" => return "links",
+        "links_b64" => return "links_b64",
+        "" | "auto" => {}
+        _ => return "links",
+    }
+    let ua = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ua.contains("clash")
+        || ua.contains("mihomo")
+        || ua.contains("stash")
+        || ua.contains("flclash")
+        || ua.contains("verge")
+        || ua.contains("meta")
+        || ua.contains("sparkle")
+    {
+        "clash"
+    } else if ua.contains("hiddify") {
+        "singbox"
+    } else if ua.contains("sing-box")
+        || ua.contains("sfa")
+        || ua.contains("sfi")
+        || ua.contains("karing")
+        || ua.contains("nekobox")
+    {
+        "singbox_std"
+    } else if ua.contains("mahsa") {
+        "links_b64"
+    } else if ua.contains("v2rayn")
+        || ua.contains("v2rayng")
+        || ua.contains("happ")
+        || ua.contains("shadowrocket")
+        || ua.contains("streisand")
+        || ua.contains("foxray")
+        || ua.contains("v2box")
+        || ua.contains("nekoray")
+    {
+        "links_std_b64"
+    } else {
+        "links_b64"
+    }
+}
+
+fn sanitize_ascii_filename(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('_');
+    if trimmed.is_empty() {
+        "config.txt".into()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn sub_response(
+    state: &AppState,
+    req_headers: &HeaderMap,
+    body: String,
+    filename: &str,
+    content_type: &str,
+    title: &str,
+    server_count: Option<usize>,
+    as_attachment: bool,
+) -> Response {
+    let etag_val = format!("\"{}\"", fnv1a_128_hex(body.as_bytes()));
+    if let Some(inm) = req_headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) {
+        if inm.split(',').map(str::trim).any(|tag| tag == etag_val || tag == "*") {
+            state.metrics.sub_304_hits.fetch_add(1, Ordering::Relaxed);
+            let mut headers = HeaderMap::new();
+            if let Ok(ev) = HeaderValue::from_str(&etag_val) {
+                headers.insert(header::ETAG, ev);
+            }
+            headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+            return (StatusCode::NOT_MODIFIED, headers).into_response();
+        }
+    }
+
+    state.metrics.sub_served.fetch_add(1, Ordering::Relaxed);
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_str(content_type)
+            .unwrap_or(HeaderValue::from_static("text/plain; charset=utf-8")),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    if let Ok(ev) = HeaderValue::from_str(&etag_val) {
+        headers.insert(header::ETAG, ev);
+    }
+    let safe_fname = sanitize_ascii_filename(filename);
+    let disp_kind = if as_attachment { "attachment" } else { "inline" };
+    if let Ok(v) = HeaderValue::from_str(&format!("{disp_kind}; filename=\"{safe_fname}\"")) {
+        headers.insert(header::CONTENT_DISPOSITION, v);
+    }
+    let title_header_val = if title.is_ascii() {
+        title.to_string()
+    } else {
+        format!("base64:{}", general_purpose::STANDARD.encode(title.as_bytes()))
+    };
+    if let Ok(v) = HeaderValue::from_str(&title_header_val) {
+        headers.insert("Profile-Title", v);
+    }
+    headers.insert("Profile-Update-Interval", HeaderValue::from_static("6"));
+    headers.insert(
+        "Subscription-Userinfo",
+        HeaderValue::from_static("upload=0; download=0; total=10737418240000; expire=0"),
+    );
+    if let Some(cnt) = server_count {
+        if let Ok(v) = HeaderValue::from_str(&cnt.to_string()) {
+            headers.insert("X-Server-Count", v);
+        }
+    }
+    (StatusCode::OK, headers, body).into_response()
+}
+
+async fn get_sub(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    req_headers: HeaderMap,
+    Query(q): Query<SubQuery>,
+) -> Response {
+    let client_ip = client_ip_from_opt(connect_info.as_ref());
+    if let Err(resp) = check_sub_auth(&state, &req_headers, q.token.as_deref(), client_ip) {
+        return resp;
+    }
+
+    let mode = q.mode.as_deref().unwrap_or("mixed");
+    let raw_fmt_req = if q.encode.as_deref() == Some("base64") && q.format.is_none() {
+        Some("links_b64")
+    } else {
+        q.format.as_deref()
+    };
+    let format = resolve_auto_format(raw_fmt_req, &req_headers);
+    let refresh = q.refresh.as_deref() == Some("1");
+
+    let mut mixed_settings = if let Some(ref prof_q) = q.profile {
+        let profiles = lock_unpoison(&state.profiles);
+        let found = profiles.iter().find(|p| {
+            p.id == *prof_q || p.name.eq_ignore_ascii_case(prof_q.trim())
+        });
+        match found {
+            Some(p) => p.mixed.clone(),
+            None => {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({ "ok": false, "error": format!("Profile '{prof_q}' not found") })),
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        lock_unpoison(&state.last_mixed_settings).clone()
+    };
+
+    let need_lantern = mode == "lantern" || (mode != "masque" && mixed_settings.include_lantern);
+    let lantern = if need_lantern {
+        match state
+            .lantern_client
+            .fetch(q.country.as_deref(), q.city.as_deref(), refresh)
+            .await
+        {
+            Ok(p) => p,
+            Err(e) => {
+                if mode == "lantern" {
+                    return (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": e }))).into_response();
+                }
+                state.lantern_client.cached_default().unwrap_or_default()
+            }
+        }
+    } else {
+        LanternPayload::default()
+    };
+
+    let active_key = state
+        .active_key()
+        .filter(|k| !is_dpapi_ciphertext(&k.private_key));
+    let custom_nodes = lock_unpoison(&state.custom_nodes).clone();
+    if let Some(ref ch) = q.chain {
+        mixed_settings.chain_mode = ChainMode::from_str_loose(ch);
+    }
+
+    match mode {
+        "masque" => {
+            let Some(key) = state.active_key() else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": "No active MASQUE key. Generate or import one in MASQUE Studio first." })),
+                )
+                    .into_response();
+            };
+            if is_dpapi_ciphertext(&key.private_key) {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "ok": false, "error": "Active MASQUE key could not be decrypted by Windows DPAPI" })),
+                )
+                    .into_response();
+            }
+            let mut ms = lock_unpoison(&state.last_masque_settings).clone();
+            ms.client = match format {
+                "clash" => "clash".into(),
+                "singbox" | "hiddify" => "hiddify".into(),
+                "xray" | "xray_pc" => "pc".into(),
+                "xray_mobile" => "phone".into(),
+                _ => "mahsa".into(),
+            };
+            if ms.client == "mahsa" {
+                ms.mahsa_fmt = "link".into();
+            }
+            let out = generate_masque_config(&key, &ms);
+            let want_b64 = format == "links_b64"
+                || (ms.client == "mahsa" && q.encode.as_deref() == Some("base64"));
+            let body_text = if want_b64 {
+                general_purpose::STANDARD.encode(out.text.as_bytes())
+            } else {
+                out.text
+            };
+            let ct = if out.ext == "json" {
+                "application/json; charset=utf-8"
+            } else if out.ext == "yaml" {
+                "application/yaml; charset=utf-8"
+            } else {
+                "text/plain; charset=utf-8"
+            };
+            sub_response(
+                &state,
+                &req_headers,
+                body_text,
+                &format!("masque-sub.{}", out.ext),
+                ct,
+                "MASQUE Studio",
+                Some(out.validation.node_count),
+                false,
+            )
+        }
+        "lantern" => {
+            if matches!(format, "singbox" | "singbox_std") {
+                mixed_settings.include_masque = false;
+                mixed_settings.include_lantern = true;
+                mixed_settings.include_custom = false;
+                mixed_settings.chain_mode = ChainMode::None;
+                mixed_settings.output_format = format.into();
+                let out = generate_mixed_config(None, &lantern, &[], &mixed_settings);
+                sub_response(
+                    &state,
+                    &req_headers,
+                    out.text,
+                    "lantern-singbox.json",
+                    "application/json; charset=utf-8",
+                    "Lantern",
+                    Some(out.validation.node_count),
+                    false,
+                )
+            } else {
+                let count = lantern.links.len();
+                let raw = lantern.links.join("\n");
+                let body = if matches!(format, "links_b64" | "links_std_b64")
+                    || q.encode.as_deref() == Some("base64")
+                {
+                    general_purpose::STANDARD.encode(raw.as_bytes())
+                } else {
+                    raw
+                };
+                sub_response(
+                    &state,
+                    &req_headers,
+                    body,
+                    "lantern-sub.txt",
+                    "text/plain; charset=utf-8",
+                    "Lantern",
+                    Some(count),
+                    false,
+                )
+            }
+        }
+        _ => {
+            // mixed
+            let mut eff_fmt = match format {
+                "clash" => "clash".to_string(),
+                "singbox" | "hiddify" => "singbox".to_string(),
+                "singbox_std" => "singbox_std".to_string(),
+                "xray" | "xray_pc" => "xray_pc".to_string(),
+                "links_std" => "links_std".to_string(),
+                "links_std_b64" => "links_std_b64".to_string(),
+                "links_b64" => "links_b64".to_string(),
+                _ => {
+                    if q.encode.as_deref() == Some("base64") {
+                        "links_b64".to_string()
+                    } else {
+                        "links".to_string()
+                    }
+                }
+            };
+            mixed_settings.output_format = eff_fmt.clone();
+            let mut out = generate_mixed_config(
+                active_key.as_ref(),
+                &lantern,
+                &custom_nodes,
+                &mixed_settings,
+            );
+            // If UA selected links_std_b64 / singbox_std but user disabled Lantern/Custom (0 standard nodes),
+            // fall back so client doesn't receive 0 bytes when MASQUE is available.
+            if out.validation.node_count == 0 && eff_fmt == "links_std_b64" {
+                eff_fmt = "links_b64".into();
+                mixed_settings.output_format = eff_fmt;
+                out = generate_mixed_config(
+                    active_key.as_ref(),
+                    &lantern,
+                    &custom_nodes,
+                    &mixed_settings,
+                );
+            }
+            let ct = if out.ext == "json" {
+                "application/json; charset=utf-8"
+            } else if out.ext == "yaml" {
+                "application/yaml; charset=utf-8"
+            } else {
+                "text/plain; charset=utf-8"
+            };
+            sub_response(
+                &state,
+                &req_headers,
+                out.text,
+                &format!("masque-lantern-mixed.{}", out.ext),
+                ct,
+                "MasqueLantern Mixed",
+                Some(out.validation.node_count),
+                false,
+            )
+        }
+    }
+}
+
+async fn get_config(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    req_headers: HeaderMap,
+    Query(q): Query<SubQuery>,
+) -> Response {
+    let client_ip = client_ip_from_opt(connect_info.as_ref());
+    if let Err(resp) = check_sub_auth(&state, &req_headers, q.token.as_deref(), client_ip) {
+        return resp;
+    }
+    let fmt = q.format.as_deref().unwrap_or("json");
+    if fmt == "links" || fmt == "singbox" {
+        return get_sub(
+            State(state),
+            connect_info,
+            req_headers,
+            Query(SubQuery {
+                mode: Some(q.mode.unwrap_or_else(|| "lantern".into())),
+                format: Some(fmt.into()),
+                ..q
+            }),
+        )
+        .await;
+    }
+
+    let refresh = q.refresh.as_deref() == Some("1");
+    match state
+        .lantern_client
+        .fetch(q.country.as_deref(), q.city.as_deref(), refresh)
+        .await
+    {
+        Ok(p) => (StatusCode::OK, Json(json!(p))).into_response(),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+async fn post_masque_register(State(state): State<Arc<AppState>>) -> Response {
+    let t0 = Instant::now();
+    let start_idx = lock_unpoison(&state.settings).masque_api_idx;
+    match state.masque_client.register_key(start_idx).await {
+        Ok((key, next_idx, chips)) => {
+            {
+                let mut s = lock_unpoison(&state.settings);
+                s.masque_api_idx = next_idx;
+                let _ = state.storage.save_settings(&s);
+            }
+            state.add_or_activate_key(key.clone());
+            state.storage.append_audit(
+                "info",
+                "masque_register",
+                format!("Registered WARP MASQUE key ({})", key.label),
+                Some(t0.elapsed().as_millis() as u64),
+                None,
+            );
+            (
+                StatusCode::OK,
+                Json(json!({ "ok": true, "key": key, "api_chips": chips })),
+            )
+                .into_response()
+        }
+        Err(err) => {
+            let chips = state.masque_client.chip_statuses(start_idx, None);
+            state.storage.append_audit(
+                "error",
+                "masque_register",
+                "MASQUE key registration failed",
+                Some(t0.elapsed().as_millis() as u64),
+                Some(err.clone()),
+            );
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "ok": false, "error": err, "api_chips": chips })),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn post_masque_list_import(State(state): State<Arc<AppState>>) -> Response {
+    let fallback_pub = state.active_key().map(|k| k.endpoint_pub_key);
+    match state
+        .masque_client
+        .import_from_list(fallback_pub.as_deref())
+        .await
+    {
+        Ok(key) => {
+            state.add_or_activate_key(key.clone());
+            state.storage.append_audit(
+                "info",
+                "masque_list_import",
+                format!("Imported key from public list ({})", key.label),
+                None,
+                None,
+            );
+            (StatusCode::OK, Json(json!({ "ok": true, "key": key }))).into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct ImportJsonReq {
+    json_text: String,
+    label: Option<String>,
+}
+
+async fn post_masque_import_json(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ImportJsonReq>,
+) -> Response {
+    let val: Value = match serde_json::from_str(&req.json_text) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": format!("Invalid JSON: {e}") })),
+            )
+                .into_response()
+        }
+    };
+    match parse_key_json(&val, "imported") {
+        Ok(mut key) => {
+            if let Some(l) = req.label.filter(|s| !s.trim().is_empty()) {
+                key.label = l;
+            }
+            state.add_or_activate_key(key.clone());
+            (StatusCode::OK, Json(json!({ "ok": true, "key": key }))).into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct MasqueGenerateReq {
+    key: Option<MasqueKey>,
+    settings: MasqueSettings,
+}
+
+async fn post_masque_generate(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<MasqueGenerateReq>,
+) -> Response {
+    *lock_unpoison(&state.last_masque_settings) = req.settings.clone();
+    let key = req.key.or_else(|| state.active_key());
+    let Some(k) = key else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "No MASQUE key available" })),
+        )
+            .into_response();
+    };
+    if is_dpapi_ciphertext(&k.private_key) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "Key private_key is undecrypted DPAPI ciphertext" })),
+        )
+            .into_response();
+    }
+    if k.private_key.trim().is_empty() || pem_body(&k.endpoint_pub_key).is_empty() || k.ipv4.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "Key is missing private_key, endpoint_pub_key, or ipv4" })),
+        )
+            .into_response();
+    }
+    let out = generate_masque_config(&k, &req.settings);
+    let server_links = collect_masque_server_items(&k, &req.settings);
+    (StatusCode::OK, Json(json!({ "ok": true, "output": out, "server_links": server_links }))).into_response()
+}
+
+async fn get_vault(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let vault = lock_unpoison(&state.vault).clone();
+    let active_id = lock_unpoison(&state.settings).active_key_id.clone();
+    Json(json!({ "ok": true, "keys": vault, "active_key_id": active_id }))
+}
+
+async fn post_vault(
+    State(state): State<Arc<AppState>>,
+    Json(mut key): Json<MasqueKey>,
+) -> Json<Value> {
+    if key.id.trim().is_empty() {
+        key.id = uuid::Uuid::new_v4().to_string();
+    }
+    if key.created_at.trim().is_empty() {
+        key.created_at = Utc::now().to_rfc3339();
+    }
+    state.add_or_activate_key(key.clone());
+    let vault = lock_unpoison(&state.vault).clone();
+    Json(json!({ "ok": true, "key": key, "keys": vault }))
+}
+
+async fn delete_vault(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Json<Value> {
+    let mut vault = lock_unpoison(&state.vault);
+    vault.retain(|k| k.id != id);
+    let _ = state.storage.save_vault(&vault);
+    let new_first = vault.first().map(|k| k.id.clone());
+    let keys_out = vault.clone();
+    drop(vault);
+
+    let mut settings = lock_unpoison(&state.settings);
+    if settings.active_key_id.as_deref() == Some(id.as_str()) {
+        settings.active_key_id = new_first;
+        let _ = state.storage.save_settings(&settings);
+    }
+    Json(json!({ "ok": true, "keys": keys_out, "active_key_id": settings.active_key_id }))
+}
+
+#[derive(Deserialize)]
+struct SelectKeyReq {
+    id: String,
+}
+
+async fn post_vault_select(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<SelectKeyReq>,
+) -> Response {
+    let exists = {
+        let vault = lock_unpoison(&state.vault);
+        vault.iter().any(|k| k.id == req.id)
+    };
+    if !exists {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "Key not found in vault" })),
+        )
+            .into_response();
+    }
+    let mut settings = lock_unpoison(&state.settings);
+    settings.active_key_id = Some(req.id);
+    let _ = state.storage.save_settings(&settings);
+    drop(settings);
+    let key = state.active_key();
+    (StatusCode::OK, Json(json!({ "ok": true, "key": key }))).into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct LanternQuery {
+    country: Option<String>,
+    city: Option<String>,
+    refresh: Option<String>,
+}
+
+async fn get_lantern_fetch(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<LanternQuery>,
+) -> Response {
+    let t0 = Instant::now();
+    let refresh = q.refresh.as_deref() == Some("1");
+    match state
+        .lantern_client
+        .fetch(q.country.as_deref(), q.city.as_deref(), refresh)
+        .await
+    {
+        Ok(payload) => {
+            state.storage.append_audit(
+                "info",
+                "lantern_fetch",
+                format!("Fetched {} Lantern servers ({})", payload.entries.len(), payload.country),
+                Some(t0.elapsed().as_millis() as u64),
+                None,
+            );
+            (StatusCode::OK, Json(json!(payload))).into_response()
+        }
+        Err(err) => {
+            state.storage.append_audit(
+                "error",
+                "lantern_fetch",
+                "Failed to fetch Lantern servers",
+                Some(t0.elapsed().as_millis() as u64),
+                Some(err.clone()),
+            );
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "ok": false, "error": err })),
+            )
+                .into_response()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct MixedGenerateReq {
+    settings: MixedSettings,
+    key: Option<MasqueKey>,
+}
+
+fn build_client_compatibility_summary(
+    server_links: &[CompiledServerItem],
+    ms: &MixedSettings,
+) -> Value {
+    let masque_nodes = server_links.iter().filter(|s| s.source == "masque").count();
+    let standard_link_nodes = server_links
+        .iter()
+        .filter(|s| {
+            !s.link.trim().is_empty()
+                && !s.link.trim_start().starts_with("masque://")
+                && !s.protocol.eq_ignore_ascii_case("samizdat")
+        })
+        .count();
+    let clash_nodes = server_links
+        .iter()
+        .filter(|s| !s.protocol.eq_ignore_ascii_case("samizdat"))
+        .count();
+    let hiddify_nodes = server_links.len();
+    let singbox_std_nodes = server_links
+        .iter()
+        .filter(|s| s.source != "masque" && !s.protocol.eq_ignore_ascii_case("samizdat"))
+        .count();
+
+    let mut warnings = Vec::new();
+    let sni_low = ms.masque.sni.trim().to_ascii_lowercase();
+    if ms.include_masque && !sni_low.is_empty() && !is_verified_white_sni(&sni_low) {
+        warnings.push(format!(
+            "SNI '{}' تاییدشده نیست؛ از consumer-masque.cloudflareclient.com یا SNIهای سفید (varzesh3.com / digikala.com) استفاده کنید.",
+            ms.masque.sni
+        ));
+    }
+    if standard_link_nodes == 0 && !ms.include_lantern {
+        warnings.push(
+            "Lantern خاموش است؛ کلاینت‌های v2rayNG / v2rayN / Happ / sing-box استاندارد لینک masque:// را پشتیبانی نمی‌کنند و ۰ سرور لود می‌کنند."
+                .into(),
+        );
+    }
+
+    json!({
+        "clash_nodes": clash_nodes,
+        "hiddify_nodes": hiddify_nodes,
+        "singbox_std_nodes": singbox_std_nodes,
+        "standard_link_nodes": standard_link_nodes,
+        "masque_nodes": masque_nodes,
+        "warnings": warnings,
+    })
+}
+
+async fn post_mixed_generate(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<MixedGenerateReq>,
+) -> Response {
+    let t0 = Instant::now();
+    *lock_unpoison(&state.last_mixed_settings) = req.settings.clone();
+    let _ = state.storage.save_mixed_settings(&req.settings);
+    let key = req
+        .key
+        .or_else(|| state.active_key())
+        .filter(|k| !is_dpapi_ciphertext(&k.private_key));
+    let lantern = if req.settings.include_lantern {
+        state
+            .lantern_client
+            .fetch(
+                req.settings.lantern_country.as_deref(),
+                req.settings.lantern_city.as_deref(),
+                false,
+            )
+            .await
+            .unwrap_or_else(|_| state.lantern_client.cached_default().unwrap_or_default())
+    } else {
+        LanternPayload::default()
+    };
+    let custom_nodes = lock_unpoison(&state.custom_nodes).clone();
+    let out = generate_mixed_config(key.as_ref(), &lantern, &custom_nodes, &req.settings);
+    let server_links = collect_mixed_server_items(key.as_ref(), &lantern, &custom_nodes, &req.settings);
+    state.metrics.configs_generated.fetch_add(1, Ordering::Relaxed);
+    state
+        .metrics
+        .config_gen_total_us
+        .fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+    {
+        let mut snaps = lock_unpoison(&state.snapshots);
+        let hash = out.validation.content_hash.clone();
+        if snaps.first().map(|s| s.content_hash != hash).unwrap_or(true) {
+            snaps.insert(
+                0,
+                ConfigSnapshot {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    created_at: Utc::now().to_rfc3339(),
+                    format: req.settings.output_format.clone(),
+                    summary: out.summary.clone(),
+                    content_hash: hash,
+                    score: out.validation.score,
+                    node_count: out.validation.node_count,
+                    settings: req.settings.clone(),
+                    preview: out.text.lines().take(600).collect::<Vec<_>>().join("\n"),
+                },
+            );
+            snaps.truncate(20);
+            let _ = state.storage.save_snapshots(&snaps);
+        }
+    }
+    let compatibility = build_client_compatibility_summary(&server_links, &req.settings);
+    state.storage.append_audit(
+        if out.validation.valid { "info" } else { "warn" },
+        "mixed_generate",
+        out.summary.clone(),
+        Some(t0.elapsed().as_millis() as u64),
+        None,
+    );
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "output": out,
+            "server_links": server_links,
+            "compatibility": compatibility
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct LatencyReq {
+    masque_settings: Option<MasqueSettings>,
+    probe_mode: Option<String>, // precision | real_delay
+    test_url: Option<String>,
+    include_psiphon: Option<bool>,
+}
+
+async fn post_latency_test(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<LatencyReq>,
+) -> Json<Value> {
+    let t0 = Instant::now();
+    let ms = req
+        .masque_settings
+        .unwrap_or_else(|| lock_unpoison(&state.last_masque_settings).clone());
+    let mixed = lock_unpoison(&state.last_mixed_settings).clone();
+    let core_dir = lock_unpoison(&state.settings).core_bin_dir.clone();
+    let test_url = req
+        .test_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("http://connectivitycheck.gstatic.com/generate_204")
+        .to_string();
+    let mut targets = Vec::new();
+    let mut xray_candidates: Vec<(String, Value)> = Vec::new();
+
+    let masque_transport = if ms.mode == "h3" { "udp" } else { "tcp" };
+    for n in resolve_nodes(&ms) {
+        if let Ok(port) = n.port.parse::<u16>() {
+            targets.push(LatencyTarget {
+                id: format!("masque:{}:{}", n.server, port),
+                name: format!("MASQUE · {}", n.with_flag_prefix()),
+                host: n.server,
+                port,
+                source: "masque".into(),
+                protocol: format!("masque-{}", ms.mode),
+                transport: masque_transport.into(),
+            });
+        }
+    }
+
+    if let Some(lantern) = state.lantern_client.cached_default() {
+        for e in lantern.entries {
+            if let Ok(port) = e.port.parse::<u16>() {
+                let tr = if is_udp_protocol(&e.protocol) { "udp" } else { "tcp" };
+                if let Some(ref ob) = e.raw_outbound {
+                    if let Some(xob) = crate::mixed::singbox_to_xray_outbound_pub(ob, &e.tag) {
+                        xray_candidates.push((e.tag.clone(), xob));
+                    }
+                }
+                targets.push(LatencyTarget {
+                    id: e.tag.clone(),
+                    name: e.name.clone(),
+                    host: e.host,
+                    port,
+                    source: "lantern".into(),
+                    protocol: e.protocol,
+                    transport: tr.into(),
+                });
+            }
+        }
+    }
+
+    for cn in lock_unpoison(&state.custom_nodes).iter() {
+        let tr = if is_udp_protocol(&cn.protocol) { "udp" } else { "tcp" };
+        if let Some(ref ob) = cn.parsed_outbound {
+            if let Some(xob) = crate::mixed::singbox_to_xray_outbound_pub(ob, &cn.id) {
+                xray_candidates.push((cn.id.clone(), xob));
+            }
+        }
+        targets.push(LatencyTarget {
+            id: cn.id.clone(),
+            name: cn.name.clone(),
+            host: cn.host.clone(),
+            port: cn.port,
+            source: "custom".into(),
+            protocol: cn.protocol.clone(),
+            transport: tr.into(),
+        });
+    }
+
+    let mut active_psiphon_socks: Option<(String, u16)> = None;
+    if mixed.psiphon.enabled || req.include_psiphon.unwrap_or(false) {
+        let ph = if mixed.psiphon.socks_host.trim().is_empty() {
+            "127.0.0.1".to_string()
+        } else {
+            mixed.psiphon.socks_host.trim().to_string()
+        };
+        let pp = if mixed.psiphon.socks_port == 0 {
+            1080
+        } else {
+            mixed.psiphon.socks_port
+        };
+        active_psiphon_socks = Some((ph.clone(), pp));
+        targets.push(LatencyTarget {
+            id: "psiphon-exit".into(),
+            name: format!("🌀 Psiphon Exit ({})", mixed.psiphon.region),
+            host: ph,
+            port: pp,
+            source: "psiphon".into(),
+            protocol: "socks5".into(),
+            transport: "socks5".into(),
+        });
+    }
+
+    let mut results = run_precision_latency_probes(targets, &test_url).await;
+    let mut xray_real_delay_used = false;
+    if req.probe_mode.as_deref() == Some("real_delay") && !xray_candidates.is_empty() {
+        if let Some(xray_info) = detect_single_core("xray", core_dir.as_deref()).await {
+            let real_map =
+                probe_outbounds_with_xray_core(xray_candidates, &xray_info.path, &test_url).await;
+            if !real_map.is_empty() {
+                xray_real_delay_used = true;
+                for r in &mut results {
+                    if let Some(&(ms_real, code)) = real_map.get(&r.id) {
+                        r.real_delay_ms = Some(ms_real);
+                        r.http_status = Some(code);
+                        r.probe_method = "core_204".into();
+                        r.ok = true;
+                        r.grade = crate::latency::compute_quality_grade(
+                            true,
+                            Some(ms_real),
+                            r.jitter_ms,
+                            r.loss_pct,
+                        );
+                    }
+                }
+                results.sort_by_key(|r| (!r.ok, r.real_delay_ms.or(r.latency_ms).unwrap_or(u64::MAX)));
+            }
+        }
+    }
+
+    let psiphon_live_ok = results
+        .iter()
+        .any(|r| r.id == "psiphon-exit" && r.ok);
+    let connectivity = run_connectivity_suite(
+        Some(&test_url),
+        if psiphon_live_ok {
+            active_psiphon_socks
+                .as_ref()
+                .map(|(h, p)| (h.as_str(), *p))
+        } else {
+            None
+        },
+    )
+    .await;
+
+    state.storage.append_audit(
+        "info",
+        "latency_test",
+        format!("Precision-probed {} endpoints ({})", results.len(), test_url),
+        Some(t0.elapsed().as_millis() as u64),
+        None,
+    );
+    Json(json!({
+        "ok": true,
+        "results": results,
+        "connectivity": connectivity,
+        "xray_real_delay_used": xray_real_delay_used,
+        "test_url": test_url,
+    }))
+}
+
+#[derive(Deserialize, Default)]
+struct ConnectivityReq {
+    test_url: Option<String>,
+    socks_host: Option<String>,
+    socks_port: Option<u16>,
+}
+
+async fn post_latency_connectivity(Json(req): Json<ConnectivityReq>) -> Json<Value> {
+    let sp = req.socks_port.filter(|&p| p > 0).map(|p| {
+        let h = req
+            .socks_host
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("127.0.0.1")
+            .to_string();
+        (h, p)
+    });
+    let probes = run_connectivity_suite(
+        req.test_url.as_deref(),
+        sp.as_ref().map(|(h, p)| (h.as_str(), *p)),
+    )
+    .await;
+    let ok_count = probes.iter().filter(|p| p.ok).count();
+    Json(json!({
+        "ok": ok_count > 0,
+        "passed": ok_count,
+        "total": probes.len(),
+        "probes": probes,
+    }))
+}
+
+async fn get_psiphon_detect(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let mixed = lock_unpoison(&state.last_mixed_settings).clone();
+    let core_dir = lock_unpoison(&state.settings).core_bin_dir.clone();
+    let host = if mixed.psiphon.socks_host.trim().is_empty() {
+        "127.0.0.1"
+    } else {
+        mixed.psiphon.socks_host.trim()
+    };
+    let port = if mixed.psiphon.socks_port == 0 {
+        1080
+    } else {
+        mixed.psiphon.socks_port
+    };
+    let report = detect_psiphon_status(host, port, core_dir.as_deref()).await;
+    Json(json!(report))
+}
+
+#[derive(Deserialize, Default)]
+struct PsiphonProbeReq {
+    host: Option<String>,
+    port: Option<u16>,
+}
+
+async fn post_psiphon_probe(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<PsiphonProbeReq>,
+) -> Json<Value> {
+    let mixed = lock_unpoison(&state.last_mixed_settings).clone();
+    let host = req
+        .host
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if mixed.psiphon.socks_host.trim().is_empty() {
+                "127.0.0.1"
+            } else {
+                mixed.psiphon.socks_host.trim()
+            }
+        })
+        .to_string();
+    let port = req.port.filter(|&p| p > 0).unwrap_or(if mixed.psiphon.socks_port == 0 {
+        1080
+    } else {
+        mixed.psiphon.socks_port
+    });
+    let probe = probe_psiphon_socks(&host, port, 4000).await;
+    Json(json!({ "ok": probe.ok, "probe": probe }))
+}
+
+#[derive(Deserialize, Default)]
+struct IpLeakAuditReq {
+    hop1_socks_host: Option<String>,
+    hop1_socks_port: Option<u16>,
+    hop2_socks_host: Option<String>,
+    hop2_socks_port: Option<u16>,
+    settings: Option<MixedSettings>,
+}
+
+async fn post_network_ip_leak_audit(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<IpLeakAuditReq>,
+) -> Json<Value> {
+    let t0 = Instant::now();
+    let mixed = req
+        .settings
+        .unwrap_or_else(|| lock_unpoison(&state.last_mixed_settings).clone());
+    let hop1 = req.hop1_socks_port.filter(|&p| p > 0).map(|p| {
+        let h = req
+            .hop1_socks_host
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("127.0.0.1")
+            .to_string();
+        (h, p)
+    });
+    let hop2 = req
+        .hop2_socks_port
+        .filter(|&p| p > 0)
+        .map(|p| {
+            let h = req
+                .hop2_socks_host
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("127.0.0.1")
+                .to_string();
+            (h, p)
+        })
+        .or_else(|| {
+            if mixed.psiphon.enabled && mixed.psiphon.socks_port > 0 {
+                let h = if mixed.psiphon.socks_host.trim().is_empty() {
+                    "127.0.0.1".to_string()
+                } else {
+                    mixed.psiphon.socks_host.trim().to_string()
+                };
+                Some((h, mixed.psiphon.socks_port))
+            } else {
+                None
+            }
+        });
+
+    let report = run_ip_leak_audit(hop1, hop2, &mixed).await;
+    state.storage.append_audit(
+        if report.ok { "info" } else { "warn" },
+        "ip_leak_audit",
+        format!("IP Leak Audit verdict: {} (score {})", report.verdict, report.clean_score),
+        Some(t0.elapsed().as_millis() as u64),
+        None,
+    );
+    Json(json!(report))
+}
+
+async fn get_custom(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let nodes = lock_unpoison(&state.custom_nodes).clone();
+    Json(json!({ "ok": true, "nodes": nodes }))
+}
+
+#[derive(Deserialize)]
+struct AddCustomReq {
+    links: String,
+}
+
+async fn post_custom(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<AddCustomReq>,
+) -> Response {
+    let mut added = Vec::new();
+    let mut errors = Vec::new();
+    if req.links.contains("proxies:") {
+        match parse_clash_yaml_proxies(&req.links) {
+            Ok(yaml_nodes) => added.extend(yaml_nodes),
+            Err(e) => errors.push(e),
+        }
+    }
+    if added.is_empty() {
+        for line in req.links.lines() {
+            let l = line.trim();
+            if l.is_empty() {
+                continue;
+            }
+            match parse_custom_link(l) {
+                Ok(node) => added.push(node),
+                Err(e) => errors.push(format!("{l}: {e}")),
+            }
+        }
+    }
+    let mut nodes = lock_unpoison(&state.custom_nodes);
+    for n in &added {
+        nodes.insert(0, n.clone());
+    }
+    let _ = state.storage.save_custom_nodes(&nodes);
+    Json(json!({ "ok": true, "added": added.len(), "errors": errors, "nodes": nodes.clone() })).into_response()
+}
+
+async fn delete_custom(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Json<Value> {
+    let mut nodes = lock_unpoison(&state.custom_nodes);
+    nodes.retain(|n| n.id != id);
+    let _ = state.storage.save_custom_nodes(&nodes);
+    Json(json!({ "ok": true, "nodes": nodes.clone() }))
+}
+
+async fn get_settings(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let settings = lock_unpoison(&state.settings).clone();
+    Json(json!({ "ok": true, "settings": settings }))
+}
+
+async fn post_settings(
+    State(state): State<Arc<AppState>>,
+    Json(mut new_settings): Json<AppSettings>,
+) -> Response {
+    if new_settings.port == 0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "Local server port must be between 1 and 65535" })),
+        )
+            .into_response();
+    }
+    new_settings.sub_token = new_settings
+        .sub_token
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    new_settings.appearance = if new_settings.appearance.eq_ignore_ascii_case("static") {
+        "static".into()
+    } else {
+        "liquid_glass".into()
+    };
+    new_settings.theme = match new_settings.theme.trim().to_ascii_lowercase().as_str() {
+        "light" => "light".into(),
+        "amoled" => "amoled".into(),
+        "system" => "system".into(),
+        _ => "dark".into(),
+    };
+    let prev = lock_unpoison(&state.settings).clone();
+    if new_settings.autostart != prev.autostart {
+        if let Err(e) = set_autostart(new_settings.autostart) {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": e })),
+            )
+                .into_response();
+        }
+    }
+    if let Some(ref theme_fn) = state.theme_tx {
+        let dark = new_settings.theme != "light";
+        theme_fn(dark);
+    }
+    *lock_unpoison(&state.settings) = new_settings.clone();
+    let _ = state.storage.save_settings(&new_settings);
+    state.storage.append_audit(
+        "info",
+        "settings",
+        "Updated application settings",
+        None,
+        None,
+    );
+    (StatusCode::OK, Json(json!({ "ok": true, "settings": new_settings }))).into_response()
+}
+
+#[derive(Deserialize)]
+struct SaveFileReq {
+    filename: String,
+    content: String,
+}
+
+async fn post_native_save_file(Json(req): Json<SaveFileReq>) -> Response {
+    let filename = req.filename;
+    let content = req.content;
+    let res = tokio::task::spawn_blocking(move || {
+        let dialog = rfd::FileDialog::new().set_file_name(&filename);
+        if let Some(path) = dialog.save_file() {
+            std::fs::write(&path, content.as_bytes())
+                .map(|_| Some(path.display().to_string()))
+                .map_err(|e| e.to_string())
+        } else {
+            Ok(None)
+        }
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+
+    match res {
+        Ok(Some(path)) => (StatusCode::OK, Json(json!({ "ok": true, "path": path }))).into_response(),
+        Ok(None) => (StatusCode::OK, Json(json!({ "ok": true, "cancelled": true }))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))).into_response(),
+    }
+}
+
+async fn post_native_open_file() -> Response {
+    let res = tokio::task::spawn_blocking(|| {
+        let dialog = rfd::FileDialog::new().add_filter("JSON / Config", &["json", "txt"]);
+        if let Some(path) = dialog.pick_file() {
+            std::fs::read_to_string(&path)
+                .map(|content| Some((path.display().to_string(), content)))
+                .map_err(|e| e.to_string())
+        } else {
+            Ok(None)
+        }
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+
+    match res {
+        Ok(Some((path, content))) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "path": path, "content": content })),
+        )
+            .into_response(),
+        Ok(None) => (StatusCode::OK, Json(json!({ "ok": true, "cancelled": true }))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct CopyReq {
+    text: String,
+}
+
+async fn post_native_copy(Json(req): Json<CopyReq>) -> Response {
+    let text = req.text;
+    let res = tokio::task::spawn_blocking(move || {
+        let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
+        cb.set_text(text).map_err(|e| e.to_string())
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+
+    match res {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))).into_response(),
+    }
+}
+
+async fn get_diagnostics(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let logs = state.storage.load_audit_log();
+    let settings = lock_unpoison(&state.settings).clone();
+    let vault_count = lock_unpoison(&state.vault).len();
+    let custom_count = lock_unpoison(&state.custom_nodes).len();
+    let snapshot_count = lock_unpoison(&state.snapshots).len();
+    let identity_count = lock_unpoison(&state.identities).len();
+    let storage_health = state.storage.health_snapshot();
+    let audit_chain = state.storage.verify_audit_chain();
+    let redacted_settings = json!({
+        "theme": settings.theme,
+        "appearance": settings.appearance,
+        "lang": settings.lang,
+        "port": settings.port,
+        "lan_share": settings.lan_share,
+        "close_to_tray": settings.close_to_tray,
+        "autostart": settings.autostart,
+        "vault_key_count": vault_count,
+        "custom_node_count": custom_count,
+        "snapshot_count": snapshot_count,
+        "identity_count": identity_count,
+        "dpapi_protected": is_dpapi_available(),
+    });
+    Json(json!({
+        "ok": true,
+        "settings": redacted_settings,
+        "storage_health": storage_health,
+        "audit_chain": audit_chain,
+        "metrics": state.metrics.snapshot(),
+        "audit_logs": logs,
+        "uptime_secs": state.started_at.elapsed().as_secs(),
+    }))
+}
+
+#[derive(Deserialize)]
+struct QrQuery {
+    text: String,
+}
+
+async fn get_qr(Query(q): Query<QrQuery>) -> Response {
+    if q.text.len() > 4096 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "QR payload exceeds 4096-byte limit" })),
+        )
+            .into_response();
+    }
+    match qrcode::QrCode::new(q.text.as_bytes()) {
+        Ok(code) => {
+            let svg = code
+                .render::<qrcode::render::svg::Color>()
+                .min_dimensions(180, 180)
+                .dark_color(qrcode::render::svg::Color("#0f172a"))
+                .light_color(qrcode::render::svg::Color("#ffffff"))
+                .build();
+            ([(header::CONTENT_TYPE, "image/svg+xml; charset=utf-8")], svg).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, format!("QR error: {e}")).into_response(),
+    }
+}
+
+async fn post_internal_focus(State(state): State<Arc<AppState>>) -> Json<Value> {
+    if let Some(ref f) = state.focus_tx {
+        f();
+    }
+    Json(json!({ "ok": true }))
+}
+
+#[derive(Deserialize, Default)]
+struct ScanReq {
+    include_v6: Option<bool>,
+    mode: Option<String>,
+}
+
+async fn post_masque_scan(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ScanReq>,
+) -> Json<Value> {
+    let t0 = Instant::now();
+    let include_v6 = req.include_v6.unwrap_or(false);
+    let mode = req.mode.unwrap_or_else(|| "h2".into());
+    let targets = generate_masque_scan_candidates(include_v6, &mode);
+    let results = run_latency_probes(targets).await;
+    state.storage.append_audit(
+        "info",
+        "masque_scan",
+        format!("Scanned {} Cloudflare MASQUE IPs", results.len()),
+        Some(t0.elapsed().as_millis() as u64),
+        None,
+    );
+    Json(json!({ "ok": true, "results": results }))
+}
+
+#[derive(Deserialize, Default)]
+struct ScanSniPortsReq {
+    endpoint: Option<String>,
+    mode: Option<String>,
+}
+
+async fn post_masque_scan_sni_ports(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ScanSniPortsReq>,
+) -> Json<Value> {
+    let t0 = Instant::now();
+    let mode = req.mode.as_deref().unwrap_or("h2");
+    let report = scan_cloudflare_sni_and_ports(req.endpoint.as_deref(), mode).await;
+    state.storage.append_audit(
+        if report["ok"].as_bool().unwrap_or(false) { "info" } else { "warn" },
+        "masque_sni_port_scan",
+        report["summary"].as_str().unwrap_or("SNI/Port scan completed").to_string(),
+        Some(t0.elapsed().as_millis() as u64),
+        None,
+    );
+    Json(report)
+}
+
+async fn post_masque_reroll(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let seed: u64 = rand::random();
+    let mut ms = lock_unpoison(&state.last_masque_settings);
+    ms.random_seed = seed.max(1);
+    Json(json!({ "ok": true, "random_seed": ms.random_seed }))
+}
+
+#[derive(Deserialize)]
+struct RenameKeyReq {
+    id: String,
+    label: String,
+}
+
+async fn post_vault_rename(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<RenameKeyReq>,
+) -> Json<Value> {
+    let mut vault = lock_unpoison(&state.vault);
+    if let Some(k) = vault.iter_mut().find(|k| k.id == req.id) {
+        if !req.label.trim().is_empty() {
+            k.label = req.label.trim().to_string();
+        }
+    }
+    let _ = state.storage.save_vault(&vault);
+    Json(json!({ "ok": true, "keys": vault.clone() }))
+}
+
+async fn get_vault_export(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Response {
+    let vault = lock_unpoison(&state.vault);
+    if let Some(key) = vault.iter().find(|k| k.id == id) {
+        let val = export_usque_json(key);
+        (StatusCode::OK, Json(json!({ "ok": true, "usque": val }))).into_response()
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "Key not found" })),
+        )
+            .into_response()
+    }
+}
+
+#[derive(Deserialize)]
+struct ImportSubReq {
+    url: String,
+}
+
+async fn post_custom_import_sub(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ImportSubReq>,
+) -> Response {
+    match state.lantern_client.fetch_external_subscription(&req.url).await {
+        Ok(imported) => {
+            let count = imported.len();
+            let mut nodes = lock_unpoison(&state.custom_nodes);
+            for n in imported.into_iter().rev() {
+                if !nodes.iter().any(|existing| existing.link == n.link) {
+                    nodes.insert(0, n);
+                }
+            }
+            let _ = state.storage.save_custom_nodes(&nodes);
+            state.storage.append_audit(
+                "info",
+                "custom_import_sub",
+                format!("Imported {count} node(s) from subscription URL"),
+                None,
+                None,
+            );
+            (
+                StatusCode::OK,
+                Json(json!({ "ok": true, "added": count, "nodes": nodes.clone() })),
+            )
+                .into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+async fn post_custom_toggle(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Json<Value> {
+    let mut nodes = lock_unpoison(&state.custom_nodes);
+    if let Some(n) = nodes.iter_mut().find(|n| n.id == id) {
+        n.enabled = !n.enabled;
+    }
+    let _ = state.storage.save_custom_nodes(&nodes);
+    Json(json!({ "ok": true, "nodes": nodes.clone() }))
+}
+
+async fn get_network_trace() -> Json<Value> {
+    let trace = run_network_trace().await;
+    Json(json!(trace))
+}
+
+async fn post_native_open_data_dir(State(state): State<Arc<AppState>>) -> Response {
+    match open_folder_in_explorer(state.storage.data_dir()) {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_backup_export(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let mut backup = AppBackup {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        exported_at: Utc::now().to_rfc3339(),
+        settings: lock_unpoison(&state.settings).clone(),
+        vault: lock_unpoison(&state.vault).clone(),
+        custom_nodes: lock_unpoison(&state.custom_nodes).clone(),
+        mixed_settings: Some(lock_unpoison(&state.last_mixed_settings).clone()),
+        profiles: lock_unpoison(&state.profiles).clone(),
+        identities: lock_unpoison(&state.identities).clone(),
+        schema_version: 6,
+        sha256: None,
+    };
+    let canonical = serde_json::to_string(&backup).unwrap_or_default();
+    backup.sha256 = Some(sha256_hex(canonical.as_bytes()));
+    state.metrics.backup_exports.fetch_add(1, Ordering::Relaxed);
+    Json(json!({ "ok": true, "backup": backup }))
+}
+
+async fn post_backup_import(
+    State(state): State<Arc<AppState>>,
+    Json(backup): Json<AppBackup>,
+) -> Response {
+    if backup.settings.port == 0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "Invalid backup: port must be 1..=65535" })),
+        )
+            .into_response();
+    }
+    if let Some(ref expected_sha) = backup.sha256 {
+        let mut verify_copy = backup.clone();
+        verify_copy.sha256 = None;
+        let canonical = serde_json::to_string(&verify_copy).unwrap_or_default();
+        let actual = sha256_hex(canonical.as_bytes());
+        if !ct_eq(actual.as_bytes(), expected_sha.trim().as_bytes()) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": "Backup SHA-256 integrity check failed (file tampered or corrupted)" })),
+            )
+                .into_response();
+        }
+    }
+
+    *lock_unpoison(&state.settings) = backup.settings.clone();
+    *lock_unpoison(&state.vault) = backup.vault.clone();
+    *lock_unpoison(&state.custom_nodes) = backup.custom_nodes.clone();
+    let _ = state.storage.save_settings(&backup.settings);
+    let _ = state.storage.save_vault(&backup.vault);
+    let _ = state.storage.save_custom_nodes(&backup.custom_nodes);
+    if let Some(ref ms) = backup.mixed_settings {
+        *lock_unpoison(&state.last_mixed_settings) = ms.clone();
+        let _ = state.storage.save_mixed_settings(ms);
+    }
+    if !backup.profiles.is_empty() {
+        *lock_unpoison(&state.profiles) = backup.profiles.clone();
+        let _ = state.storage.save_profiles(&backup.profiles);
+    }
+    if !backup.identities.is_empty() {
+        *lock_unpoison(&state.identities) = backup.identities.clone();
+        let _ = state.storage.save_identities(&backup.identities);
+    }
+    state.metrics.backup_imports.fetch_add(1, Ordering::Relaxed);
+    state.storage.append_audit(
+        "info",
+        "backup_import",
+        format!(
+            "Restored backup ({} keys, {} custom nodes, {} profiles, {} identities)",
+            backup.vault.len(),
+            backup.custom_nodes.len(),
+            backup.profiles.len(),
+            backup.identities.len()
+        ),
+        None,
+        None,
+    );
+    (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
+}
+
+async fn post_audit_clear(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let _ = state.storage.clear_audit();
+    Json(json!({ "ok": true }))
+}
+
+#[derive(Deserialize, Default)]
+struct ExitCandidatesQuery {
+    probe: Option<String>,
+}
+
+async fn get_exit_candidates(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<ExitCandidatesQuery>,
+) -> Json<Value> {
+    let payload = state
+        .lantern_client
+        .fetch(None, None, false)
+        .await
+        .unwrap_or_else(|_| state.lantern_client.cached_default().unwrap_or_default());
+
+    let mut probe_map = std::collections::HashMap::new();
+    if q.probe.as_deref() == Some("1") && !payload.entries.is_empty() {
+        let mut targets = Vec::new();
+        for e in &payload.entries {
+            if let Ok(port) = e.port.parse::<u16>() {
+                let tr = if is_udp_protocol(&e.protocol) { "udp" } else { "tcp" };
+                targets.push(LatencyTarget {
+                    id: e.tag.clone(),
+                    name: e.name.clone(),
+                    host: e.host.clone(),
+                    port,
+                    source: "lantern".into(),
+                    protocol: e.protocol.clone(),
+                    transport: tr.into(),
+                });
+            }
+        }
+        for r in run_latency_probes(targets).await {
+            probe_map.insert(r.id.clone(), r);
+        }
+    }
+
+    let entries: Vec<Value> = payload
+        .entries
+        .iter()
+        .map(|e| {
+            let tr = if is_udp_protocol(&e.protocol) { "udp" } else { "tcp" };
+            let google_ok = is_google_friendly(&e.country_code);
+            let xray_compatible = e
+                .raw_outbound
+                .as_ref()
+                .map(is_xray_compatible_outbound)
+                .unwrap_or(false);
+            let pr = probe_map.get(&e.tag);
+            json!({
+                "tag": e.tag,
+                "name": e.name,
+                "flag": e.flag,
+                "country_code": e.country_code,
+                "host": e.host,
+                "port": e.port,
+                "protocol": e.protocol,
+                "transport": tr,
+                "google_ok": google_ok,
+                "xray_compatible": xray_compatible,
+                "latency_ms": pr.and_then(|r| r.latency_ms),
+                "ok": pr.map(|r| r.ok),
+                "error": pr.and_then(|r| r.error.clone()),
+            })
+        })
+        .collect();
+
+    Json(json!({
+        "ok": payload.ok,
+        "entries": entries
+    }))
+}
+
+async fn get_mixed_settings(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let ms = lock_unpoison(&state.last_mixed_settings).clone();
+    Json(json!({ "ok": true, "settings": ms }))
+}
+
+#[derive(Deserialize)]
+struct RouteSimulateReq {
+    targets: Vec<String>,
+    settings: Option<MixedSettings>,
+}
+
+async fn post_route_simulate(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<RouteSimulateReq>,
+) -> Json<Value> {
+    let ms = req
+        .settings
+        .unwrap_or_else(|| lock_unpoison(&state.last_mixed_settings).clone());
+    let lantern = match state.lantern_client.cached_default() {
+        Some(p) => p,
+        None if ms.include_lantern => state
+            .lantern_client
+            .fetch(None, None, false)
+            .await
+            .unwrap_or_default(),
+        None => LanternPayload::default(),
+    };
+    let has_masque = state.active_key().is_some();
+    let results: Vec<_> = req
+        .targets
+        .iter()
+        .filter(|t| !t.trim().is_empty())
+        .map(|t| simulate_route(t, &ms, &lantern, has_masque))
+        .collect();
+    Json(json!({ "ok": true, "results": results }))
+}
+
+async fn post_builder_build(Json(spec): Json<BuilderSpec>) -> Response {
+    match build_protocol_node(&spec) {
+        Ok(output) => {
+            let cn = &output.custom_node;
+            let server_links = vec![CompiledServerItem {
+                id: cn.id.clone(),
+                name: cn.name.clone(),
+                protocol: cn.protocol.clone(),
+                source: "builder".into(),
+                host: cn.host.clone(),
+                port: cn.port.to_string(),
+                link: cn.link.clone(),
+            }];
+            (StatusCode::OK, Json(json!({ "ok": true, "output": output, "server_links": server_links }))).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))).into_response(),
+    }
+}
+
+async fn post_builder_add(
+    State(state): State<Arc<AppState>>,
+    Json(spec): Json<BuilderSpec>,
+) -> Response {
+    match build_protocol_node(&spec) {
+        Ok(output) => {
+            let node = output.custom_node.clone();
+            let server_links = vec![CompiledServerItem {
+                id: node.id.clone(),
+                name: node.name.clone(),
+                protocol: node.protocol.clone(),
+                source: "builder".into(),
+                host: node.host.clone(),
+                port: node.port.to_string(),
+                link: node.link.clone(),
+            }];
+            let mut nodes = lock_unpoison(&state.custom_nodes);
+            nodes.retain(|n| n.link != node.link);
+            nodes.insert(0, node.clone());
+            let _ = state.storage.save_custom_nodes(&nodes);
+            let nodes_out = nodes.clone();
+            drop(nodes);
+            state.storage.append_audit(
+                "info",
+                "builder_add",
+                format!("Built & added {} node ({})", node.protocol, node.name),
+                None,
+                None,
+            );
+            (
+                StatusCode::OK,
+                Json(json!({ "ok": true, "node": node, "nodes": nodes_out, "output": output, "server_links": server_links })),
+            )
+                .into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))).into_response(),
+    }
+}
+
+async fn get_profiles(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let profiles = lock_unpoison(&state.profiles).clone();
+    Json(json!({ "ok": true, "profiles": profiles }))
+}
+
+#[derive(Deserialize)]
+struct SaveProfileReq {
+    id: Option<String>,
+    name: String,
+    description: Option<String>,
+    mixed: MixedSettings,
+}
+
+async fn post_profiles(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<SaveProfileReq>,
+) -> Response {
+    let name = req.name.trim();
+    if name.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "Profile name is required" })),
+        )
+            .into_response();
+    }
+    let now = Utc::now().to_rfc3339();
+    let mut profiles = lock_unpoison(&state.profiles);
+    let saved = if let Some(id) = req.id.as_deref().filter(|s| !s.trim().is_empty()) {
+        if let Some(existing) = profiles.iter_mut().find(|p| p.id == id) {
+            existing.name = name.to_string();
+            existing.description = req.description.unwrap_or_default();
+            existing.updated_at = now.clone();
+            existing.mixed = req.mixed;
+            existing.clone()
+        } else {
+            let p = WorkspaceProfile {
+                id: id.to_string(),
+                name: name.to_string(),
+                description: req.description.unwrap_or_default(),
+                created_at: now.clone(),
+                updated_at: now,
+                mixed: req.mixed,
+            };
+            profiles.insert(0, p.clone());
+            p
+        }
+    } else if let Some(existing) = profiles.iter_mut().find(|p| p.name.eq_ignore_ascii_case(name)) {
+        existing.description = req.description.unwrap_or_default();
+        existing.updated_at = now;
+        existing.mixed = req.mixed;
+        existing.clone()
+    } else {
+        let p = WorkspaceProfile {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: name.to_string(),
+            description: req.description.unwrap_or_default(),
+            created_at: now.clone(),
+            updated_at: now,
+            mixed: req.mixed,
+        };
+        profiles.insert(0, p.clone());
+        p
+    };
+    let _ = state.storage.save_profiles(&profiles);
+    let list = profiles.clone();
+    drop(profiles);
+    (StatusCode::OK, Json(json!({ "ok": true, "profile": saved, "profiles": list }))).into_response()
+}
+
+async fn delete_profile(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Json<Value> {
+    let mut profiles = lock_unpoison(&state.profiles);
+    profiles.retain(|p| p.id != id);
+    let _ = state.storage.save_profiles(&profiles);
+    Json(json!({ "ok": true, "profiles": profiles.clone() }))
+}
+
+async fn post_profile_load(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    let profiles = lock_unpoison(&state.profiles);
+    if let Some(p) = profiles.iter().find(|p| p.id == id).cloned() {
+        drop(profiles);
+        *lock_unpoison(&state.last_mixed_settings) = p.mixed.clone();
+        let _ = state.storage.save_mixed_settings(&p.mixed);
+        (StatusCode::OK, Json(json!({ "ok": true, "profile": p }))).into_response()
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "Profile not found" })),
+        )
+            .into_response()
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct BundleReq {
+    settings: Option<MixedSettings>,
+    key: Option<MasqueKey>,
+}
+
+async fn post_mixed_export_bundle(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<BundleReq>,
+) -> Response {
+    let chosen = tokio::task::spawn_blocking(|| rfd::FileDialog::new().pick_folder())
+        .await
+        .ok()
+        .flatten();
+    let Some(base_dir) = chosen else {
+        return (StatusCode::OK, Json(json!({ "ok": true, "cancelled": true }))).into_response();
+    };
+    let bundle_dir = base_dir.join("masque-lantern-bundle");
+    if let Err(e) = std::fs::create_dir_all(&bundle_dir) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response();
+    }
+
+    let mut ms = req
+        .settings
+        .unwrap_or_else(|| lock_unpoison(&state.last_mixed_settings).clone());
+    let key = req
+        .key
+        .or_else(|| state.active_key())
+        .filter(|k| !is_dpapi_ciphertext(&k.private_key));
+    let lantern = if ms.include_lantern {
+        state
+            .lantern_client
+            .fetch(ms.lantern_country.as_deref(), ms.lantern_city.as_deref(), false)
+            .await
+            .unwrap_or_else(|_| state.lantern_client.cached_default().unwrap_or_default())
+    } else {
+        LanternPayload::default()
+    };
+    let custom_nodes = lock_unpoison(&state.custom_nodes).clone();
+
+    let targets = [
+        ("clash", "clash-mihomo.yaml"),
+        ("singbox", "singbox-hiddify.json"),
+        ("xray_pc", "xray-pc.json"),
+        ("xray_mobile", "xray-mobile.json"),
+        ("links", "share-links.txt"),
+    ];
+    let mut reports = Vec::new();
+    let mut files = Vec::new();
+    for (fmt, fname) in targets {
+        ms.output_format = fmt.into();
+        let out = generate_mixed_config(key.as_ref(), &lantern, &custom_nodes, &ms);
+        let path = bundle_dir.join(fname);
+        if let Err(e) = std::fs::write(&path, out.text.as_bytes()) {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": e.to_string() })),
+            )
+                .into_response();
+        }
+        files.push(fname.to_string());
+        reports.push(json!({
+            "format": fmt,
+            "file": fname,
+            "summary": out.summary,
+            "validation": out.validation,
+        }));
+    }
+    let _ = std::fs::write(
+        bundle_dir.join("validation-report.json"),
+        serde_json::to_string_pretty(&reports).unwrap_or_default(),
+    );
+    files.push("validation-report.json".into());
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "dir": bundle_dir.display().to_string(),
+            "files": files
+        })),
+    )
+        .into_response()
+}
+
+async fn post_network_deep_check() -> Json<Value> {
+    let report = run_deep_network_check().await;
+    Json(json!(report))
+}
+
+async fn get_core_detect(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let custom_dir = lock_unpoison(&state.settings).core_bin_dir.clone();
+    let cores = detect_cores(custom_dir.as_deref()).await;
+    Json(json!({ "ok": true, "cores": cores }))
+}
+
+#[derive(Deserialize)]
+struct CoreVerifyReq {
+    format: String,
+    content: String,
+}
+
+async fn post_core_verify(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CoreVerifyReq>,
+) -> Json<Value> {
+    let custom_dir = lock_unpoison(&state.settings).core_bin_dir.clone();
+    let res = verify_with_core(&req.format, &req.content, custom_dir.as_deref()).await;
+    Json(json!(res))
+}
+
+async fn post_core_live_test(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CoreVerifyReq>,
+) -> Json<Value> {
+    let custom_dir = lock_unpoison(&state.settings).core_bin_dir.clone();
+    let res = live_tunnel_test(&req.format, &req.content, custom_dir.as_deref()).await;
+    Json(res)
+}
+
+async fn get_snapshots(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let snaps = lock_unpoison(&state.snapshots).clone();
+    Json(json!({ "ok": true, "snapshots": snaps }))
+}
+
+async fn post_snapshot_restore(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Response {
+    let found = {
+        let snaps = lock_unpoison(&state.snapshots);
+        snaps.iter().find(|s| s.id == id).cloned()
+    };
+    let Some(snap) = found else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "Snapshot not found" })),
+        )
+            .into_response();
+    };
+    *lock_unpoison(&state.last_mixed_settings) = snap.settings.clone();
+    let _ = state.storage.save_mixed_settings(&snap.settings);
+    (StatusCode::OK, Json(json!({ "ok": true, "snapshot": snap }))).into_response()
+}
+
+async fn delete_snapshot(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Json<Value> {
+    let mut snaps = lock_unpoison(&state.snapshots);
+    snaps.retain(|s| s.id != id);
+    let _ = state.storage.save_snapshots(&snaps);
+    Json(json!({ "ok": true }))
+}
+
+#[derive(Deserialize)]
+struct AuditReq {
+    format: String,
+    content: String,
+    expected_nodes: Option<usize>,
+}
+
+async fn post_mixed_audit(Json(req): Json<AuditReq>) -> Json<Value> {
+    let report = validate_output(&req.format, &req.content, req.expected_nodes.unwrap_or(1));
+    Json(json!({ "ok": true, "validation": report }))
+}
+
+async fn post_network_auto_optimize(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let (deep_check, lantern_res) = tokio::join!(
+        run_deep_network_check(),
+        state.lantern_client.fetch(None, None, false)
+    );
+    let lantern = lantern_res.unwrap_or_else(|_| state.lantern_client.cached_default().unwrap_or_default());
+
+    let mut rec = lock_unpoison(&state.last_mixed_settings).clone();
+    let mut actions = Vec::new();
+
+    if !deep_check.udp_quic_open {
+        rec.masque.mode = "h2".into();
+        rec.masque.hd_mode = "h2".into();
+        rec.masque.port = "white".into();
+        rec.masque.fragment = true;
+        rec.masque.l4 = false;
+        actions.push("UDP/QUIC filtered -> switched MASQUE to H2 (TCP) + White HTTPS Ports (443/8443/4443) + Fragment Masking".into());
+    } else {
+        rec.masque.mode = "h3".into();
+        rec.masque.hd_mode = "h3".into();
+        rec.masque.l4 = true;
+        rec.masque.fragment = false;
+        actions.push("UDP/QUIC open -> enabled MASQUE H3 + L4 low-latency mode".into());
+    }
+
+    if let Some(best_exit) = lantern.entries.iter().find(|e| is_google_friendly(&e.country_code)) {
+        rec.exit_pin.enabled = true;
+        rec.exit_pin.lantern_tag = Some(best_exit.tag.clone());
+        rec.exit_pin.via_masque = true;
+        rec.tunnel.strict_exit_dns = true;
+        actions.push(format!(
+            "Pinned Google/Antigravity exit to {} {} ({}) via MASQUE + Strict Exit DNS",
+            best_exit.flag, best_exit.country_code, best_exit.host
+        ));
+    } else {
+        actions.push("No Google-friendly Lantern exit cached; kept existing exit pin settings".into());
+    }
+
+    rec.block_quic = true;
+    rec.ad_block = true;
+    *lock_unpoison(&state.last_mixed_settings) = rec.clone();
+    let _ = state.storage.save_mixed_settings(&rec);
+
+    let summary = actions.join(" | ");
+    Json(json!(AutoOptimizeResult {
+        ok: true,
+        deep_check,
+        recommended_settings: rec,
+        actions_taken: actions,
+        summary,
+    }))
+}
+
+// ── v5.0 Direct Download, Sub Verifier & Multi-User Identities ─────────────────────────────────
+
+fn make_random_hex_token(byte_len: usize) -> String {
+    let mut rng = rand::thread_rng();
+    (0..byte_len)
+        .map(|_| format!("{:02x}", rng.gen::<u8>()))
+        .collect::<Vec<_>>()
+        .join("")
+}
+
+fn slugify_name(name: &str, existing: &[UserIdentity]) -> String {
+    let mut base: String = name
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    while base.contains("--") {
+        base = base.replace("--", "-");
+    }
+    base = base.trim_matches('-').to_string();
+    if base.is_empty() {
+        base = format!("user-{}", &make_random_hex_token(3));
+    }
+    let mut candidate = base.clone();
+    let mut idx = 2usize;
+    while existing.iter().any(|u| u.slug == candidate) {
+        candidate = format!("{base}-{idx}");
+        idx += 1;
+    }
+    candidate
+}
+
+fn key_for_identity(state: &AppState, key_id: Option<&str>) -> Option<MasqueKey> {
+    if let Some(id) = key_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let vault = lock_unpoison(&state.vault);
+        if let Some(found) = vault.iter().find(|k| k.id == id) {
+            return Some(found.clone());
+        }
+    }
+    state.active_key()
+}
+
+#[derive(Deserialize, Default)]
+struct DownloadMixedQuery {
+    format: Option<String>,
+    token: Option<String>,
+}
+
+async fn get_download_mixed(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    req_headers: HeaderMap,
+    Query(q): Query<DownloadMixedQuery>,
+) -> Response {
+    let client_ip = client_ip_from_opt(connect_info.as_ref());
+    if let Err(resp) = check_sub_auth(&state, &req_headers, q.token.as_deref(), client_ip) {
+        return resp;
+    }
+    let mut ms = lock_unpoison(&state.last_mixed_settings).clone();
+    if let Some(ref f) = q.format {
+        ms.output_format = match f.trim().to_ascii_lowercase().as_str() {
+            "clash" | "yaml" => "clash".into(),
+            "singbox" | "hiddify" => "singbox".into(),
+            "xray" | "xray_pc" => "xray_pc".into(),
+            "links_b64" => "links_b64".into(),
+            _ => "links".into(),
+        };
+    }
+    let lantern = if ms.include_lantern {
+        state
+            .lantern_client
+            .fetch(ms.lantern_country.as_deref(), ms.lantern_city.as_deref(), false)
+            .await
+            .unwrap_or_else(|_| state.lantern_client.cached_default().unwrap_or_default())
+    } else {
+        LanternPayload::default()
+    };
+    let key = state
+        .active_key()
+        .filter(|k| !is_dpapi_ciphertext(&k.private_key));
+    let custom_nodes = lock_unpoison(&state.custom_nodes).clone();
+    let out = generate_mixed_config(key.as_ref(), &lantern, &custom_nodes, &ms);
+    let ct = if out.ext == "json" {
+        "application/json; charset=utf-8"
+    } else if out.ext == "yaml" {
+        "application/yaml; charset=utf-8"
+    } else {
+        "text/plain; charset=utf-8"
+    };
+    sub_response(
+        &state,
+        &req_headers,
+        out.text,
+        &format!("masque-lantern-mixed.{}", out.ext),
+        ct,
+        "MasqueLantern Mixed",
+        Some(out.validation.node_count),
+        true,
+    )
+}
+
+async fn get_identities(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let list = lock_unpoison(&state.identities).clone();
+    Json(json!({ "ok": true, "identities": list }))
+}
+
+#[derive(Deserialize)]
+struct CreateIdentityReq {
+    name: String,
+    #[serde(default)]
+    note: String,
+    #[serde(default)]
+    expires_days: Option<u64>,
+    #[serde(default)]
+    register_new_key: bool,
+    #[serde(default)]
+    masque_key_id: Option<String>,
+    #[serde(default)]
+    mixed_settings: Option<MixedSettings>,
+    #[serde(default)]
+    selected_custom_ids: Vec<String>,
+}
+
+async fn post_identities(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CreateIdentityReq>,
+) -> Response {
+    let name = req.name.trim();
+    if name.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "Identity name is required" })),
+        )
+            .into_response();
+    }
+
+    let mut chosen_key_id = req.masque_key_id.clone();
+    if req.register_new_key {
+        let start_idx = lock_unpoison(&state.settings).masque_api_idx;
+        let new_key_res = match state.masque_client.register_key(start_idx).await {
+            Ok((k, next_idx, _)) => {
+                let mut s = lock_unpoison(&state.settings);
+                s.masque_api_idx = next_idx;
+                let _ = state.storage.save_settings(&s);
+                Ok(k)
+            }
+            Err(_) => state.masque_client.import_from_list(None).await,
+        };
+        if let Ok(mut k) = new_key_res {
+            k.label = format!("User · {name}");
+            chosen_key_id = Some(k.id.clone());
+            state.add_or_activate_key(k);
+        }
+    }
+
+    let ms = req
+        .mixed_settings
+        .unwrap_or_else(|| lock_unpoison(&state.last_mixed_settings).clone());
+    let lantern = if ms.include_lantern {
+        state
+            .lantern_client
+            .fetch(ms.lantern_country.as_deref(), ms.lantern_city.as_deref(), false)
+            .await
+            .unwrap_or_else(|_| state.lantern_client.cached_default().unwrap_or_default())
+    } else {
+        LanternPayload::default()
+    };
+    let key = key_for_identity(&state, chosen_key_id.as_deref());
+    let all_custom = lock_unpoison(&state.custom_nodes).clone();
+
+    let now = Utc::now();
+    let expires_at = req
+        .expires_days
+        .filter(|&d| d > 0)
+        .map(|d| (now + chrono::Duration::days(d as i64)).to_rfc3339());
+
+    let mut identities = lock_unpoison(&state.identities);
+    let slug = slugify_name(name, &identities);
+    let mut identity = UserIdentity {
+        id: uuid::Uuid::new_v4().to_string(),
+        name: name.to_string(),
+        slug,
+        token: make_random_hex_token(12),
+        enabled: true,
+        note: req.note,
+        created_at: now.to_rfc3339(),
+        updated_at: now.to_rfc3339(),
+        expires_at,
+        masque_key_id: chosen_key_id.or_else(|| key.as_ref().map(|k| k.id.clone())),
+        mixed_settings: ms,
+        selected_custom_ids: req.selected_custom_ids,
+        compiled_servers: Vec::new(),
+        compiled_clash: String::new(),
+        compiled_singbox: String::new(),
+        compiled_singbox_std: String::new(),
+        compiled_xray: String::new(),
+        compiled_links: String::new(),
+        compiled_links_std: String::new(),
+        last_compiled_at: None,
+        sub_hits: 0,
+        revision: 1,
+        compiled_fingerprint: String::new(),
+        last_accessed_at: None,
+        last_client_ua: None,
+    };
+
+    compile_identity_bundle(&mut identity, key.as_ref(), &lantern, &all_custom);
+    state.metrics.identities_compiled.fetch_add(1, Ordering::Relaxed);
+    identities.insert(0, identity.clone());
+    let _ = state.storage.save_identities(&identities);
+    state.identities_dirty.store(false, Ordering::Release);
+    drop(identities);
+
+    state.storage.append_audit(
+        "info",
+        "identity_create",
+        format!(
+            "Created identity '{}' ({} compiled servers)",
+            identity.name,
+            identity.compiled_servers.len()
+        ),
+        None,
+        None,
+    );
+
+    (StatusCode::OK, Json(json!({ "ok": true, "identity": identity }))).into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct UpdateIdentityReq {
+    name: Option<String>,
+    note: Option<String>,
+    enabled: Option<bool>,
+    expires_at: Option<Option<String>>,
+    masque_key_id: Option<Option<String>>,
+    mixed_settings: Option<MixedSettings>,
+    selected_custom_ids: Option<Vec<String>>,
+}
+
+async fn post_identity_update(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateIdentityReq>,
+) -> Response {
+    let mut list = lock_unpoison(&state.identities);
+    let Some(u) = list.iter_mut().find(|x| x.id == id || x.slug == id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "Identity not found" })),
+        )
+            .into_response();
+    };
+    if let Some(n) = req.name.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        u.name = n;
+    }
+    if let Some(note) = req.note {
+        u.note = note;
+    }
+    if let Some(en) = req.enabled {
+        u.enabled = en;
+    }
+    if let Some(exp) = req.expires_at {
+        u.expires_at = exp;
+    }
+    if let Some(mk) = req.masque_key_id {
+        u.masque_key_id = mk;
+    }
+    if let Some(ms) = req.mixed_settings {
+        u.mixed_settings = ms;
+    }
+    if let Some(sc) = req.selected_custom_ids {
+        u.selected_custom_ids = sc;
+    }
+    u.revision = u.revision.saturating_add(1);
+    u.updated_at = Utc::now().to_rfc3339();
+    let updated = u.clone();
+    let _ = state.storage.save_identities(&list);
+    state.identities_dirty.store(false, Ordering::Release);
+    (StatusCode::OK, Json(json!({ "ok": true, "identity": updated }))).into_response()
+}
+
+async fn post_identity_compile(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Response {
+    let (ms, key_id) = {
+        let list = lock_unpoison(&state.identities);
+        let Some(u) = list.iter().find(|x| x.id == id || x.slug == id) else {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "ok": false, "error": "Identity not found" })),
+            )
+                .into_response();
+        };
+        (u.mixed_settings.clone(), u.masque_key_id.clone())
+    };
+
+    let lantern = if ms.include_lantern {
+        state
+            .lantern_client
+            .fetch(ms.lantern_country.as_deref(), ms.lantern_city.as_deref(), false)
+            .await
+            .unwrap_or_else(|_| state.lantern_client.cached_default().unwrap_or_default())
+    } else {
+        LanternPayload::default()
+    };
+    let key = key_for_identity(&state, key_id.as_deref());
+    let all_custom = lock_unpoison(&state.custom_nodes).clone();
+
+    let mut list = lock_unpoison(&state.identities);
+    let Some(u) = list.iter_mut().find(|x| x.id == id || x.slug == id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "Identity not found" })),
+        )
+            .into_response();
+    };
+    let links = compile_identity_bundle(u, key.as_ref(), &lantern, &all_custom);
+    u.revision = u.revision.saturating_add(1);
+    let updated = u.clone();
+    let _ = state.storage.save_identities(&list);
+    state.identities_dirty.store(false, Ordering::Release);
+    state.metrics.identities_compiled.fetch_add(1, Ordering::Relaxed);
+    (
+        StatusCode::OK,
+        Json(json!({ "ok": true, "identity": updated, "server_links": links })),
+    )
+        .into_response()
+}
+
+async fn post_identity_rotate_token(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Response {
+    let mut list = lock_unpoison(&state.identities);
+    let Some(u) = list.iter_mut().find(|x| x.id == id || x.slug == id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "Identity not found" })),
+        )
+            .into_response();
+    };
+    u.token = make_random_hex_token(12);
+    u.revision = u.revision.saturating_add(1);
+    u.updated_at = Utc::now().to_rfc3339();
+    let updated = u.clone();
+    let _ = state.storage.save_identities(&list);
+    state.identities_dirty.store(false, Ordering::Release);
+    (StatusCode::OK, Json(json!({ "ok": true, "identity": updated }))).into_response()
+}
+
+async fn post_identity_toggle(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Response {
+    let mut list = lock_unpoison(&state.identities);
+    let Some(u) = list.iter_mut().find(|x| x.id == id || x.slug == id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "Identity not found" })),
+        )
+            .into_response();
+    };
+    u.enabled = !u.enabled;
+    u.revision = u.revision.saturating_add(1);
+    u.updated_at = Utc::now().to_rfc3339();
+    let updated = u.clone();
+    let _ = state.storage.save_identities(&list);
+    state.identities_dirty.store(false, Ordering::Release);
+    (StatusCode::OK, Json(json!({ "ok": true, "identity": updated }))).into_response()
+}
+
+async fn delete_identity(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Json<Value> {
+    let mut list = lock_unpoison(&state.identities);
+    list.retain(|x| x.id != id && x.slug != id);
+    let _ = state.storage.save_identities(&list);
+    state.identities_dirty.store(false, Ordering::Release);
+    Json(json!({ "ok": true }))
+}
+
+fn check_identity_access(
+    identity: &UserIdentity,
+    req_headers: &HeaderMap,
+    query_token: Option<&str>,
+) -> Result<(), Response> {
+    if is_dpapi_ciphertext(&identity.token) {
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": "User identity token could not be decrypted by Windows DPAPI" })),
+        )
+            .into_response());
+    }
+    let bearer = req_headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
+        .map(str::trim);
+    let provided = query_token.or(bearer).unwrap_or("");
+    if !ct_eq(provided.as_bytes(), identity.token.as_bytes()) {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "error": "Invalid or missing user subscription token" })),
+        )
+            .into_response());
+    }
+    if !identity.enabled {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "User identity is disabled" })),
+        )
+            .into_response());
+    }
+    if let Some(ref exp) = identity.expires_at {
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(exp) {
+            if dt.with_timezone(&Utc) < Utc::now() {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    Json(json!({ "ok": false, "error": "User subscription has expired" })),
+                )
+                    .into_response());
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn serve_user_identity_sub(
+    state: &Arc<AppState>,
+    slug: &str,
+    client_ip: Option<IpAddr>,
+    req_headers: &HeaderMap,
+    q: &SubQuery,
+    as_attachment: bool,
+) -> Response {
+    let is_remote = client_ip.map(|ip| !ip.is_loopback()).unwrap_or(false);
+    if is_remote {
+        if let Some(ip) = client_ip {
+            if let Some(retry_after) = state.rate_limiter.check_blocked(ip) {
+                state.metrics.rate_limited.fetch_add(1, Ordering::Relaxed);
+                return rate_limited_response(retry_after);
+            }
+        }
+    }
+
+    let snapshot = {
+        let list = lock_unpoison(&state.identities);
+        list.iter()
+            .find(|u| u.slug.eq_ignore_ascii_case(slug) || u.id == slug)
+            .cloned()
+    };
+    let Some(mut identity) = snapshot else {
+        if is_remote {
+            state.metrics.auth_failures.fetch_add(1, Ordering::Relaxed);
+            if let Some(ip) = client_ip {
+                state.rate_limiter.record_failure(ip);
+            }
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "ok": false, "error": "Invalid or missing user subscription token" })),
+            )
+                .into_response();
+        }
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": format!("User identity '{slug}' not found") })),
+        )
+            .into_response();
+    };
+    if let Err(resp) = check_identity_access(&identity, req_headers, q.token.as_deref()) {
+        if resp.status() == StatusCode::UNAUTHORIZED {
+            state.metrics.auth_failures.fetch_add(1, Ordering::Relaxed);
+            if let Some(ip) = client_ip.filter(|ip| !ip.is_loopback()) {
+                state.rate_limiter.record_failure(ip);
+            }
+        }
+        return resp;
+    }
+    if let Some(ip) = client_ip.filter(|ip| !ip.is_loopback()) {
+        state.rate_limiter.record_success(ip);
+    }
+
+    let snapshot_rev = identity.revision;
+    let raw_fmt = if q.encode.as_deref() == Some("base64") && q.format.is_none() {
+        Some("links_b64")
+    } else {
+        q.format.as_deref()
+    };
+    let fmt = resolve_auto_format(raw_fmt, req_headers);
+
+    let mut recompiled = false;
+    let force_refresh = q.refresh.as_deref() == Some("1");
+    let lantern = if identity.mixed_settings.include_lantern {
+        state
+            .lantern_client
+            .fetch(
+                identity.mixed_settings.lantern_country.as_deref(),
+                identity.mixed_settings.lantern_city.as_deref(),
+                force_refresh,
+            )
+            .await
+            .unwrap_or_else(|_| state.lantern_client.cached_default().unwrap_or_default())
+    } else {
+        LanternPayload::default()
+    };
+    let key = key_for_identity(state, identity.masque_key_id.as_deref());
+    let all_custom = lock_unpoison(&state.custom_nodes).clone();
+    let new_fp = identity_compile_fingerprint(&identity, key.as_ref(), &lantern, &all_custom);
+    let slot_empty = match fmt {
+        "clash" => identity.compiled_clash.trim().is_empty(),
+        "singbox" => identity.compiled_singbox.trim().is_empty(),
+        "singbox_std" => identity.compiled_singbox_std.trim().is_empty(),
+        "xray_pc" => identity.compiled_xray.trim().is_empty(),
+        "links_std" | "links_std_b64" => identity.compiled_links_std.trim().is_empty() && identity.compiled_links.trim().is_empty(),
+        _ => identity.compiled_links.trim().is_empty(),
+    };
+    if force_refresh || slot_empty || identity.compiled_fingerprint != new_fp {
+        compile_identity_bundle(&mut identity, key.as_ref(), &lantern, &all_custom);
+        state.metrics.identities_compiled.fetch_add(1, Ordering::Relaxed);
+        recompiled = true;
+    }
+
+    let eff_fmt = if matches!(fmt, "links_std" | "links_std_b64")
+        && identity.compiled_links_std.trim().is_empty()
+        && !identity.compiled_links.trim().is_empty()
+    {
+        if fmt == "links_std_b64" { "links_b64" } else { "links" }
+    } else {
+        fmt
+    };
+
+    let (body, ext, ct) = match eff_fmt {
+        "clash" => (
+            identity.compiled_clash.clone(),
+            "yaml",
+            "application/yaml; charset=utf-8",
+        ),
+        "singbox" => (
+            identity.compiled_singbox.clone(),
+            "json",
+            "application/json; charset=utf-8",
+        ),
+        "singbox_std" => (
+            identity.compiled_singbox_std.clone(),
+            "json",
+            "application/json; charset=utf-8",
+        ),
+        "xray_pc" => (
+            identity.compiled_xray.clone(),
+            "json",
+            "application/json; charset=utf-8",
+        ),
+        "links_std" => (
+            identity.compiled_links_std.clone(),
+            "txt",
+            "text/plain; charset=utf-8",
+        ),
+        "links_std_b64" => (
+            general_purpose::STANDARD.encode(identity.compiled_links_std.as_bytes()),
+            "txt",
+            "text/plain; charset=utf-8",
+        ),
+        "links_b64" => (
+            general_purpose::STANDARD.encode(identity.compiled_links.as_bytes()),
+            "txt",
+            "text/plain; charset=utf-8",
+        ),
+        _ => (
+            identity.compiled_links.clone(),
+            "txt",
+            "text/plain; charset=utf-8",
+        ),
+    };
+
+    let srv_count = identity.compiled_servers.len();
+    let ua_short = req_headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.chars().take(64).collect::<String>());
+    {
+        let mut list = lock_unpoison(&state.identities);
+        if let Some(u) = list.iter_mut().find(|x| x.id == identity.id) {
+            if recompiled && u.revision == snapshot_rev {
+                u.compiled_servers = identity.compiled_servers;
+                u.compiled_clash = identity.compiled_clash;
+                u.compiled_singbox = identity.compiled_singbox;
+                u.compiled_singbox_std = identity.compiled_singbox_std;
+                u.compiled_xray = identity.compiled_xray;
+                u.compiled_links = identity.compiled_links;
+                u.compiled_links_std = identity.compiled_links_std;
+                u.compiled_fingerprint = identity.compiled_fingerprint;
+                u.last_compiled_at = identity.last_compiled_at;
+            }
+            u.sub_hits = u.sub_hits.saturating_add(1);
+            u.last_accessed_at = Some(Utc::now().to_rfc3339());
+            if ua_short.is_some() {
+                u.last_client_ua = ua_short;
+            }
+            state.identities_dirty.store(true, Ordering::Release);
+        }
+    }
+
+    sub_response(
+        state,
+        req_headers,
+        body,
+        &format!("{}-{}.{ext}", identity.slug, eff_fmt),
+        ct,
+        &format!("MasqueLantern - {}", identity.name),
+        Some(srv_count),
+        as_attachment,
+    )
+}
+
+async fn get_user_sub(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    Path(slug): Path<String>,
+    req_headers: HeaderMap,
+    Query(q): Query<SubQuery>,
+) -> Response {
+    let client_ip = client_ip_from_opt(connect_info.as_ref());
+    serve_user_identity_sub(&state, &slug, client_ip, &req_headers, &q, false).await
+}
+
+async fn get_user_download(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    Path(slug): Path<String>,
+    req_headers: HeaderMap,
+    Query(q): Query<SubQuery>,
+) -> Response {
+    let client_ip = client_ip_from_opt(connect_info.as_ref());
+    serve_user_identity_sub(&state, &slug, client_ip, &req_headers, &q, true).await
+}
+
+#[derive(Deserialize, Default)]
+struct SubVerifyReq {
+    url: Option<String>,
+    mode: Option<String>,
+    format: Option<String>,
+    identity_id: Option<String>,
+    user_agent: Option<String>,
+}
+
+async fn post_sub_verify(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<SubVerifyReq>,
+) -> Response {
+    let mut headers = HeaderMap::new();
+    if let Some(ref ua) = req.user_agent {
+        if let Ok(v) = HeaderValue::from_str(ua) {
+            headers.insert(header::USER_AGENT, v);
+        }
+    }
+
+    let mut req_mode = req.mode.clone();
+    let mut req_format = req.format.clone();
+    let mut req_identity = req.identity_id.clone();
+
+    if let Some(ref raw_url) = req.url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(parsed) = reqwest::Url::parse(raw_url) {
+            let path = parsed.path();
+            if let Some(rest) = path.strip_prefix("/u/") {
+                let slug = rest.split('/').next().unwrap_or("").trim();
+                if !slug.is_empty() && req_identity.is_none() {
+                    req_identity = Some(slug.to_string());
+                }
+            }
+            for (k, v) in parsed.query_pairs() {
+                match k.as_ref() {
+                    "mode" if req_mode.is_none() => req_mode = Some(v.into_owned()),
+                    "format" if req_format.is_none() => req_format = Some(v.into_owned()),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let resolved_fmt = resolve_auto_format(req_format.as_deref(), &headers);
+
+    if let Some(ref id_or_slug) = req_identity.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let mut identity = {
+            let list = lock_unpoison(&state.identities);
+            match list.iter().find(|u| u.id == *id_or_slug || u.slug == *id_or_slug) {
+                Some(u) => u.clone(),
+                None => {
+                    return (
+                        StatusCode::NOT_FOUND,
+                        Json(json!({ "ok": false, "error": "Identity not found" })),
+                    )
+                        .into_response();
+                }
+            }
+        };
+        if identity.mixed_settings.include_lantern {
+            if let Ok(lantern) = state
+                .lantern_client
+                .fetch(
+                    identity.mixed_settings.lantern_country.as_deref(),
+                    identity.mixed_settings.lantern_city.as_deref(),
+                    false,
+                )
+                .await
+            {
+                if !lantern.entries.is_empty() {
+                    let key = key_for_identity(&state, identity.masque_key_id.as_deref());
+                    let all_custom = lock_unpoison(&state.custom_nodes).clone();
+                    compile_identity_bundle(&mut identity, key.as_ref(), &lantern, &all_custom);
+                }
+            }
+        }
+        let body = match resolved_fmt {
+            "clash" => identity.compiled_clash.clone(),
+            "singbox" => identity.compiled_singbox.clone(),
+            "singbox_std" => identity.compiled_singbox_std.clone(),
+            "xray_pc" => identity.compiled_xray.clone(),
+            "links_std" => identity.compiled_links_std.clone(),
+            "links_std_b64" => general_purpose::STANDARD.encode(identity.compiled_links_std.as_bytes()),
+            "links_b64" => general_purpose::STANDARD.encode(identity.compiled_links.as_bytes()),
+            _ => identity.compiled_links.clone(),
+        };
+        let preview = body.lines().take(25).collect::<Vec<_>>().join("\n");
+        let compatibility = build_client_compatibility_summary(&identity.compiled_servers, &identity.mixed_settings);
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "ok": !body.trim().is_empty(),
+                "status": 200,
+                "resolved_format": resolved_fmt,
+                "server_count": identity.compiled_servers.len(),
+                "byte_len": body.len(),
+                "preview": preview,
+                "server_links": identity.compiled_servers,
+                "compatibility": compatibility,
+            })),
+        )
+            .into_response();
+    }
+
+    let mut ms = lock_unpoison(&state.last_mixed_settings).clone();
+    let mode = req_mode.as_deref().unwrap_or("mixed");
+    if mode == "lantern" {
+        ms.include_masque = false;
+        ms.include_lantern = true;
+        ms.include_custom = false;
+        ms.chain_mode = ChainMode::None;
+    } else if mode == "masque" {
+        ms.include_masque = true;
+        ms.include_lantern = false;
+        ms.include_custom = false;
+        ms.chain_mode = ChainMode::None;
+    }
+    ms.output_format = resolved_fmt.into();
+
+    let lantern = if ms.include_lantern {
+        state
+            .lantern_client
+            .fetch(ms.lantern_country.as_deref(), ms.lantern_city.as_deref(), false)
+            .await
+            .unwrap_or_else(|_| state.lantern_client.cached_default().unwrap_or_default())
+    } else {
+        LanternPayload::default()
+    };
+    let key = state
+        .active_key()
+        .filter(|k| !is_dpapi_ciphertext(&k.private_key));
+    let custom_nodes = lock_unpoison(&state.custom_nodes).clone();
+    let out = generate_mixed_config(key.as_ref(), &lantern, &custom_nodes, &ms);
+    let server_links = collect_mixed_server_items(key.as_ref(), &lantern, &custom_nodes, &ms);
+    let preview = out.text.lines().take(25).collect::<Vec<_>>().join("\n");
+    let compatibility = build_client_compatibility_summary(&server_links, &ms);
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": !out.text.trim().is_empty(),
+            "status": 200,
+            "resolved_format": resolved_fmt,
+            "server_count": server_links.len(),
+            "byte_len": out.text.len(),
+            "preview": preview,
+            "server_links": server_links,
+            "compatibility": compatibility,
+        })),
+    )
+        .into_response()
+}
+
+async fn get_metrics(State(state): State<Arc<AppState>>) -> Json<Value> {
+    Json(json!({
+        "ok": true,
+        "metrics": state.metrics.snapshot(),
+        "storage_health": state.storage.health_snapshot(),
+        "audit_chain": state.storage.verify_audit_chain(),
+        "rate_limiter": {
+            "active_buckets": state.rate_limiter.active_buckets(),
+            "total_blocks": state.rate_limiter.total_blocks(),
+        }
+    }))
+}
+
+async fn get_audit_verify(State(state): State<Arc<AppState>>) -> Json<Value> {
+    Json(json!({
+        "ok": true,
+        "chain": state.storage.verify_audit_chain(),
+    }))
+}
+
+async fn post_selftest(State(state): State<Arc<AppState>>) -> Json<Value> {
+    state.metrics.selftests_run.fetch_add(1, Ordering::Relaxed);
+    let suite_t0 = Instant::now();
+    let mut items = Vec::new();
+
+    // 1. NIST SHA-256 & RFC 4231 HMAC-SHA256
+    {
+        let t = Instant::now();
+        let sha_ok = sha256_hex(b"abc")
+            == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let hmac_ok = hmac_sha256_hex(&[0x0b; 20], b"Hi There")
+            == "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7";
+        items.push(SelfTestItem {
+            name: "NIST SHA-256 & RFC 4231 HMAC".into(),
+            passed: sha_ok && hmac_ok,
+            duration_ms: t.elapsed().as_millis() as u64,
+            detail: if sha_ok && hmac_ok {
+                "Vectors verified".into()
+            } else {
+                "Crypto vector mismatch".into()
+            },
+        });
+    }
+
+    // 2. Constant-time comparison
+    {
+        let t = Instant::now();
+        let passed = ct_eq(b"tok-alpha", b"tok-alpha")
+            && !ct_eq(b"tok-alpha", b"tok-bravo")
+            && !ct_eq(b"tok", b"tok-alpha");
+        items.push(SelfTestItem {
+            name: "Constant-Time Auth Compare".into(),
+            passed,
+            duration_ms: t.elapsed().as_millis() as u64,
+            detail: "HMAC-blinded equality".into(),
+        });
+    }
+
+    // 3. Secret Redactor
+    {
+        let t = Instant::now();
+        let sample = "GET /u/ali?token=secret123 Authorization: Bearer topsec vless://uuid99@1.2.3.4:443 {\"private_key\":\"privABC\"}";
+        let red = redact_secrets(sample);
+        let passed = !red.contains("secret123")
+            && !red.contains("topsec")
+            && !red.contains("uuid99")
+            && !red.contains("privABC");
+        items.push(SelfTestItem {
+            name: "Log Secret Redaction".into(),
+            passed,
+            duration_ms: t.elapsed().as_millis() as u64,
+            detail: "Tokens, Bearer, URIs & JSON redacted".into(),
+        });
+    }
+
+    // 4. YAML Injection Immunity
+    {
+        let t = Instant::now();
+        let q = crate::mixed::yaml_quote("evil\"\n  - name: injected\r\n");
+        let passed = !q.contains('\n') && !q.contains('\r') && q.starts_with('"') && q.ends_with('"');
+        items.push(SelfTestItem {
+            name: "YAML Injection Immunity".into(),
+            passed,
+            duration_ms: t.elapsed().as_millis() as u64,
+            detail: "Control chars & newlines stripped".into(),
+        });
+    }
+
+    // 5. Multi-Format Validator Round-trip
+    {
+        let t = Instant::now();
+        let b64_ok = validate_output("links_b64", &general_purpose::STANDARD.encode("vless://11111111-1111-1111-1111-111111111111@1.1.1.1:443#ok"), 1).valid;
+        let b64_bad = !validate_output("links_b64", "!!!not-base64!!!", 1).valid;
+        let passed = b64_ok && b64_bad;
+        items.push(SelfTestItem {
+            name: "Multi-Format Config Validator".into(),
+            passed,
+            duration_ms: t.elapsed().as_millis() as u64,
+            detail: "links_b64 strict decode + URI checks".into(),
+        });
+    }
+
+    // 6. Routing Cycle Detection
+    {
+        let t = Instant::now();
+        let cyc_json = json!({
+            "outbounds": [
+                { "type": "selector", "tag": "A", "outbounds": ["B"] },
+                { "type": "selector", "tag": "B", "outbounds": ["A"] }
+            ],
+            "route": { "final": "A" }
+        })
+        .to_string();
+        let rep = validate_output("singbox", &cyc_json, 2);
+        let passed = !rep.valid && rep.checks.iter().any(|c| c.name == "Acyclic Graph" && !c.passed);
+        items.push(SelfTestItem {
+            name: "Routing Cycle Detection".into(),
+            passed,
+            duration_ms: t.elapsed().as_millis() as u64,
+            detail: "A->B->A cycle rejected".into(),
+        });
+    }
+
+    // 7. Windows DPAPI Round-Trip
+    {
+        let t = Instant::now();
+        let secret = "dpapi-selftest-secret-v6";
+        let passed = match dpapi_encrypt_string(secret).and_then(|c| dpapi_decrypt_string(&c)) {
+            Ok(p) => p == secret,
+            Err(_) => !is_dpapi_available(),
+        };
+        items.push(SelfTestItem {
+            name: "DPAPI Encryption Round-Trip".into(),
+            passed,
+            duration_ms: t.elapsed().as_millis() as u64,
+            detail: if is_dpapi_available() { "Win32 CryptProtect/Unprotect OK".into() } else { "Non-Windows fallback".into() },
+        });
+    }
+
+    // 8. Atomic Storage + .bak Recovery (temp dir)
+    {
+        let t = Instant::now();
+        let tmp_dir = std::env::temp_dir().join(format!("mls_selftest_st_{}", uuid::Uuid::new_v4()));
+        let st = AppStorage::with_dir(tmp_dir.clone());
+        let mut s1 = AppSettings::default();
+        s1.port = 9191;
+        let _ = st.save_settings(&s1);
+        let mut s2 = s1.clone();
+        s2.port = 9292;
+        let _ = st.save_settings(&s2); // creates .bak with 9191
+        let _ = std::fs::write(tmp_dir.join("settings.json"), "{corrupt-json");
+        let recovered = st.load_settings();
+        let h = st.health_snapshot();
+        let passed = recovered.port == 9191 && h.backup_recoveries >= 1 && !h.quarantined_files.is_empty();
+        let _ = std::fs::remove_dir_all(tmp_dir);
+        items.push(SelfTestItem {
+            name: "Atomic Storage & .bak Recovery".into(),
+            passed,
+            duration_ms: t.elapsed().as_millis() as u64,
+            detail: "Corrupt primary quarantined & .bak restored".into(),
+        });
+    }
+
+    // 9. Audit Hash-Chain Tamper Detection (temp dir)
+    {
+        let t = Instant::now();
+        let tmp_dir = std::env::temp_dir().join(format!("mls_selftest_au_{}", uuid::Uuid::new_v4()));
+        let st = AppStorage::with_dir(tmp_dir.clone());
+        st.append_audit("info", "selftest", "first", Some(1), None);
+        st.append_audit("info", "selftest", "second", Some(2), None);
+        let ok_before = st.verify_audit_chain().valid;
+        let p = tmp_dir.join("audit_log.json");
+        let raw = std::fs::read_to_string(&p).unwrap_or_default().replacen("second", "tamper", 1);
+        let _ = std::fs::write(&p, raw);
+        let bad_after = !st.verify_audit_chain().valid;
+        let _ = std::fs::remove_dir_all(tmp_dir);
+        let passed = ok_before && bad_after;
+        items.push(SelfTestItem {
+            name: "Audit Chain Tamper Detection".into(),
+            passed,
+            duration_ms: t.elapsed().as_millis() as u64,
+            detail: "Valid chain verified; 1-byte tamper detected".into(),
+        });
+    }
+
+    // 10. Route Simulator (Google / Antigravity)
+    {
+        let t = Instant::now();
+        let mut ms = MixedSettings::default();
+        ms.exit_pin.enabled = true;
+        let res = simulate_route("antigravity.google", &ms, &LanternPayload::default(), true);
+        let passed = res.rule_source == "pinned_exit_unmet" || res.rule_source == "pinned_exit";
+        items.push(SelfTestItem {
+            name: "Route Simulator (Antigravity)".into(),
+            passed,
+            duration_ms: t.elapsed().as_millis() as u64,
+            detail: format!("Matched rule: {}", res.matched_rule),
+        });
+    }
+
+    let passed = items.iter().filter(|i| i.passed).count();
+    let failed = items.len().saturating_sub(passed);
+    Json(json!(SelfTestReport {
+        ok: failed == 0,
+        passed,
+        failed,
+        duration_ms: suite_t0.elapsed().as_millis() as u64,
+        items,
+    }))
+}
+
+async fn get_vpn_status(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let mut st = state.vpn.status();
+    if st.available_servers.is_empty() || st.state == "disconnected" {
+        let key = state.active_key();
+        let lantern = state.lantern_client.cached_default().unwrap_or_default();
+        let custom = lock_unpoison(&state.custom_nodes).clone();
+        let mixed = lock_unpoison(&state.last_mixed_settings).clone();
+        if let Ok(built) = build_vpn_clash_config(
+            key.as_ref(),
+            &lantern,
+            &custom,
+            &mixed,
+            &VpnConnectRequest::default(),
+            &st.mode,
+            &st.routing_mode,
+            st.mixed_port,
+            19090,
+        ) {
+            st.available_servers = built.servers;
+        }
+    }
+    Json(json!({ "ok": true, "status": st }))
+}
+
+async fn post_vpn_connect(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<VpnConnectRequest>,
+) -> (StatusCode, Json<Value>) {
+    let custom_core_dir = lock_unpoison(&state.settings).core_bin_dir.clone();
+    let key = state.active_key();
+    let lantern = state.lantern_client.cached_default().unwrap_or_default();
+    let custom = lock_unpoison(&state.custom_nodes).clone();
+    let mixed = lock_unpoison(&state.last_mixed_settings).clone();
+
+    match state
+        .vpn
+        .connect(
+            req,
+            state.storage.data_dir(),
+            custom_core_dir.as_deref(),
+            key.as_ref(),
+            &lantern,
+            &custom,
+            &mixed,
+        )
+        .await
+    {
+        Ok(st) => (StatusCode::OK, Json(json!({ "ok": true, "status": st }))),
+        Err((err, code)) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": err,
+                "error_code": code,
+                "status": state.vpn.status(),
+            })),
+        ),
+    }
+}
+
+async fn post_vpn_disconnect(State(state): State<Arc<AppState>>) -> Json<Value> {
+    state.vpn.disconnect_sync();
+    Json(json!({ "ok": true, "status": state.vpn.status() }))
+}
+
+#[derive(Deserialize)]
+struct VpnModeBody {
+    mode: String,
+}
+
+async fn post_vpn_mode(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<VpnModeBody>,
+) -> (StatusCode, Json<Value>) {
+    match state.vpn.set_routing_mode(&body.mode).await {
+        Ok(st) => (StatusCode::OK, Json(json!({ "ok": true, "status": st }))),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e, "status": state.vpn.status() })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct VpnSelectBody {
+    server_name: String,
+}
+
+async fn post_vpn_select(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<VpnSelectBody>,
+) -> (StatusCode, Json<Value>) {
+    match state.vpn.select_server(&body.server_name).await {
+        Ok(st) => (StatusCode::OK, Json(json!({ "ok": true, "status": st }))),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e, "status": state.vpn.status() })),
+        ),
+    }
+}
+
+async fn post_vpn_elevate(State(state): State<Arc<AppState>>) -> (StatusCode, Json<Value>) {
+    state.vpn.disconnect_sync();
+    match relaunch_as_admin() {
+        Ok(()) => {
+            tokio::spawn(async {
+                tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+                std::process::exit(0);
+            });
+            (
+                StatusCode::OK,
+                Json(json!({ "ok": true, "message": "Relaunching with Administrator privileges..." })),
+            )
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))),
+    }
+}
+
+async fn get_vpn_logs(State(state): State<Arc<AppState>>) -> Json<Value> {
+    Json(json!({ "ok": true, "logs": state.vpn.logs() }))
+}

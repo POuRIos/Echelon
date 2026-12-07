@@ -1,0 +1,568 @@
+use crate::models::{
+    AppSettings, AuditChainStatus, AuditEvent, ConfigSnapshot, CustomNode, MasqueKey,
+    MixedSettings, StorageHealth, UserIdentity, WorkspaceProfile,
+};
+use crate::security::{redact_secrets, sha256_hex};
+use crate::sync_util::lock_unpoison;
+use crate::win_native::{
+    acquire_cross_process_lock, atomic_replace_file, dpapi_decrypt_string, dpapi_encrypt_string,
+    is_dpapi_available, is_dpapi_ciphertext,
+};
+use chrono::Utc;
+use serde::{de::DeserializeOwned, Serialize};
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use uuid::Uuid;
+
+pub struct AppStorage {
+    dir: PathBuf,
+    io_lock: Mutex<()>,
+    process_lock_name: String,
+    health: Mutex<StorageHealth>,
+}
+
+fn compute_audit_hash(
+    prev_hash: &str,
+    id: &str,
+    timestamp: &str,
+    level: &str,
+    event_type: &str,
+    summary: &str,
+    duration_ms: Option<u64>,
+    details: Option<&str>,
+) -> String {
+    let dur = duration_ms.map(|d| d.to_string()).unwrap_or_default();
+    let det = details.unwrap_or("");
+    let payload = format!(
+        "{prev_hash}|{id}|{timestamp}|{level}|{event_type}|{summary}|{dur}|{det}"
+    );
+    sha256_hex(payload.as_bytes())
+}
+
+impl AppStorage {
+    pub fn new() -> Self {
+        let roaming = dirs::config_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("MasqueLanternStudio");
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(exe_dir) = exe.parent() {
+                let exe_str = exe_dir.to_string_lossy().to_ascii_lowercase();
+                if !exe_str.contains("\\target\\") && !exe_str.contains("/target/") {
+                    let portable = exe_dir.join("data");
+                    if fs::create_dir_all(&portable).is_ok() {
+                        let probe = portable.join(".write_probe");
+                        if fs::write(&probe, b"ok").is_ok() {
+                            let _ = fs::remove_file(&probe);
+                            // One-time non-destructive migration from AppData\Roaming if portable has no vault yet
+                            if !portable.join("key_vault.json").exists() && roaming.exists() {
+                                if let Ok(entries) = fs::read_dir(&roaming) {
+                                    for entry in entries.flatten() {
+                                        let name = entry.file_name();
+                                        let name_s = name.to_string_lossy();
+                                        if name_s.ends_with(".json") {
+                                            let dst = portable.join(&name);
+                                            if !dst.exists() {
+                                                let _ = fs::copy(entry.path(), dst);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            return Self::with_dir(portable);
+                        }
+                    }
+                }
+            }
+        }
+        Self::with_dir(roaming)
+    }
+
+    pub fn with_dir(dir: PathBuf) -> Self {
+        let _ = fs::create_dir_all(&dir);
+        let dir_hash = sha256_hex(dir.to_string_lossy().as_bytes());
+        let process_lock_name = format!("Local\\MLS_Storage_{}", &dir_hash[..16]);
+
+        let mut orphan_cleaned = 0u64;
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let s = name.to_string_lossy();
+                if s.ends_with(".tmp") && fs::remove_file(entry.path()).is_ok() {
+                    orphan_cleaned += 1;
+                }
+            }
+        }
+
+        Self {
+            dir,
+            io_lock: Mutex::new(()),
+            process_lock_name,
+            health: Mutex::new(StorageHealth {
+                dpapi_available: is_dpapi_available(),
+                dpapi_decrypt_failures: Vec::new(),
+                backup_recoveries: 0,
+                quarantined_files: Vec::new(),
+                orphan_tmps_cleaned: orphan_cleaned,
+            }),
+        }
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn health_snapshot(&self) -> StorageHealth {
+        lock_unpoison(&self.health).clone()
+    }
+
+    fn record_dpapi_failure(&self, msg: String) {
+        let mut h = lock_unpoison(&self.health);
+        if !h.dpapi_decrypt_failures.iter().any(|x| x == &msg) {
+            h.dpapi_decrypt_failures.push(msg);
+        }
+    }
+
+    fn read_json_unlocked<T: DeserializeOwned + Default>(&self, file: &str) -> T {
+        let path = self.dir.join(file);
+        let bak_path = self.dir.join(format!("{file}.bak"));
+
+        if let Ok(s) = fs::read_to_string(&path) {
+            if let Ok(parsed) = serde_json::from_str::<T>(&s) {
+                return parsed;
+            }
+            // Corrupt primary file: quarantine and attempt .bak recovery
+            let ts = Utc::now().format("%Y%m%d%H%M%S%3f");
+            let uid = Uuid::new_v4().to_string();
+            let corrupt_name = format!("{file}.corrupt.{ts}.{}", &uid[..8]);
+            let corrupt = self.dir.join(&corrupt_name);
+            if fs::rename(&path, &corrupt).is_ok() {
+                lock_unpoison(&self.health)
+                    .quarantined_files
+                    .push(corrupt_name);
+            }
+        }
+
+        if let Ok(bak_s) = fs::read_to_string(&bak_path) {
+            if let Ok(parsed) = serde_json::from_str::<T>(&bak_s) {
+                let bak_restore_tmp = self.dir.join(format!("{file}.restore.{}.tmp", Uuid::new_v4()));
+                if let Ok(mut f) = fs::File::create(&bak_restore_tmp) {
+                    if f.write_all(bak_s.as_bytes()).is_ok() && f.sync_all().is_ok() {
+                        drop(f);
+                        if atomic_replace_file(&bak_restore_tmp, &path).is_ok() {
+                            lock_unpoison(&self.health).backup_recoveries += 1;
+                        } else {
+                            let _ = fs::remove_file(&bak_restore_tmp);
+                        }
+                    } else {
+                        let _ = fs::remove_file(&bak_restore_tmp);
+                    }
+                }
+                return parsed;
+            }
+        }
+
+        T::default()
+    }
+
+    fn read_json<T: DeserializeOwned + Default>(&self, file: &str) -> T {
+        let _guard = lock_unpoison(&self.io_lock);
+        let _xproc = acquire_cross_process_lock(&self.process_lock_name);
+        self.read_json_unlocked(file)
+    }
+
+    fn write_json_atomic_unlocked<T: Serialize>(&self, file: &str, data: &T) -> Result<(), String> {
+        let _ = fs::create_dir_all(&self.dir);
+        let target = self.dir.join(file);
+        let bak = self.dir.join(format!("{file}.bak"));
+        let tmp = self.dir.join(format!("{file}.{}.tmp", Uuid::new_v4()));
+        let json = serde_json::to_string_pretty(data).map_err(|e| e.to_string())?;
+
+        {
+            let mut f = fs::File::create(&tmp).map_err(|e| e.to_string())?;
+            f.write_all(json.as_bytes()).map_err(|e| e.to_string())?;
+            f.sync_all().map_err(|e| e.to_string())?;
+        }
+
+        if target.exists() {
+            if let Ok(existing) = fs::read_to_string(&target) {
+                if !existing.trim().is_empty()
+                    && serde_json::from_str::<serde_json::Value>(&existing).is_ok()
+                {
+                    let bak_tmp = self.dir.join(format!("{file}.bak.{}.tmp", Uuid::new_v4()));
+                    if let Ok(mut bf) = fs::File::create(&bak_tmp) {
+                        if bf.write_all(existing.as_bytes()).is_ok() && bf.sync_all().is_ok() {
+                            drop(bf);
+                            if atomic_replace_file(&bak_tmp, &bak).is_err() {
+                                let _ = fs::remove_file(&bak_tmp);
+                            }
+                        } else {
+                            let _ = fs::remove_file(&bak_tmp);
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Err(e) = atomic_replace_file(&tmp, &target) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    fn write_json_atomic<T: Serialize>(&self, file: &str, data: &T) -> Result<(), String> {
+        let _guard = lock_unpoison(&self.io_lock);
+        let _xproc = acquire_cross_process_lock(&self.process_lock_name);
+        self.write_json_atomic_unlocked(file, data)
+    }
+
+    pub fn load_settings(&self) -> AppSettings {
+        let mut s: AppSettings = self.read_json("settings.json");
+        if s.port == 0 {
+            s.port = 8787;
+        }
+        if let Some(ref tok) = s.sub_token {
+            if is_dpapi_ciphertext(tok) {
+                match dpapi_decrypt_string(tok) {
+                    Ok(plain) => {
+                        s.sub_token = if plain.trim().is_empty() {
+                            None
+                        } else {
+                            Some(plain)
+                        };
+                    }
+                    Err(e) => {
+                        self.record_dpapi_failure(format!("settings.sub_token: {e}"));
+                    }
+                }
+            } else if tok.trim().is_empty() {
+                s.sub_token = None;
+            }
+        }
+        s
+    }
+
+    pub fn save_settings(&self, s: &AppSettings) -> Result<(), String> {
+        let mut protected = s.clone();
+        if let Some(ref tok) = protected.sub_token {
+            if tok.trim().is_empty() {
+                protected.sub_token = None;
+            } else {
+                match dpapi_encrypt_string(tok) {
+                    Ok(enc) => protected.sub_token = Some(enc),
+                    Err(e) if is_dpapi_available() => {
+                        return Err(format!("Failed to DPAPI-protect sub_token: {e}"));
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        self.write_json_atomic("settings.json", &protected)
+    }
+
+    pub fn load_mixed_settings(&self) -> MixedSettings {
+        let mut ms: MixedSettings = self.read_json("mixed_settings.json");
+        if ms.masque.sni.trim().eq_ignore_ascii_case("tgju.org") || ms.masque.sni.trim().is_empty() {
+            ms.masque.sni = "consumer-masque.cloudflareclient.com".into();
+            let _ = self.save_mixed_settings(&ms);
+        }
+        ms
+    }
+
+    pub fn save_mixed_settings(&self, s: &MixedSettings) -> Result<(), String> {
+        self.write_json_atomic("mixed_settings.json", s)
+    }
+
+    pub fn load_profiles(&self) -> Vec<WorkspaceProfile> {
+        self.read_json("profiles.json")
+    }
+
+    pub fn save_profiles(&self, profiles: &[WorkspaceProfile]) -> Result<(), String> {
+        self.write_json_atomic("profiles.json", &profiles)
+    }
+
+    pub fn load_snapshots(&self) -> Vec<ConfigSnapshot> {
+        self.read_json("config_snapshots.json")
+    }
+
+    pub fn save_snapshots(&self, snaps: &[ConfigSnapshot]) -> Result<(), String> {
+        self.write_json_atomic("config_snapshots.json", &snaps)
+    }
+
+    pub fn load_identities(&self) -> Vec<UserIdentity> {
+        let mut list: Vec<UserIdentity> = self.read_json("identities.json");
+        let mut migrated = false;
+        for u in &mut list {
+            if is_dpapi_ciphertext(&u.token) {
+                match dpapi_decrypt_string(&u.token) {
+                    Ok(plain) => u.token = plain,
+                    Err(e) => {
+                        self.record_dpapi_failure(format!("identity '{}' token: {e}", u.slug));
+                    }
+                }
+            }
+            if u.mixed_settings.masque.sni.trim().eq_ignore_ascii_case("tgju.org")
+                || u.mixed_settings.masque.sni.trim().is_empty()
+            {
+                u.mixed_settings.masque.sni = "consumer-masque.cloudflareclient.com".into();
+                u.compiled_fingerprint.clear();
+                migrated = true;
+            }
+        }
+        if migrated {
+            let _ = self.save_identities(&list);
+        }
+        list
+    }
+
+    pub fn save_identities(&self, list: &[UserIdentity]) -> Result<(), String> {
+        let mut protected = Vec::with_capacity(list.len());
+        for u in list {
+            let mut c = u.clone();
+            match dpapi_encrypt_string(&c.token) {
+                Ok(enc) => c.token = enc,
+                Err(e) if is_dpapi_available() => {
+                    return Err(format!("Failed to DPAPI-protect identity '{}': {e}", c.slug));
+                }
+                Err(_) => {}
+            }
+            protected.push(c);
+        }
+        self.write_json_atomic("identities.json", &protected)
+    }
+
+    pub fn load_vault(&self) -> Vec<MasqueKey> {
+        let mut keys: Vec<MasqueKey> = self.read_json("key_vault.json");
+        for k in &mut keys {
+            if is_dpapi_ciphertext(&k.private_key) {
+                match dpapi_decrypt_string(&k.private_key) {
+                    Ok(plain) => k.private_key = plain,
+                    Err(e) => {
+                        self.record_dpapi_failure(format!("vault key '{}' private_key: {e}", k.id));
+                    }
+                }
+            }
+            if let Some(ref tok) = k.access_token {
+                if is_dpapi_ciphertext(tok) {
+                    match dpapi_decrypt_string(tok) {
+                        Ok(plain) => k.access_token = Some(plain),
+                        Err(e) => {
+                            self.record_dpapi_failure(format!(
+                                "vault key '{}' access_token: {e}",
+                                k.id
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        keys
+    }
+
+    pub fn save_vault(&self, keys: &[MasqueKey]) -> Result<(), String> {
+        let mut protected = Vec::with_capacity(keys.len());
+        for k in keys {
+            let mut c = k.clone();
+            match dpapi_encrypt_string(&c.private_key) {
+                Ok(enc) => c.private_key = enc,
+                Err(e) if is_dpapi_available() => {
+                    return Err(format!("Failed to DPAPI-protect key '{}': {e}", c.id));
+                }
+                Err(_) => {}
+            }
+            if let Some(ref tok) = c.access_token {
+                match dpapi_encrypt_string(tok) {
+                    Ok(enc) => c.access_token = Some(enc),
+                    Err(e) if is_dpapi_available() => {
+                        return Err(format!(
+                            "Failed to DPAPI-protect key '{}' access_token: {e}",
+                            c.id
+                        ));
+                    }
+                    Err(_) => {}
+                }
+            }
+            protected.push(c);
+        }
+        self.write_json_atomic("key_vault.json", &protected)
+    }
+
+    pub fn load_custom_nodes(&self) -> Vec<CustomNode> {
+        self.read_json("custom_nodes.json")
+    }
+
+    pub fn save_custom_nodes(&self, nodes: &[CustomNode]) -> Result<(), String> {
+        self.write_json_atomic("custom_nodes.json", &nodes)
+    }
+
+    pub fn load_audit_log(&self) -> Vec<AuditEvent> {
+        self.read_json("audit_log.json")
+    }
+
+    pub fn clear_audit(&self) -> Result<(), String> {
+        let empty: Vec<AuditEvent> = Vec::new();
+        self.write_json_atomic("audit_log.json", &empty)
+    }
+
+    pub fn save_runtime_port(&self, port: u16) {
+        let _guard = lock_unpoison(&self.io_lock);
+        let _xproc = acquire_cross_process_lock(&self.process_lock_name);
+        let _ = fs::create_dir_all(&self.dir);
+        let _ = fs::write(self.dir.join("runtime.port"), port.to_string());
+    }
+
+    pub fn load_runtime_port(&self) -> Option<u16> {
+        fs::read_to_string(self.dir.join("runtime.port"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u16>().ok())
+    }
+
+    pub fn remove_runtime_port(&self) {
+        let _guard = lock_unpoison(&self.io_lock);
+        let _xproc = acquire_cross_process_lock(&self.process_lock_name);
+        let _ = fs::remove_file(self.dir.join("runtime.port"));
+    }
+
+    pub fn append_audit(
+        &self,
+        level: &str,
+        event_type: &str,
+        summary: impl Into<String>,
+        duration_ms: Option<u64>,
+        details: Option<String>,
+    ) {
+        let _guard = lock_unpoison(&self.io_lock);
+        let _xproc = acquire_cross_process_lock(&self.process_lock_name);
+        let mut logs: Vec<AuditEvent> = self.read_json_unlocked("audit_log.json");
+
+        let id = Uuid::new_v4().to_string();
+        let timestamp = Utc::now().to_rfc3339();
+        let summary_clean = redact_secrets(&summary.into());
+        let details_clean = details.map(|d| redact_secrets(&d));
+        let prev_hash = logs
+            .first()
+            .map(|e| {
+                if e.entry_hash.is_empty() {
+                    "GENESIS".to_string()
+                } else {
+                    e.entry_hash.clone()
+                }
+            })
+            .unwrap_or_else(|| "GENESIS".to_string());
+        let entry_hash = compute_audit_hash(
+            &prev_hash,
+            &id,
+            &timestamp,
+            level,
+            event_type,
+            &summary_clean,
+            duration_ms,
+            details_clean.as_deref(),
+        );
+
+        logs.insert(
+            0,
+            AuditEvent {
+                id,
+                timestamp,
+                level: level.to_string(),
+                event_type: event_type.to_string(),
+                summary: summary_clean,
+                duration_ms,
+                details: details_clean,
+                prev_hash,
+                entry_hash,
+            },
+        );
+        logs.truncate(200);
+        let _ = self.write_json_atomic_unlocked("audit_log.json", &logs);
+    }
+
+    pub fn verify_audit_chain(&self) -> AuditChainStatus {
+        let logs = self.load_audit_log();
+        let total = logs.len();
+        let mut verified = 0usize;
+        let mut legacy = 0usize;
+        let mut expected_prev: Option<String> = None;
+
+        for e in logs.iter().rev() {
+            if e.entry_hash.is_empty() && e.prev_hash.is_empty() {
+                if expected_prev.is_some() {
+                    return AuditChainStatus {
+                        valid: false,
+                        total_entries: total,
+                        verified_entries: verified,
+                        legacy_entries: legacy,
+                        broken_at_id: Some(e.id.clone()),
+                        reason: Some("Unchained legacy entry found after chained entries".into()),
+                    };
+                }
+                legacy += 1;
+                continue;
+            }
+
+            if let Some(ref exp_prev) = expected_prev {
+                if e.prev_hash != *exp_prev {
+                    return AuditChainStatus {
+                        valid: false,
+                        total_entries: total,
+                        verified_entries: verified,
+                        legacy_entries: legacy,
+                        broken_at_id: Some(e.id.clone()),
+                        reason: Some("Audit prev_hash mismatch (chain broken or reordered)".into()),
+                    };
+                }
+            } else {
+                // First chained entry: prev_hash must be "GENESIS" or a valid 64-hex SHA-256 (if truncated at 200)
+                let valid_anchor = e.prev_hash == "GENESIS"
+                    || (e.prev_hash.len() == 64
+                        && e.prev_hash.bytes().all(|b| b.is_ascii_hexdigit()));
+                if !valid_anchor {
+                    return AuditChainStatus {
+                        valid: false,
+                        total_entries: total,
+                        verified_entries: verified,
+                        legacy_entries: legacy,
+                        broken_at_id: Some(e.id.clone()),
+                        reason: Some("Invalid genesis/anchor prev_hash".into()),
+                    };
+                }
+            }
+
+            let recomputed = compute_audit_hash(
+                &e.prev_hash,
+                &e.id,
+                &e.timestamp,
+                &e.level,
+                &e.event_type,
+                &e.summary,
+                e.duration_ms,
+                e.details.as_deref(),
+            );
+            if recomputed != e.entry_hash {
+                return AuditChainStatus {
+                    valid: false,
+                    total_entries: total,
+                    verified_entries: verified,
+                    legacy_entries: legacy,
+                    broken_at_id: Some(e.id.clone()),
+                    reason: Some("Audit entry_hash mismatch (tampering detected)".into()),
+                };
+            }
+
+            expected_prev = Some(e.entry_hash.clone());
+            verified += 1;
+        }
+
+        AuditChainStatus {
+            valid: true,
+            total_entries: total,
+            verified_entries: verified,
+            legacy_entries: legacy,
+            broken_at_id: None,
+            reason: None,
+        }
+    }
+}

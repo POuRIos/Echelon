@@ -1,0 +1,10 @@
+[build]
+target = "x86_64-pc-windows-gnullvm"
+
+[target.x86_64-pc-windows-gnullvm]
+linker = "C:\\Users\\Public\\llvm-mingw-ucrt\\bin\\x86_64-w64-mingw32-clang.exe"
+ar = "C:\\Users\\Public\\llvm-mingw-ucrt\\bin\\llvm-ar.exe"
+
+[env]
+CC_x86_64_pc_windows_gnullvm = "C:\\Users\\Public\\llvm-mingw-ucrt\\bin\\x86_64-w64-mingw32-clang.exe"
+AR_x86_64_pc_windows_gnullvm = "C:\\Users\\Public\\llvm-mingw-ucrt\\bin\\llvm-ar.exe"

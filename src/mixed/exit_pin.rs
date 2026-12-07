@@ -1,0 +1,748 @@
+use crate::models::{
+    ChainMode, CountryInfo, ExitPinSettings, LanternEntry, LanternPayload, MixedSettings,
+    RegionGroupInfo, RouteSimulationResult,
+};
+use serde_json::Value;
+use std::collections::HashSet;
+
+pub const GOOGLE_DOMAINS: &[&str] = &[
+    "google",
+    "goog",
+    "google.com",
+    "googleapis.com",
+    "gstatic.com",
+    "googleusercontent.com",
+    "ggpht.com",
+    "gvt1.com",
+    "gvt2.com",
+    "gvt3.com",
+    "withgoogle.com",
+    "google.dev",
+    "recaptcha.net",
+    "gmail.com",
+    "googlemail.com",
+    "googlesource.com",
+    "appspot.com",
+    "firebaseio.com",
+    "firebaseapp.com",
+    "g.co",
+    "goo.gl",
+    "android.com",
+];
+
+pub const ANTIGRAVITY_DOMAINS: &[&str] = &[
+    "antigravity.google",
+    "antigravity-pa.googleapis.com",
+    "cloudcode-pa.googleapis.com",
+    "daily-cloudcode-pa.googleapis.com",
+    "oauth2.googleapis.com",
+    "accounts.google.com",
+    "www.googleapis.com",
+    "play.googleapis.com",
+    "firebaselogging-pa.googleapis.com",
+    "lh3.googleusercontent.com",
+    "open-vsx.org",
+    "codeium.com",
+];
+
+pub const GEMINI_DOMAINS: &[&str] = &[
+    "gemini.google.com",
+    "aistudio.google.com",
+    "generativelanguage.googleapis.com",
+    "makersuite.google.com",
+    "ai.google.dev",
+    "notebooklm.google.com",
+    "deepmind.google",
+    "labs.google",
+    "bard.google.com",
+];
+
+pub const YOUTUBE_DOMAINS: &[&str] = &[
+    "youtube.com",
+    "googlevideo.com",
+    "ytimg.com",
+    "youtu.be",
+    "youtube-nocookie.com",
+    "youtubei.googleapis.com",
+];
+
+pub const GOOGLE_UNSUPPORTED_COUNTRIES: &[&str] = &[
+    "IR", "CN", "RU", "KP", "SY", "CU", "BY", "HK", "MO",
+];
+
+pub fn is_google_friendly(cc: &str) -> bool {
+    let norm = cc.trim().to_ascii_uppercase();
+    !norm.is_empty() && !GOOGLE_UNSUPPORTED_COUNTRIES.contains(&norm.as_str())
+}
+
+pub fn is_loopback_host(host: &str) -> bool {
+    let h = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    if matches!(h.as_str(), "127.0.0.1" | "::1" | "localhost" | "0.0.0.0") {
+        return true;
+    }
+    h.parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback() || ip.is_unspecified())
+        .unwrap_or(false)
+}
+
+pub fn psiphon_exit_active(settings: &MixedSettings) -> bool {
+    settings.exit_pin.enabled
+        && settings.psiphon.enabled
+        && settings.psiphon.use_as_exit
+        && !settings.psiphon.socks_host.trim().is_empty()
+        && settings.psiphon.socks_port > 0
+}
+
+pub fn psiphon_fallback_available(settings: &MixedSettings) -> bool {
+    settings.exit_pin.enabled
+        && settings.psiphon.enabled
+        && !settings.psiphon.socks_host.trim().is_empty()
+        && settings.psiphon.socks_port > 0
+}
+
+pub fn is_xray_compatible_outbound(ob: &Value) -> bool {
+    matches!(
+        ob.get("type").and_then(|v| v.as_str()).unwrap_or(""),
+        "vless" | "vmess" | "shadowsocks" | "trojan"
+    )
+}
+
+fn domain_matches_suffix(host: &str, suffix: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    let s = suffix
+        .trim()
+        .to_ascii_lowercase()
+        .trim_start_matches("*.")
+        .trim_start_matches('.')
+        .to_string();
+    if s.is_empty() {
+        return false;
+    }
+    h == s || h.ends_with(&format!(".{s}"))
+}
+
+fn normalize_sim_target(raw: &str) -> String {
+    let mut s = raw.trim().to_ascii_lowercase();
+    for scheme in ["https://", "http://", "wss://", "ws://"] {
+        if let Some(rest) = s.strip_prefix(scheme) {
+            s = rest.to_string();
+            break;
+        }
+    }
+    if let Some((h, _)) = s.split_once('/') {
+        s = h.to_string();
+    }
+    if s.starts_with('[') {
+        if let Some(end) = s.find(']') {
+            s = s[1..end].to_string();
+        }
+    } else if s.parse::<std::net::IpAddr>().is_err() {
+        if let Some((h, _)) = s.rsplit_once(':') {
+            s = h.to_string();
+        }
+    }
+    s.trim_end_matches('.').to_string()
+}
+
+pub fn simulate_route(
+    raw_target: &str,
+    settings: &MixedSettings,
+    lantern: &LanternPayload,
+    has_masque: bool,
+) -> RouteSimulationResult {
+    let target = normalize_sim_target(raw_target);
+    let need_xray = settings.output_format.starts_with("xray");
+    let resolved_exit = if settings.exit_pin.enabled && settings.include_lantern {
+        resolve_exit_entry(&lantern.entries, &settings.exit_pin, need_xray)
+    } else {
+        None
+    };
+
+    let format_exit_hop = |e: &LanternEntry| -> String {
+        format!(
+            "Lantern Exit ({} {} · {}:{})",
+            e.flag, e.country_code, e.host, e.port
+        )
+    };
+    let psiphon_primary = psiphon_exit_active(settings);
+    let psiphon_fallback = psiphon_fallback_available(settings);
+    let psiphon_hop_label = || -> String {
+        let reg = settings.psiphon.region.trim().to_ascii_uppercase();
+        let r = if reg.is_empty() { "AUTO" } else { reg.as_str() };
+        format!(
+            "Psiphon Exit ({} · {}:{})",
+            r,
+            settings.psiphon.socks_host.trim(),
+            settings.psiphon.socks_port
+        )
+    };
+    let psiphon_is_local = is_loopback_host(&settings.psiphon.socks_host);
+
+    // 1. Custom Rules (highest precedence)
+    for rule in &settings.custom_rules {
+        if !rule.enabled || rule.value.trim().is_empty() {
+            continue;
+        }
+        let v = rule.value.trim().to_ascii_lowercase();
+        let matched = match rule.match_type.as_str() {
+            "domain" => target == v,
+            "domain_suffix" => domain_matches_suffix(&target, &v),
+            "domain_keyword" => target.contains(&v),
+            "ip_cidr" => {
+                if let Ok(ip) = target.parse::<std::net::IpAddr>() {
+                    crate::sync_util::ip_in_cidr(ip, &v)
+                } else {
+                    let prefix = v.split('/').next().unwrap_or(&v);
+                    target == prefix
+                }
+            }
+            _ => false,
+        };
+        if matched {
+            let (outbound_label, hop_path) = match rule.action.as_str() {
+                "direct" => (
+                    "DIRECT".into(),
+                    vec!["Device".into(), "Direct ISP".into(), target.clone()],
+                ),
+                "block" => (
+                    "REJECT / Block".into(),
+                    vec!["Device".into(), "Blocked".into()],
+                ),
+                "pinned_exit" => {
+                    if psiphon_primary {
+                        let mut hops = vec!["Device".to_string()];
+                        if settings.exit_pin.via_masque
+                            && has_masque
+                            && settings.include_masque
+                            && !psiphon_is_local
+                        {
+                            hops.push("Cloudflare MASQUE (H2/H3)".into());
+                        }
+                        hops.push(psiphon_hop_label());
+                        hops.push(target.clone());
+                        ("Pinned-Exit (Psiphon)".into(), hops)
+                    } else if let Some(e) = resolved_exit {
+                        let mut hops = vec!["Device".to_string()];
+                        if settings.exit_pin.via_masque && has_masque && settings.include_masque {
+                            hops.push("Cloudflare MASQUE (H2/H3)".into());
+                        }
+                        hops.push(format_exit_hop(e));
+                        hops.push(target.clone());
+                        ("Pinned-Exit".into(), hops)
+                    } else if psiphon_fallback {
+                        let mut hops = vec!["Device".to_string()];
+                        if settings.exit_pin.via_masque
+                            && has_masque
+                            && settings.include_masque
+                            && !psiphon_is_local
+                        {
+                            hops.push("Cloudflare MASQUE (H2/H3)".into());
+                        }
+                        hops.push(psiphon_hop_label());
+                        hops.push(target.clone());
+                        ("Pinned-Exit (Psiphon)".into(), hops)
+                    } else {
+                        (
+                            "Proxy-Select".into(),
+                            vec!["Device".into(), "Proxy Pool".into(), target.clone()],
+                        )
+                    }
+                }
+                _ => (
+                    "Proxy-Select".into(),
+                    vec!["Device".into(), "Proxy Pool".into(), target.clone()],
+                ),
+            };
+            return RouteSimulationResult {
+                target,
+                matched_rule: format!("{}:{}", rule.match_type, rule.value),
+                rule_source: "custom_rule".into(),
+                action: rule.action.clone(),
+                outbound_label,
+                hop_path,
+            };
+        }
+    }
+
+    // 2. Pinned Exit
+    if settings.exit_pin.enabled && (settings.include_lantern || settings.psiphon.enabled) {
+        let doms = pin_domains(&settings.exit_pin);
+        if let Some(matched_dom) = doms.iter().find(|d| domain_matches_suffix(&target, d)) {
+            if psiphon_primary || (resolved_exit.is_none() && psiphon_fallback) {
+                let mut hops = vec!["Device".to_string()];
+                if settings.exit_pin.via_masque
+                    && has_masque
+                    && settings.include_masque
+                    && !psiphon_is_local
+                {
+                    hops.push("Cloudflare MASQUE (H2/H3)".into());
+                }
+                hops.push(psiphon_hop_label());
+                hops.push(target.clone());
+                let reg = settings.psiphon.region.trim().to_ascii_uppercase();
+                let r = if reg.is_empty() { "AUTO" } else { reg.as_str() };
+                return RouteSimulationResult {
+                    target,
+                    matched_rule: format!("DOMAIN-SUFFIX,{matched_dom}"),
+                    rule_source: "pinned_exit".into(),
+                    action: "pinned_exit".into(),
+                    outbound_label: if settings.exit_pin.strict {
+                        format!("Pinned-Exit (Strict · Psiphon {r})")
+                    } else {
+                        format!("Pinned-Exit (Psiphon {r})")
+                    },
+                    hop_path: hops,
+                };
+            } else if let Some(e) = resolved_exit {
+                let mut hops = vec!["Device".to_string()];
+                if settings.exit_pin.via_masque && has_masque && settings.include_masque {
+                    hops.push("Cloudflare MASQUE (H2/H3)".into());
+                }
+                hops.push(format_exit_hop(e));
+                hops.push(target.clone());
+                return RouteSimulationResult {
+                    target,
+                    matched_rule: format!("DOMAIN-SUFFIX,{matched_dom}"),
+                    rule_source: "pinned_exit".into(),
+                    action: "pinned_exit".into(),
+                    outbound_label: if settings.exit_pin.strict {
+                        format!("Pinned-Exit (Strict · {} {})", e.country_code, e.host)
+                    } else {
+                        format!("Pinned-Exit ({} {})", e.country_code, e.host)
+                    },
+                    hop_path: hops,
+                };
+            } else {
+                return RouteSimulationResult {
+                    target: target.clone(),
+                    matched_rule: format!("DOMAIN-SUFFIX,{matched_dom}"),
+                    rule_source: "pinned_exit_unmet".into(),
+                    action: if settings.exit_pin.strict { "block" } else { "proxy" }.into(),
+                    outbound_label: "Pinned-Exit (No Google-friendly Lantern server cached)".into(),
+                    hop_path: vec![
+                        "Device".into(),
+                        "⚠️ No Lantern Exit Server Available".into(),
+                        target,
+                    ],
+                };
+            }
+        }
+    }
+
+    // 3. AdBlock (Stealth Anti-Detection + Multi-Engine)
+    if settings.ad_block {
+        let is_whitelisted = settings.adblock.custom_whitelist.iter().any(|w| {
+            let clean = w.trim().to_ascii_lowercase();
+            !clean.is_empty() && domain_matches_suffix(&target, &clean)
+        });
+        let is_bait = settings.adblock.anti_adblock_bypass
+            && settings.adblock.mode != "strict"
+            && crate::mixed::adblock::ANTI_ADBLOCK_BAIT_DOMAINS
+                .iter()
+                .any(|d| domain_matches_suffix(&target, d));
+        if is_whitelisted || is_bait {
+            return RouteSimulationResult {
+                target: target.clone(),
+                matched_rule: if is_bait {
+                    "anti-adblock-bait-bypass".into()
+                } else {
+                    "adblock-whitelist".into()
+                },
+                rule_source: "adblock_stealth_bypass".into(),
+                action: "proxy".into(),
+                outbound_label: "Stealth Anti-AdBlock Bypass (Proxy-Select)".into(),
+                hop_path: vec!["Device".into(), "Stealth Bypass".into(), "Proxy Pool".into(), target],
+            };
+        }
+
+        let ad_doms = [
+            "doubleclick.net",
+            "googlesyndication.com",
+            "googleadservices.com",
+            "adservice.google.com",
+        ];
+        let is_persian_ad = settings
+            .adblock
+            .providers
+            .iter()
+            .any(|p| p == "iran_persian_ads")
+            && crate::mixed::adblock::PERSIAN_AD_DOMAINS
+                .iter()
+                .any(|d| domain_matches_suffix(&target, d));
+        let is_telemetry = settings
+            .adblock
+            .providers
+            .iter()
+            .any(|p| p == "telemetry_spy")
+            && crate::mixed::adblock::TELEMETRY_DOMAINS
+                .iter()
+                .any(|d| domain_matches_suffix(&target, d));
+        let is_custom_blk = settings.adblock.custom_blacklist.iter().any(|b| {
+            let clean = b.trim().to_ascii_lowercase();
+            !clean.is_empty() && domain_matches_suffix(&target, &clean)
+        });
+
+        if ad_doms.iter().any(|d| domain_matches_suffix(&target, d))
+            || target.starts_with("ads.")
+            || is_persian_ad
+            || is_telemetry
+            || is_custom_blk
+        {
+            let silent = settings.adblock.silent_drop && settings.adblock.mode != "strict";
+            return RouteSimulationResult {
+                target,
+                matched_rule: if is_persian_ad {
+                    "iran-persian-ads".into()
+                } else if is_telemetry {
+                    "telemetry-spy".into()
+                } else {
+                    "category-ads-all".into()
+                },
+                rule_source: "ad_block".into(),
+                action: "block".into(),
+                outbound_label: if silent {
+                    "Global-Block (REJECT-DROP Silent Stealth)".into()
+                } else {
+                    "Global-Block (REJECT)".into()
+                },
+                hop_path: vec![
+                    "Device".into(),
+                    if silent {
+                        "Stealth AdBlock (REJECT-DROP)".into()
+                    } else {
+                        "AdBlock (REJECT)".into()
+                    },
+                ],
+            };
+        }
+    }
+
+    // 4. Regional Bypass
+    if settings.routing_mode == "bypass_local" {
+        let is_priv = target == "localhost"
+            || target.ends_with(".local")
+            || target.starts_with("127.")
+            || target.starts_with("10.")
+            || target.starts_with("192.168.");
+        let is_ir = settings.masque.region == "ir"
+            && (target.ends_with(".ir")
+                || ["digikala.com", "aparat.com", "shaparak.ir", "snapp.ir"]
+                    .iter()
+                    .any(|d| domain_matches_suffix(&target, d)));
+        let is_cn = settings.masque.region == "cn"
+            && (target.ends_with(".cn")
+                || ["baidu.com", "qq.com", "taobao.com", "bilibili.com"]
+                    .iter()
+                    .any(|d| domain_matches_suffix(&target, d)));
+        if is_priv || is_ir || is_cn {
+            return RouteSimulationResult {
+                target: target.clone(),
+                matched_rule: if is_priv {
+                    "private".into()
+                } else if is_ir {
+                    "geosite:category-ir".into()
+                } else {
+                    "geosite:cn".into()
+                },
+                rule_source: "regional_bypass".into(),
+                action: "direct".into(),
+                outbound_label: "Domestic-Direct".into(),
+                hop_path: vec!["Device".into(), "Direct ISP".into(), target],
+            };
+        }
+    }
+
+    // 5. Default Proxy Pool
+    let mut hops = vec!["Device".to_string()];
+    match settings.chain_mode {
+        ChainMode::MasqueToLantern if has_masque && settings.include_masque && settings.include_lantern => {
+            hops.push("Cloudflare MASQUE".into());
+            hops.push("Lantern Pool".into());
+        }
+        ChainMode::LanternToMasque if has_masque && settings.include_masque && settings.include_lantern => {
+            hops.push("Lantern Entry".into());
+            hops.push("Cloudflare MASQUE".into());
+        }
+        ChainMode::Both if has_masque && settings.include_masque && settings.include_lantern => {
+            hops.push("Dual-Hop (MASQUE ⇄ Lantern)".into());
+        }
+        _ => {
+            if has_masque && settings.include_masque {
+                hops.push("Cloudflare MASQUE".into());
+            } else if settings.include_lantern {
+                hops.push("Lantern Pool".into());
+            } else {
+                hops.push("Custom / Direct".into());
+            }
+        }
+    }
+    hops.push(target.clone());
+
+    RouteSimulationResult {
+        target,
+        matched_rule: "MATCH".into(),
+        rule_source: "default".into(),
+        action: "proxy".into(),
+        outbound_label: "Proxy-Select / Mixed-Auto".into(),
+        hop_path: hops,
+    }
+}
+
+pub fn pin_domains(s: &ExitPinSettings) -> Vec<String> {
+    let mut raw: Vec<String> = Vec::new();
+    for svc in &s.services {
+        match svc.trim().to_ascii_lowercase().as_str() {
+            "google" => raw.extend(GOOGLE_DOMAINS.iter().map(|d| (*d).to_string())),
+            "antigravity" => raw.extend(ANTIGRAVITY_DOMAINS.iter().map(|d| (*d).to_string())),
+            "gemini" => raw.extend(GEMINI_DOMAINS.iter().map(|d| (*d).to_string())),
+            "youtube" => raw.extend(YOUTUBE_DOMAINS.iter().map(|d| (*d).to_string())),
+            _ => {}
+        }
+    }
+    raw.extend(s.custom_domains.iter().cloned());
+
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for item in raw {
+        let cleaned = item
+            .trim()
+            .to_ascii_lowercase()
+            .trim_start_matches("*.")
+            .trim_start_matches('.')
+            .to_string();
+        if !cleaned.is_empty() && seen.insert(cleaned.clone()) {
+            out.push(cleaned);
+        }
+    }
+    out
+}
+
+pub fn region_catalog() -> Vec<RegionGroupInfo> {
+    let c = |code: &str, en: &str, fa: &str, flag: &str| CountryInfo {
+        code: code.into(),
+        name_en: en.into(),
+        name_fa: fa.into(),
+        flag: flag.into(),
+        google_clean: is_google_friendly(code),
+    };
+    vec![
+        RegionGroupInfo {
+            id: "arab_gulf".into(),
+            token: "REGION:ARAB".into(),
+            name_en: "Arab Gulf & MENA".into(),
+            name_fa: "کشورهای عربی و خاورمیانه".into(),
+            countries: vec![
+                c("QA", "Qatar (Doha)", "قطر (دوحه)", "🇶🇦"),
+                c("OM", "Oman (Muscat)", "عمان (مسقط)", "🇴🇲"),
+                c("AE", "UAE (Dubai)", "امارات (دبی)", "🇦🇪"),
+                c("SA", "Saudi Arabia (Riyadh)", "عربستان (ریاض)", "🇸🇦"),
+                c("BH", "Bahrain (Manama)", "بحرین (منامه)", "🇧🇭"),
+                c("KW", "Kuwait", "کویت", "🇰🇼"),
+                c("JO", "Jordan", "اردن", "🇯🇴"),
+                c("TR", "Turkey", "ترکیه", "🇹🇷"),
+            ],
+        },
+        RegionGroupInfo {
+            id: "europe".into(),
+            token: "REGION:EU".into(),
+            name_en: "Europe".into(),
+            name_fa: "اروپا".into(),
+            countries: vec![
+                c("DE", "Germany", "آلمان", "🇩🇪"),
+                c("NL", "Netherlands", "هلند", "🇳🇱"),
+                c("GB", "United Kingdom", "انگلیس", "🇬🇧"),
+                c("FR", "France", "فرانسه", "🇫🇷"),
+                c("CH", "Switzerland", "سوئیس", "🇨🇭"),
+                c("SE", "Sweden", "سوئد", "🇸🇪"),
+                c("FI", "Finland", "فنلاند", "🇫🇮"),
+                c("AT", "Austria", "اتریش", "🇦🇹"),
+                c("NO", "Norway", "نروژ", "🇳🇴"),
+                c("PL", "Poland", "لهستان", "🇵🇱"),
+                c("IT", "Italy", "ایتالیا", "🇮🇹"),
+                c("ES", "Spain", "اسپانیا", "🇪🇸"),
+                c("IE", "Ireland", "ایرلند", "🇮🇪"),
+            ],
+        },
+        RegionGroupInfo {
+            id: "americas".into(),
+            token: "REGION:AMERICAS".into(),
+            name_en: "Americas".into(),
+            name_fa: "آمریکا و کانادا".into(),
+            countries: vec![
+                c("US", "United States", "آمریکا", "🇺🇸"),
+                c("CA", "Canada", "کانادا", "🇨🇦"),
+                c("BR", "Brazil", "برزیل", "🇧🇷"),
+            ],
+        },
+        RegionGroupInfo {
+            id: "asia_pacific".into(),
+            token: "REGION:ASIA".into(),
+            name_en: "Asia-Pacific".into(),
+            name_fa: "آسیا و اقیانوسیه".into(),
+            countries: vec![
+                c("JP", "Japan", "ژاپن", "🇯🇵"),
+                c("SG", "Singapore", "سنگاپور", "🇸🇬"),
+                c("KR", "South Korea", "کره جنوبی", "🇰🇷"),
+                c("AU", "Australia", "استرالیا", "🇦🇺"),
+                c("TW", "Taiwan", "تایوان", "🇹🇼"),
+                c("IN", "India", "هند", "🇮🇳"),
+            ],
+        },
+    ]
+}
+
+pub fn expand_country_preference(raw: &str) -> Vec<String> {
+    let catalog = region_catalog();
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_code = |code: &str| {
+        let norm = code.trim().to_ascii_uppercase();
+        if !norm.is_empty() && seen.insert(norm.clone()) {
+            out.push(norm);
+        }
+    };
+
+    let tokens: Vec<&str> = raw
+        .split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    for tok in &tokens {
+        let up = tok.to_ascii_uppercase();
+        if let Some(grp) = catalog
+            .iter()
+            .find(|g| g.token.eq_ignore_ascii_case(&up) || g.id.eq_ignore_ascii_case(&up))
+        {
+            for country in &grp.countries {
+                push_code(&country.code);
+            }
+        } else {
+            push_code(&up);
+        }
+    }
+
+    // If user requested a single country code (e.g. "QA"), add sibling countries in the same
+    // region group as soft fallbacks after the primary country so Gulf stays in Gulf, EU in EU.
+    if tokens.len() == 1 && !tokens[0].to_ascii_uppercase().starts_with("REGION:") {
+        let single = tokens[0].to_ascii_uppercase();
+        if let Some(grp) = catalog
+            .iter()
+            .find(|g| g.countries.iter().any(|c| c.code == single))
+        {
+            for country in &grp.countries {
+                push_code(&country.code);
+            }
+        }
+    }
+    out
+}
+
+pub fn resolve_exit_entry<'a>(
+    entries: &'a [LanternEntry],
+    s: &ExitPinSettings,
+    need_xray: bool,
+) -> Option<&'a LanternEntry> {
+    let candidates: Vec<&'a LanternEntry> = entries
+        .iter()
+        .filter(|e| {
+            let Some(ob) = e.raw_outbound.as_ref() else {
+                return false;
+            };
+            let typ = ob.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            if typ.is_empty() || typ == "samizdat" {
+                return false;
+            }
+            if need_xray && !is_xray_compatible_outbound(ob) {
+                return false;
+            }
+            true
+        })
+        .collect();
+
+    if let Some(tag) = s.lantern_tag.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+        if let Some(hit) = candidates.iter().find(|e| e.tag == tag) {
+            return Some(*hit);
+        }
+    }
+
+    if let Some(host) = s.lantern_host.as_deref().map(str::trim).filter(|h| !h.is_empty()) {
+        if let Some(hit) = candidates.iter().find(|e| e.host == host) {
+            return Some(*hit);
+        }
+    }
+
+    if let Some(cc) = s.country.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+        for pref in expand_country_preference(cc) {
+            if let Some(hit) = candidates
+                .iter()
+                .find(|e| e.country_code.eq_ignore_ascii_case(&pref))
+            {
+                return Some(*hit);
+            }
+        }
+    }
+
+    candidates
+        .iter()
+        .find(|e| is_google_friendly(&e.country_code))
+        .copied()
+}
+
+pub fn resolve_exit_entries_with_backups<'a>(
+    entries: &'a [LanternEntry],
+    s: &ExitPinSettings,
+    need_xray: bool,
+    max_backups: usize,
+) -> Vec<&'a LanternEntry> {
+    let Some(primary) = resolve_exit_entry(entries, s, need_xray) else {
+        return Vec::new();
+    };
+    let mut out = vec![primary];
+    let mut used_hosts = HashSet::new();
+    let mut used_countries = HashSet::new();
+    used_hosts.insert(primary.host.clone());
+    used_countries.insert(primary.country_code.to_ascii_uppercase());
+
+    let eligible: Vec<&'a LanternEntry> = entries
+        .iter()
+        .filter(|e| {
+            let Some(ob) = e.raw_outbound.as_ref() else {
+                return false;
+            };
+            let typ = ob.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            if typ.is_empty() || typ == "samizdat" {
+                return false;
+            }
+            if need_xray && !is_xray_compatible_outbound(ob) {
+                return false;
+            }
+            is_google_friendly(&e.country_code) && !used_hosts.contains(&e.host)
+        })
+        .collect();
+
+    // First pass: prefer distinct countries for geographic resilience
+    for e in &eligible {
+        if out.len() >= 1 + max_backups {
+            break;
+        }
+        let cc = e.country_code.to_ascii_uppercase();
+        if used_hosts.insert(e.host.clone()) && used_countries.insert(cc) {
+            out.push(*e);
+        }
+    }
+    // Second pass: fill remaining backup slots from any distinct Google-friendly host
+    for e in &eligible {
+        if out.len() >= 1 + max_backups {
+            break;
+        }
+        if used_hosts.insert(e.host.clone()) {
+            out.push(*e);
+        }
+    }
+    out
+}
