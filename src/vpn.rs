@@ -1499,9 +1499,14 @@ pub fn build_vpn_clash_config_with_options(
     // 2. Custom nodes (all enabled, including http/https/vless/vmess/trojan/ss/hy2/hy/tuic/wg/socks5)
     for c in custom_nodes.iter().filter(|n| n.enabled) {
         if let Some(ob) = &c.parsed_outbound {
+            let is_regional = c.id.starts_with("reg-") || c.name.starts_with("Regional |");
             let clean_lbl = crate::lantern::strip_at_handle(&c.name);
             let lbl = if clean_lbl.is_empty() { c.name.as_str() } else { clean_lbl.as_str() };
-            let name = unique_name(format!("Custom | {lbl}"));
+            let name = if is_regional {
+                unique_name(lbl.to_string())
+            } else {
+                unique_name(format!("Custom | {lbl}"))
+            };
             if let Some(block) = outbound_to_clash_yaml(ob, &name, None) {
                 let (cc, flag, region) = infer_country_from_text(&format!("{} {}", c.name, c.host))
                     .unwrap_or_else(|| (String::new(), "🌐".into(), "global".into()));
@@ -1509,7 +1514,7 @@ pub fn build_vpn_clash_config_with_options(
                 candidates.push(NodeCandidate {
                     name,
                     protocol: c.protocol.clone(),
-                    group: "Custom".into(),
+                    group: if is_regional { "Regional".into() } else { "Custom".into() },
                     host: c.host.clone(),
                     port: c.port,
                     country_code: cc,
@@ -1896,7 +1901,7 @@ pub fn build_vpn_clash_config_with_options(
                 exit_pin_status = "fallback".into();
                 if let Some(ref pref_str) = effective_pin_country {
                     exit_pin_notice = Some(format!(
-                        "No {pref_str} server in pool (Lantern free pool only returned {}). Import a {pref_str} server or enable Psiphon {pref_str} for exact exit.",
+                        "No verified {pref_str} server in pool yet (closest cached: {}) — click 'Discover {pref_str}' to scan real live servers.",
                         if hit.country_code.is_empty() { &hit.name } else { &hit.country_code }
                     ));
                 }

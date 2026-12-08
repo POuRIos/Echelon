@@ -25,9 +25,12 @@ use crate::mixed::{
 use crate::models::{
     AppBackup, AppSettings, AutoOptimizeResult, BuilderSpec, ChainMode, CompiledServerItem,
     ConfigSnapshot, CustomNode, LanternPayload, LatencyTarget, MasqueKey, MasqueSettings,
-    MixedSettings, SelfTestItem, SelfTestReport, UserIdentity, WorkspaceProfile,
+    MixedSettings, RegionalNode, SelfTestItem, SelfTestReport, UserIdentity, WorkspaceProfile,
 };
 use crate::psiphon_mgr::PsiphonManager;
+use crate::region_discovery::{
+    discover_regional_servers, regional_node_to_custom, regional_node_to_lantern_entry,
+};
 use crate::security::{hmac_sha256_hex, redact_secrets, sha256_hex, AuthRateLimiter, RuntimeMetrics};
 use crate::storage::AppStorage;
 use crate::sync_util::{ct_eq, fnv1a_128_hex, lock_unpoison};
@@ -71,6 +74,7 @@ pub struct AppState {
     pub settings: Mutex<AppSettings>,
     pub vault: Mutex<Vec<MasqueKey>>,
     pub custom_nodes: Mutex<Vec<CustomNode>>,
+    pub regional_nodes: Mutex<Vec<RegionalNode>>,
     pub profiles: Mutex<Vec<WorkspaceProfile>>,
     pub snapshots: Mutex<Vec<ConfigSnapshot>>,
     pub identities: Mutex<Vec<UserIdentity>>,
@@ -85,6 +89,7 @@ pub struct AppState {
     pub started_at: Instant,
     pub focus_tx: Option<Arc<dyn Fn() + Send + Sync>>,
     pub theme_tx: Option<Arc<dyn Fn(bool) + Send + Sync>>,
+    pub quit_cb: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl AppState {
@@ -105,6 +110,7 @@ impl AppState {
         settings.autostart = is_autostart_enabled();
         let vault = storage.load_vault();
         let custom_nodes = storage.load_custom_nodes();
+        let regional_nodes = storage.load_regional_nodes();
         let profiles = storage.load_profiles();
         let snapshots = storage.load_snapshots();
         let identities = storage.load_identities();
@@ -123,6 +129,7 @@ impl AppState {
             settings: Mutex::new(settings),
             vault: Mutex::new(vault),
             custom_nodes: Mutex::new(custom_nodes),
+            regional_nodes: Mutex::new(regional_nodes),
             profiles: Mutex::new(profiles),
             snapshots: Mutex::new(snapshots),
             identities: Mutex::new(identities),
@@ -137,7 +144,42 @@ impl AppState {
             started_at: Instant::now(),
             focus_tx,
             theme_tx,
+            quit_cb: Mutex::new(None),
         })
+    }
+
+    pub fn set_quit_callback(&self, cb: Arc<dyn Fn() + Send + Sync>) {
+        *lock_unpoison(&self.quit_cb) = Some(cb);
+    }
+
+    pub fn combined_custom_nodes(&self) -> Vec<CustomNode> {
+        let mut out = lock_unpoison(&self.custom_nodes).clone();
+        let mut seen: std::collections::HashSet<(String, String, u16)> = out
+            .iter()
+            .map(|c| (c.protocol.to_ascii_lowercase(), c.host.to_ascii_lowercase(), c.port))
+            .collect();
+        for rn in lock_unpoison(&self.regional_nodes).iter() {
+            let key = (rn.protocol.to_ascii_lowercase(), rn.host.to_ascii_lowercase(), rn.port);
+            if seen.insert(key) {
+                out.push(regional_node_to_custom(rn));
+            }
+        }
+        out
+    }
+
+    pub fn combined_lantern_payload(&self, mut base: LanternPayload) -> LanternPayload {
+        let mut seen: std::collections::HashSet<(String, String)> = base
+            .entries
+            .iter()
+            .map(|e| (e.host.to_ascii_lowercase(), e.port.clone()))
+            .collect();
+        for rn in lock_unpoison(&self.regional_nodes).iter() {
+            let key = (rn.host.to_ascii_lowercase(), rn.port.to_string());
+            if seen.insert(key) {
+                base.entries.push(regional_node_to_lantern_entry(rn));
+            }
+        }
+        base
     }
 
     pub fn flush_dirty_identities(&self) {
@@ -402,6 +444,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/selftest", post(post_selftest))
         .route("/api/diagnostics", get(get_diagnostics))
         .route("/api/qr", get(get_qr))
+        .route("/api/regions/status", get(get_regions_status))
+        .route("/api/regions/discover", post(post_regions_discover))
+        .route("/api/regions/nodes", delete(delete_regions_nodes))
+        .route("/api/app/exit", post(post_app_exit))
         .route("/api/internal/focus", post(post_internal_focus))
         .layer(DefaultBodyLimit::max(4 * 1024 * 1024))
         .layer(middleware::from_fn_with_state(
@@ -814,7 +860,7 @@ async fn get_sub(
     let active_key = state
         .active_key()
         .filter(|k| !is_dpapi_ciphertext(&k.private_key));
-    let custom_nodes = lock_unpoison(&state.custom_nodes).clone();
+    let custom_nodes = state.combined_custom_nodes();
     if let Some(ref ch) = q.chain {
         mixed_settings.chain_mode = ChainMode::from_str_loose(ch);
     }
@@ -1397,7 +1443,7 @@ async fn post_mixed_generate(
         .key
         .or_else(|| state.active_key())
         .filter(|k| !is_dpapi_ciphertext(&k.private_key));
-    let lantern = if req.settings.include_lantern {
+    let lantern_raw = if req.settings.include_lantern {
         state
             .lantern_client
             .fetch(
@@ -1410,7 +1456,8 @@ async fn post_mixed_generate(
     } else {
         LanternPayload::default()
     };
-    let custom_nodes = lock_unpoison(&state.custom_nodes).clone();
+    let lantern = state.combined_lantern_payload(lantern_raw);
+    let custom_nodes = state.combined_custom_nodes();
     let out = generate_mixed_config(key.as_ref(), &lantern, &custom_nodes, &req.settings);
     let server_links = collect_mixed_server_items(key.as_ref(), &lantern, &custom_nodes, &req.settings);
     state.metrics.configs_generated.fetch_add(1, Ordering::Relaxed);
@@ -2000,6 +2047,10 @@ async fn post_settings(
         .custom_lantern_url
         .map(|s| s.trim().trim_end_matches('/').to_string())
         .filter(|s| s.starts_with("https://") || s.starts_with("http://"));
+    new_settings.ui_scale = match new_settings.ui_scale.trim() {
+        "90" | "100" | "110" | "125" => new_settings.ui_scale.trim().to_string(),
+        _ => "auto".into(),
+    };
     state
         .lantern_client
         .set_custom_worker_url(new_settings.custom_lantern_url.clone());
@@ -2439,11 +2490,12 @@ async fn get_exit_candidates(
     State(state): State<Arc<AppState>>,
     Query(q): Query<ExitCandidatesQuery>,
 ) -> Json<Value> {
-    let payload = state
+    let base_payload = state
         .lantern_client
         .fetch(None, None, false)
         .await
         .unwrap_or_else(|_| state.lantern_client.cached_all_merged());
+    let payload = state.combined_lantern_payload(base_payload);
 
     let mut probe_map = std::collections::HashMap::new();
     if q.probe.as_deref() == Some("1") && !payload.entries.is_empty() {
@@ -2732,7 +2784,7 @@ async fn post_mixed_export_bundle(
     } else {
         LanternPayload::default()
     };
-    let custom_nodes = lock_unpoison(&state.custom_nodes).clone();
+    let custom_nodes = state.combined_custom_nodes();
 
     let targets = [
         ("clash", "clash-mihomo.yaml"),
@@ -2995,7 +3047,7 @@ async fn get_download_mixed(
     let key = state
         .active_key()
         .filter(|k| !is_dpapi_ciphertext(&k.private_key));
-    let custom_nodes = lock_unpoison(&state.custom_nodes).clone();
+    let custom_nodes = state.combined_custom_nodes();
     let out = generate_mixed_config(key.as_ref(), &lantern, &custom_nodes, &ms);
     let ct = if out.ext == "json" {
         "application/json; charset=utf-8"
@@ -3681,7 +3733,7 @@ async fn post_sub_verify(
     let key = state
         .active_key()
         .filter(|k| !is_dpapi_ciphertext(&k.private_key));
-    let custom_nodes = lock_unpoison(&state.custom_nodes).clone();
+    let custom_nodes = state.combined_custom_nodes();
     let out = generate_mixed_config(key.as_ref(), &lantern, &custom_nodes, &ms);
     let server_links = collect_mixed_server_items(key.as_ref(), &lantern, &custom_nodes, &ms);
     let preview = out.text.lines().take(25).collect::<Vec<_>>().join("\n");
@@ -3930,7 +3982,7 @@ async fn get_vpn_status(State(state): State<Arc<AppState>>) -> Json<Value> {
                 lantern = state.lantern_client.cached_all_merged();
             }
         }
-        let custom = lock_unpoison(&state.custom_nodes).clone();
+        let custom = state.combined_custom_nodes();
         let mixed = lock_unpoison(&state.last_mixed_settings).clone();
         if let Ok(built) = build_vpn_clash_config(
             key.as_ref(),
@@ -3974,7 +4026,7 @@ async fn post_vpn_connect(
             lantern = state.lantern_client.cached_all_merged();
         }
     }
-    let custom = lock_unpoison(&state.custom_nodes).clone();
+    let custom = state.combined_custom_nodes();
     let mixed = lock_unpoison(&state.last_mixed_settings).clone();
 
     match state
@@ -4072,7 +4124,7 @@ async fn post_vpn_ping_all(State(state): State<Arc<AppState>>) -> Json<Value> {
     } else {
         let key = state.active_key();
         let lantern = state.lantern_client.cached_all_merged();
-        let custom = lock_unpoison(&state.custom_nodes).clone();
+        let custom = state.combined_custom_nodes();
         let mixed = lock_unpoison(&state.last_mixed_settings).clone();
         build_vpn_clash_config(
             key.as_ref(),
@@ -4116,7 +4168,7 @@ async fn post_vpn_sync(
         }
     }
     let key = state.active_key();
-    let custom = lock_unpoison(&state.custom_nodes).clone();
+    let custom = state.combined_custom_nodes();
     let mixed = lock_unpoison(&state.last_mixed_settings).clone();
     let mut st = state.vpn.status();
     if let Ok(built) = build_vpn_clash_config(
@@ -4142,6 +4194,7 @@ async fn post_vpn_sync(
     let total = st.available_servers.len();
     let masque_cnt = st.available_servers.iter().filter(|s| s.group == "MASQUE").count();
     let lantern_cnt = st.available_servers.iter().filter(|s| s.group == "Lantern").count();
+    let regional_cnt = st.available_servers.iter().filter(|s| s.group == "Regional").count();
     let custom_cnt = st.available_servers.iter().filter(|s| s.group == "Custom").count();
     let psiphon_cnt = st.available_servers.iter().filter(|s| s.group == "Psiphon").count();
     Json(json!({
@@ -4151,6 +4204,7 @@ async fn post_vpn_sync(
             "total": total,
             "masque": masque_cnt,
             "lantern": lantern_cnt,
+            "regional": regional_cnt,
             "custom": custom_cnt,
             "psiphon": psiphon_cnt,
         }
@@ -4208,4 +4262,124 @@ async fn post_vpn_recheck(State(state): State<Arc<AppState>>) -> (StatusCode, Js
             Json(json!({ "ok": false, "error": e, "status": state.vpn.status() })),
         ),
     }
+}
+
+fn compute_country_counts(state: &Arc<AppState>) -> std::collections::HashMap<String, usize> {
+    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut seen: std::collections::HashSet<(String, u16)> = std::collections::HashSet::new();
+
+    for rn in lock_unpoison(&state.regional_nodes).iter() {
+        let cc = rn.country_code.trim().to_ascii_uppercase();
+        if !cc.is_empty() && seen.insert((rn.host.to_ascii_lowercase(), rn.port)) {
+            *counts.entry(cc).or_insert(0) += 1;
+        }
+    }
+    let lantern = state.lantern_client.cached_all_merged();
+    for e in &lantern.entries {
+        let port = e.port.parse::<u16>().unwrap_or(0);
+        let cc = e.country_code.trim().to_ascii_uppercase();
+        if !cc.is_empty() && seen.insert((e.host.to_ascii_lowercase(), port)) {
+            *counts.entry(cc).or_insert(0) += 1;
+        }
+    }
+    for cn in lock_unpoison(&state.custom_nodes).iter().filter(|n| n.enabled) {
+        if let Some((cc, _, _)) = crate::mixed::exit_pin::infer_country_from_text(&format!("{} {}", cn.name, cn.host)) {
+            if !cc.is_empty() && seen.insert((cn.host.to_ascii_lowercase(), cn.port)) {
+                *counts.entry(cc).or_insert(0) += 1;
+            }
+        }
+    }
+    counts
+}
+
+async fn get_regions_status(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let regional_nodes = lock_unpoison(&state.regional_nodes).clone();
+    let country_counts = compute_country_counts(&state);
+    let catalog = crate::mixed::exit_pin::region_catalog();
+    Json(json!({
+        "ok": true,
+        "regional_count": regional_nodes.len(),
+        "country_counts": country_counts,
+        "regional_nodes": regional_nodes,
+        "region_catalog": catalog,
+    }))
+}
+
+#[derive(Deserialize)]
+struct RegionDiscoverReq {
+    #[serde(default = "default_discover_cc")]
+    country_code: String,
+    #[serde(default)]
+    max_results: Option<usize>,
+}
+
+fn default_discover_cc() -> String {
+    "AE".into()
+}
+
+async fn post_regions_discover(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<RegionDiscoverReq>,
+) -> Json<Value> {
+    let max_res = req.max_results.unwrap_or(12).clamp(1, 30);
+    let report = discover_regional_servers(&req.country_code, max_res).await;
+
+    if !report.nodes.is_empty() {
+        let mut stored = lock_unpoison(&state.regional_nodes);
+        let mut by_id: std::collections::HashMap<String, RegionalNode> =
+            stored.drain(..).map(|n| (n.id.clone(), n)).collect();
+        for n in &report.nodes {
+            by_id.insert(n.id.clone(), n.clone());
+        }
+        let mut merged: Vec<RegionalNode> = by_id.into_values().collect();
+        merged.sort_by_key(|n| {
+            (
+                if n.geo_verified { 0u8 } else { 1u8 },
+                n.ping_ms.unwrap_or(9999),
+            )
+        });
+        merged.truncate(120);
+        let _ = state.storage.save_regional_nodes(&merged);
+        *stored = merged;
+    }
+
+    let sync_res = post_vpn_sync(State(state.clone()), None).await;
+    let country_counts = compute_country_counts(&state);
+
+    Json(json!({
+        "ok": report.ok,
+        "report": report,
+        "country_counts": country_counts,
+        "vpn_status": sync_res.0.get("status").cloned().unwrap_or(Value::Null),
+    }))
+}
+
+async fn delete_regions_nodes(State(state): State<Arc<AppState>>) -> Json<Value> {
+    {
+        let mut stored = lock_unpoison(&state.regional_nodes);
+        stored.clear();
+        let _ = state.storage.save_regional_nodes(&stored);
+    }
+    let sync_res = post_vpn_sync(State(state.clone()), None).await;
+    Json(json!({
+        "ok": true,
+        "country_counts": compute_country_counts(&state),
+        "vpn_status": sync_res.0.get("status").cloned().unwrap_or(Value::Null),
+    }))
+}
+
+async fn post_app_exit(State(state): State<Arc<AppState>>) -> Json<Value> {
+    state.vpn.disconnect_sync();
+    state.psiphon.stop_sync();
+    state.flush_dirty_identities();
+    state.storage.remove_runtime_port();
+
+    let cb = lock_unpoison(&state.quit_cb).clone();
+    if let Some(quit_fn) = cb {
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            quit_fn();
+        });
+    }
+    Json(json!({ "ok": true, "exiting": true }))
 }

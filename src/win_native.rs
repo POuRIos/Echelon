@@ -5,15 +5,19 @@ use std::os::windows::ffi::OsStrExt;
 
 #[cfg(windows)]
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND},
+    Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, RECT},
     Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE},
     System::Registry::{
         RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
         HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
     },
+    UI::HiDpi::{
+        GetDpiForSystem, SetProcessDpiAwarenessContext,
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    },
     UI::WindowsAndMessaging::{
-        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-        SM_YVIRTUALSCREEN,
+        GetSystemMetrics, SystemParametersInfoW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+        SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_GETWORKAREA,
     },
 };
 
@@ -186,16 +190,67 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
     }
 }
 
-/// Validate saved window geometry against current virtual desktop bounds (multi-monitor safe).
-pub fn sanitize_geometry(g: WindowGeometry) -> WindowGeometry {
-    let width = g.width.clamp(820, 3840);
-    let height = g.height.clamp(560, 2160);
+/// Enable Windows Per-Monitor DPI v2 awareness before creating any windows or event loops.
+pub fn enable_per_monitor_dpi_v2() {
     #[cfg(windows)]
     unsafe {
-        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1280);
-        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(720);
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+
+/// Query the primary Windows system DPI (96 = 100%, 144 = 150%, 192 = 200%).
+pub fn get_system_dpi() -> u32 {
+    #[cfg(windows)]
+    unsafe {
+        let dpi = GetDpiForSystem();
+        if (72..=480).contains(&dpi) {
+            dpi
+        } else {
+            96
+        }
+    }
+    #[cfg(not(windows))]
+    96
+}
+
+/// Return the primary monitor work area in logical (96-DPI-scaled) pixels.
+pub fn get_primary_work_area_logical() -> (u32, u32) {
+    #[cfg(windows)]
+    unsafe {
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        let scale = (get_system_dpi() as f64 / 96.0).max(1.0);
+        if SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut rect as *mut RECT as *mut _, 0) != 0 {
+            let phys_w = (rect.right - rect.left).max(640) as f64;
+            let phys_h = (rect.bottom - rect.top).max(480) as f64;
+            let log_w = (phys_w / scale).round() as u32;
+            let log_h = (phys_h / scale).round() as u32;
+            return (log_w.clamp(640, 3840), log_h.clamp(480, 2160));
+        }
+        (1280, 800)
+    }
+    #[cfg(not(windows))]
+    (1280, 800)
+}
+
+/// Validate saved window geometry against current DPI-scaled virtual desktop bounds.
+pub fn sanitize_geometry(g: WindowGeometry) -> WindowGeometry {
+    let (work_w, work_h) = get_primary_work_area_logical();
+    let max_w = work_w.max(640);
+    let max_h = work_h.max(480);
+    let width = g.width.clamp(420, max_w);
+    let height = g.height.clamp(380, max_h);
+    #[cfg(windows)]
+    unsafe {
+        let scale = (get_system_dpi() as f64 / 96.0).max(1.0);
+        let vx = (GetSystemMetrics(SM_XVIRTUALSCREEN) as f64 / scale).round() as i32;
+        let vy = (GetSystemMetrics(SM_YVIRTUALSCREEN) as f64 / scale).round() as i32;
+        let vw = ((GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1280) as f64) / scale).round() as i32;
+        let vh = ((GetSystemMetrics(SM_CYVIRTUALSCREEN).max(720) as f64) / scale).round() as i32;
         let x = if g.x < vx - 100 || g.x > vx + vw - 120 {
             100
         } else {

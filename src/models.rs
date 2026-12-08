@@ -515,6 +515,10 @@ fn default_lantern_source() -> String {
     "all".into()
 }
 
+fn default_ui_scale() -> String {
+    "auto".into()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -539,6 +543,8 @@ pub struct AppSettings {
     pub lantern_source: String, // all | radiance | worker
     #[serde(default)]
     pub custom_lantern_url: Option<String>,
+    #[serde(default = "default_ui_scale")]
+    pub ui_scale: String, // auto | 90 | 100 | 110 | 125
 }
 
 impl Default for AppSettings {
@@ -549,7 +555,7 @@ impl Default for AppSettings {
             lang: "fa".into(),
             port: 8787,
             lan_share: false,
-            close_to_tray: true,
+            close_to_tray: false,
             autostart: false,
             start_minimized: false,
             auto_refresh_mins: 15,
@@ -560,8 +566,49 @@ impl Default for AppSettings {
             core_bin_dir: None,
             lantern_source: default_lantern_source(),
             custom_lantern_url: None,
+            ui_scale: default_ui_scale(),
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegionalNode {
+    pub id: String,
+    pub name: String,
+    pub protocol: String,
+    pub host: String,
+    pub port: u16,
+    pub country_code: String,
+    pub flag: String,
+    #[serde(default)]
+    pub city: String,
+    #[serde(default)]
+    pub isp: String,
+    pub link: String,
+    pub source: String,
+    #[serde(default)]
+    pub ping_ms: Option<u64>,
+    #[serde(default)]
+    pub geo_verified: bool,
+    #[serde(default)]
+    pub checked_at: String,
+    #[serde(default)]
+    pub parsed_outbound: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegionalDiscoveryReport {
+    pub ok: bool,
+    pub requested: String,
+    pub target_countries: Vec<String>,
+    pub fetched_candidates: usize,
+    pub probed_candidates: usize,
+    pub alive_count: usize,
+    pub verified_exact: usize,
+    pub sources_used: Vec<String>,
+    pub nodes: Vec<RegionalNode>,
+    pub note: String,
+    pub elapsed_ms: u64,
 }
 
 fn default_tcp() -> String {

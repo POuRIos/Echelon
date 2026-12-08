@@ -319,6 +319,12 @@
       vpnChainApplyBtn: "🔄 اعمال زنجیره و اتصال مجدد",
       vpnChainSwapBtn: "⇄ جابجایی",
       vpnChainTestBtn: "⚡ تست پینگ زنجیره",
+      vpnRegionDiscoverTitle: "🛰️ کشف سرورهای واقعی منطقه‌ای (تست زنده + GeoIP):",
+      vpnDiscoverCountryBtn: "🔍 کشف سرورهای AE",
+      vpnDiscoverArabBtn: "🌴 اسکن کل خلیج‌فارس/خاورمیانه",
+      mDiscoverRegionBtn: "🔍 کشف واقعی",
+      uiScaleLbl: "مقیاس رابط کاربری (DPI Scale)",
+      exitAppTitle: "بستن کامل برنامه (Exit)",
       subMixOverview: "نمای کلی و اشتراک‌گذاری",
       subMixSni: "SNI Spoofing و ضد-DPI",
       subMixExit: "IP خروجی و ادبلاکر",
@@ -556,6 +562,12 @@
       vpnChainApplyBtn: "🔄 Apply Chain & Reconnect",
       vpnChainSwapBtn: "⇄ Swap Hops",
       vpnChainTestBtn: "⚡ Test Chain",
+      vpnRegionDiscoverTitle: "🛰️ Live Regional Server Discovery (204 Probe + GeoIP):",
+      vpnDiscoverCountryBtn: "🔍 Discover AE Servers",
+      vpnDiscoverArabBtn: "🌴 Scan All Gulf / MENA",
+      mDiscoverRegionBtn: "🔍 Discover Live",
+      uiScaleLbl: "UI Scale (DPI Comfort)",
+      exitAppTitle: "Quit Application Completely",
       subMixOverview: "Overview & Share",
       subMixSni: "SNI Spoofing & Anti-DPI",
       subMixExit: "Exit Pin & AdBlocker",
@@ -1127,6 +1139,123 @@
     return lgEngineState;
   }
 
+  let selectedDiscoverCc = "AE";
+  async function loadRegionsStatus() {
+    try {
+      const res = await api("/api/regions/status");
+      const counts = res.country_counts || {};
+      document.querySelectorAll("[data-cc-cnt]").forEach((el) => {
+        const cc = el.dataset.ccCnt;
+        const n = counts[cc] || 0;
+        el.textContent = String(n);
+        const chip = el.closest("[data-reg-cc]");
+        if (chip) chip.classList.toggle("has-nodes", n > 0);
+      });
+    } catch {}
+  }
+
+  async function discoverRegionServers(targetCc) {
+    const target = (targetCc || selectedDiscoverCc || "AE").trim().toUpperCase();
+    const btn1 = $("vpnDiscoverCountryBtn");
+    const btn2 = $("vpnDiscoverArabBtn");
+    const btn3 = $("mDiscoverRegionBtn");
+    const lbl = $("vpnDiscoverStatusLbl");
+    [btn1, btn2, btn3].forEach((b) => { if (b) b.disabled = true; });
+    if (lbl) {
+      lbl.hidden = false;
+      lbl.textContent = state.lang === "en"
+        ? `🛰️ Scanning live feeds & GeoIP-verifying servers for ${target}…`
+        : `🛰️ در حال جستجو، تست پینگ زنده و تأیید GeoIP سرورهای واقعی برای ${target}…`;
+    }
+    try {
+      const res = await api("/api/regions/discover", {
+        method: "POST",
+        body: JSON.stringify({ country_code: target, max_results: 12 }),
+      });
+      const rep = res.report || {};
+      if (res.vpn_status) {
+        vpnState.status = res.vpn_status;
+        renderVpnStatus(res.vpn_status);
+      }
+      await loadRegionsStatus();
+      if (typeof loadExitCandidates === "function") loadExitCandidates(false).catch(() => {});
+      if (lbl) {
+        lbl.textContent = `${rep.ok ? "✅" : "⚠️"} ${rep.note || ""} (${rep.elapsed_ms || 0}ms)`;
+      }
+      toast(rep.note || `Scanned ${target}`, !rep.ok);
+    } catch (e) {
+      if (lbl) lbl.textContent = `❌ ${e.message}`;
+      toast(e.message, true);
+    } finally {
+      [btn1, btn2, btn3].forEach((b) => { if (b) b.disabled = false; });
+    }
+  }
+
+  function applyUiScale(scale) {
+    const clean = ["90", "100", "110", "125"].includes(String(scale)) ? String(scale) : "auto";
+    if (clean === "auto") {
+      document.documentElement.removeAttribute("data-ui-scale");
+    } else {
+      document.documentElement.setAttribute("data-ui-scale", clean);
+    }
+    if ($("sUiScale")) $("sUiScale").value = clean;
+  }
+
+  function closeMobileDrawer() {
+    if ($("appShell")) $("appShell").classList.remove("drawer-open");
+    if ($("navBackdrop")) $("navBackdrop").hidden = true;
+  }
+
+  function initResponsiveLayout() {
+    const shell = $("appShell");
+    const ws = document.querySelector(".workspace");
+    if (shell && localStorage.getItem("aetherglass_sidebar_collapsed") === "1") {
+      shell.classList.add("sidebar-collapsed");
+    }
+    if ($("sidebarToggleBtn") && shell) {
+      $("sidebarToggleBtn").addEventListener("click", () => {
+        const collapsed = shell.classList.toggle("sidebar-collapsed");
+        localStorage.setItem("aetherglass_sidebar_collapsed", collapsed ? "1" : "0");
+      });
+    }
+    if ($("mobileMenuBtn") && shell) {
+      $("mobileMenuBtn").addEventListener("click", () => {
+        const open = shell.classList.toggle("drawer-open");
+        if ($("navBackdrop")) $("navBackdrop").hidden = !open;
+      });
+    }
+    if ($("navBackdrop")) {
+      $("navBackdrop").addEventListener("click", closeMobileDrawer);
+    }
+    if ($("mobileLangBtn") && $("langToggleBtn")) {
+      $("mobileLangBtn").addEventListener("click", () => $("langToggleBtn").click());
+    }
+    if ($("mobileThemeBtn") && $("themeToggleBtn")) {
+      $("mobileThemeBtn").addEventListener("click", () => $("themeToggleBtn").click());
+    }
+    const triggerFullExit = async () => {
+      toast(state.lang === "en" ? "Closing AetherGlass completely…" : "در حال بستن کامل برنامه…");
+      try {
+        await api("/api/app/exit", { method: "POST", body: "{}" });
+      } catch {}
+    };
+    if ($("appExitBtn")) $("appExitBtn").addEventListener("click", triggerFullExit);
+    if ($("mobileExitBtn")) $("mobileExitBtn").addEventListener("click", triggerFullExit);
+
+    const updateLayoutMetrics = () => {
+      const w = ws ? ws.clientWidth : window.innerWidth;
+      const mode = w < 640 ? "narrow" : (w < 980 ? "compact" : "wide");
+      document.documentElement.dataset.layoutMode = mode;
+      document.documentElement.dataset.dpr = String(window.devicePixelRatio || 1);
+      if (typeof drawTrafficSparkline === "function") drawTrafficSparkline();
+    };
+    updateLayoutMetrics();
+    window.addEventListener("resize", updateLayoutMetrics);
+    if (typeof ResizeObserver === "function" && ws) {
+      new ResizeObserver(updateLayoutMetrics).observe(ws);
+    }
+  }
+
   function applyAppearance(mode) {
     const clean = mode === "static" ? "static" : "liquid_glass";
     state.appearance = clean;
@@ -1176,8 +1305,11 @@
     if (lgEngineState && lgEngineState.clearDock) lgEngineState.clearDock();
     document.querySelectorAll(".nav-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
     document.querySelectorAll(".tab-view").forEach((v) => v.classList.toggle("active", v.id === "tab-" + tab));
+    const activeLbl = document.querySelector(`.nav-btn[data-tab="${tab}"] .nav-lbl`);
+    if ($("mobileTabLbl") && activeLbl) $("mobileTabLbl").textContent = activeLbl.textContent;
+    closeMobileDrawer();
     if (tab === "settings") loadDiagnostics();
-    if (tab === "vpn") refreshVpnStatus();
+    if (tab === "vpn") { refreshVpnStatus(); loadRegionsStatus(); }
   }
 
   async function renderQrSvg(text, boxEl) {
@@ -3480,7 +3612,7 @@
 
     // Update source filter chip counts
     if ($("vpnSrvFilterBar")) {
-      const counts = { all: list.length, MASQUE: 0, Lantern: 0, Custom: 0, Psiphon: 0 };
+      const counts = { all: list.length, MASQUE: 0, Lantern: 0, Regional: 0, Custom: 0, Psiphon: 0 };
       list.forEach((s) => { if (counts[s.group] !== undefined) counts[s.group]++; });
       $("vpnSrvFilterBar").querySelectorAll("button").forEach((b) => {
         const grp = b.dataset.vsfilter || "all";
@@ -3641,7 +3773,24 @@
     }
     if ($("vpnExitPinNotice")) {
       $("vpnExitPinNotice").hidden = !st.exit_pin_notice;
-      if (st.exit_pin_notice) $("vpnExitPinNotice").textContent = `⚠️ ${st.exit_pin_notice}`;
+      if (st.exit_pin_notice) {
+        $("vpnExitPinNotice").innerHTML = "";
+        const span = document.createElement("span");
+        span.textContent = `⚠️ ${st.exit_pin_notice} `;
+        $("vpnExitPinNotice").appendChild(span);
+        if (st.exit_pin_country) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "btn sm primary";
+          btn.style.marginInlineStart = "8px";
+          btn.textContent = `🔍 Discover ${st.exit_pin_country}`;
+          btn.addEventListener("click", () => discoverRegionServers(st.exit_pin_country));
+          $("vpnExitPinNotice").appendChild(btn);
+        }
+      }
+    }
+    if ($("mobileVpnDot") && $("railVpnDot")) {
+      $("mobileVpnDot").className = $("railVpnDot").className;
     }
     if ($("vpnAdBlockPill")) {
       $("vpnAdBlockPill").textContent = st.adblock_active ? "🥷 AdBlock: On" : "🥷 AdBlock: Off";
@@ -4080,6 +4229,8 @@
     applyLang(state.settings.lang || "fa");
     applyTheme(state.settings.theme || "dark");
     applyAppearance(state.settings.appearance || "liquid_glass");
+    applyUiScale(state.settings.ui_scale || "auto");
+    initResponsiveLayout();
     $("sPort").value = state.settings.port || 8787;
     $("sAutoRefresh").value = state.settings.auto_refresh_mins ?? 15;
     if ($("sLanternSource")) {
@@ -4110,6 +4261,38 @@
     updateTopology();
     updateSubUrls();
     initVpnPanel();
+    loadRegionsStatus();
+
+    if ($("vpnCountryCountsBar")) {
+      $("vpnCountryCountsBar").querySelectorAll("[data-reg-cc]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          $("vpnCountryCountsBar").querySelectorAll("[data-reg-cc]").forEach((x) => x.classList.remove("active"));
+          btn.classList.add("active");
+          selectedDiscoverCc = btn.dataset.regCc || "AE";
+          if ($("vpnDiscoverCountryBtn")) {
+            $("vpnDiscoverCountryBtn").textContent = state.lang === "en"
+              ? `🔍 Discover ${selectedDiscoverCc} Servers`
+              : `🔍 کشف سرورهای ${selectedDiscoverCc}`;
+          }
+          if ($("vpnServerSearch")) {
+            $("vpnServerSearch").value = selectedDiscoverCc;
+            if (vpnState.status?.available_servers) renderVpnServerList(vpnState.status.available_servers);
+          }
+        });
+      });
+    }
+    if ($("vpnDiscoverCountryBtn")) {
+      $("vpnDiscoverCountryBtn").addEventListener("click", () => discoverRegionServers(selectedDiscoverCc));
+    }
+    if ($("vpnDiscoverArabBtn")) {
+      $("vpnDiscoverArabBtn").addEventListener("click", () => discoverRegionServers("REGION:ARAB"));
+    }
+    if ($("mDiscoverRegionBtn")) {
+      $("mDiscoverRegionBtn").addEventListener("click", () => {
+        const raw = ($("exitCountry")?.value || "").trim().split(/[\s,;]+/)[0] || "AE";
+        discoverRegionServers(raw);
+      });
+    }
 
     fetchLantern(false).then(() => {
       if (msRes && msRes.settings && msRes.settings.exit_pin && msRes.settings.exit_pin.lantern_tag && $("exitServer") && !$("exitServer").value) {
@@ -4993,6 +5176,7 @@
         ...state.settings,
         theme: $("sTheme").value,
         appearance: $("sAppearance") ? $("sAppearance").value : (state.appearance || "liquid_glass"),
+        ui_scale: $("sUiScale") ? $("sUiScale").value : "auto",
         lang: $("sLang").value,
         port: parseInt($("sPort").value, 10) || 8787,
         auto_refresh_mins: parseInt($("sAutoRefresh").value, 10) || 0,
@@ -5008,6 +5192,7 @@
       state.settings = res.settings;
       applyTheme(state.settings.theme);
       applyAppearance(state.settings.appearance || "liquid_glass");
+      applyUiScale(state.settings.ui_scale || "auto");
       applyLang(state.settings.lang);
       updateSubUrls();
       toast("Settings Saved ✓");
@@ -5089,7 +5274,7 @@
 
     // Keyboard shortcuts
     document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape") { $("cmdModal").hidden = true; $("nodeModal").hidden = true; if ($("inputModal")) $("inputModal").hidden = true; if ($("resultModal")) $("resultModal").hidden = true; }
+      if (e.key === "Escape") { closeMobileDrawer(); $("cmdModal").hidden = true; $("nodeModal").hidden = true; if ($("inputModal")) $("inputModal").hidden = true; if ($("resultModal")) $("resultModal").hidden = true; }
       if (e.ctrlKey && e.key.toLowerCase() === "k") { e.preventDefault(); openCmdPalette(); }
       if (e.ctrlKey && e.key === "1") { e.preventDefault(); switchTab("vpn"); }
       if (e.ctrlKey && e.key === "2") { e.preventDefault(); switchTab("mixed"); }

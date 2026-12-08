@@ -466,6 +466,14 @@ impl AppStorage {
         Ok(())
     }
 
+    pub fn load_regional_nodes(&self) -> Vec<crate::models::RegionalNode> {
+        self.read_json("regional_nodes.json")
+    }
+
+    pub fn save_regional_nodes(&self, nodes: &[crate::models::RegionalNode]) -> Result<(), String> {
+        self.write_json_atomic("regional_nodes.json", &nodes)
+    }
+
     pub fn load_audit_log(&self) -> Vec<AuditEvent> {
         self.read_json("audit_log.json")
     }

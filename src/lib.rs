@@ -6,6 +6,7 @@ pub mod masque;
 pub mod mixed;
 pub mod models;
 pub mod psiphon_mgr;
+pub mod region_discovery;
 pub mod security;
 pub mod server;
 pub mod storage;

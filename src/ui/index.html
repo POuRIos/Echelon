@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>AetherGlass v1.2.0</title>
+<title>AetherGlass v1.3.0</title>
 <link rel="icon" href="/favicon.ico">
 <link rel="stylesheet" href="/styles.css">
 </head>
@@ -40,17 +40,19 @@
   <div class="lg-lens-rim"></div>
   <div class="lg-lens-spec"></div>
 </div>
-<div class="app-shell">
+<div class="app-shell" id="appShell">
+  <div class="nav-backdrop" id="navBackdrop" hidden aria-hidden="true"></div>
   <!-- Navigation Rail -->
-  <aside class="nav-rail" aria-label="Main navigation">
+  <aside class="nav-rail" id="navRail" aria-label="Main navigation">
     <div class="brand-box">
       <div class="brand-logo ico3d ico3d-brand" aria-hidden="true">
         <img src="/logo.png" alt="AetherGlass" class="brand-logo-img">
       </div>
       <div class="brand-text">
-        <div class="brand-title">AetherGlass <span class="ver-pill">v1.2.0</span></div>
+        <div class="brand-title">AetherGlass <span class="ver-pill">v1.3.0</span></div>
         <div class="brand-sub" data-i18n="appSub">کلاینت VPN و استودیو ضدتحریم</div>
       </div>
+      <button class="icon-btn sidebar-collapse-btn" id="sidebarToggleBtn" type="button" title="Collapse / Expand Sidebar">⇄</button>
     </div>
 
     <nav class="nav-items">
@@ -131,12 +133,26 @@
         <button class="icon-btn" id="appearanceToggleBtn" type="button" title="Liquid Glass / Static">💧</button>
         <button class="icon-btn" id="themeToggleBtn" type="button" title="Cycle Theme (Dark / AMOLED / Light)">◐</button>
         <button class="icon-btn" id="langToggleBtn" type="button" title="Switch Language">EN</button>
+        <button class="icon-btn danger-ico" id="appExitBtn" type="button" data-i18n-title="exitAppTitle" title="بستن کامل برنامه (Exit)"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round"><path d="M12 2.5v9"/><path d="M7.2 5.6a7.5 7.5 0 109.6 0"/></svg></button>
       </div>
     </div>
   </aside>
 
   <!-- Main Workspace -->
   <main class="workspace">
+    <header class="mobile-topbar" id="mobileTopbar">
+      <div class="row" style="gap:8px;min-width:0">
+        <button class="icon-btn" id="mobileMenuBtn" type="button" aria-label="Open Navigation Menu">☰</button>
+        <span class="mobile-brand-lbl">AetherGlass <span class="ver-pill">v1.3.0</span></span>
+        <span class="mobile-tab-lbl muted small" id="mobileTabLbl">VPN</span>
+      </div>
+      <div class="row" style="gap:6px">
+        <span class="dot" id="mobileVpnDot"></span>
+        <button class="icon-btn" id="mobileLangBtn" type="button" title="Switch Language">EN</button>
+        <button class="icon-btn" id="mobileThemeBtn" type="button" title="Cycle Theme">◐</button>
+        <button class="icon-btn danger-ico" id="mobileExitBtn" type="button" title="Exit App"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round"><path d="M12 2.5v9"/><path d="M7.2 5.6a7.5 7.5 0 109.6 0"/></svg></button>
+      </div>
+    </header>
     <!-- TAB 1: BUILT-IN NATIVE VPN CLIENT -->
     <section class="tab-view active" id="tab-vpn">
       <header class="view-head">
@@ -302,6 +318,7 @@
             <button class="chip-btn active" data-vsfilter="all" type="button">All</button>
             <button class="chip-btn" data-vsfilter="MASQUE" type="button">MASQUE</button>
             <button class="chip-btn" data-vsfilter="Lantern" type="button">Lantern</button>
+            <button class="chip-btn" data-vsfilter="Regional" type="button">Regional</button>
             <button class="chip-btn" data-vsfilter="Custom" type="button">Custom</button>
             <button class="chip-btn" data-vsfilter="Psiphon" type="button">Psiphon</button>
           </div>
@@ -311,6 +328,30 @@
             <button class="chip-btn" data-vrfilter="europe" type="button" data-i18n="vpnRegEu">🇪🇺 اروپا</button>
             <button class="chip-btn" data-vrfilter="americas" type="button" data-i18n="vpnRegUs">🇺🇸 آمریکا</button>
             <button class="chip-btn" data-vrfilter="asia_pacific" type="button" data-i18n="vpnRegAsia">🌏 آسیا</button>
+          </div>
+          <div class="region-discover-bar" id="vpnRegionDiscoverBar">
+            <div class="row" style="justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;margin-bottom:6px">
+              <span class="small muted" data-i18n="vpnRegionDiscoverTitle">🛰️ کشف سرورهای واقعی منطقه‌ای (تست زنده + GeoIP):</span>
+              <div class="row" style="gap:6px;flex-wrap:wrap">
+                <button class="btn sm primary" id="vpnDiscoverCountryBtn" type="button" data-i18n="vpnDiscoverCountryBtn">🔍 کشف سرورهای AE</button>
+                <button class="btn sm" id="vpnDiscoverArabBtn" type="button" data-i18n="vpnDiscoverArabBtn">🌴 اسکن کل خلیج‌فارس/خاورمیانه</button>
+              </div>
+            </div>
+            <div class="preset-bar" id="vpnCountryCountsBar">
+              <button class="chip-btn active" type="button" data-reg-cc="AE">🇦🇪 AE <span class="cnt-pill" data-cc-cnt="AE">0</span></button>
+              <button class="chip-btn" type="button" data-reg-cc="QA">🇶🇦 QA <span class="cnt-pill" data-cc-cnt="QA">0</span></button>
+              <button class="chip-btn" type="button" data-reg-cc="OM">🇴🇲 OM <span class="cnt-pill" data-cc-cnt="OM">0</span></button>
+              <button class="chip-btn" type="button" data-reg-cc="SA">🇸🇦 SA <span class="cnt-pill" data-cc-cnt="SA">0</span></button>
+              <button class="chip-btn" type="button" data-reg-cc="BH">🇧🇭 BH <span class="cnt-pill" data-cc-cnt="BH">0</span></button>
+              <button class="chip-btn" type="button" data-reg-cc="TR">🇹🇷 TR <span class="cnt-pill" data-cc-cnt="TR">0</span></button>
+              <button class="chip-btn" type="button" data-reg-cc="DE">🇩🇪 DE <span class="cnt-pill" data-cc-cnt="DE">0</span></button>
+              <button class="chip-btn" type="button" data-reg-cc="NL">🇳🇱 NL <span class="cnt-pill" data-cc-cnt="NL">0</span></button>
+              <button class="chip-btn" type="button" data-reg-cc="GB">🇬🇧 GB <span class="cnt-pill" data-cc-cnt="GB">0</span></button>
+              <button class="chip-btn" type="button" data-reg-cc="US">🇺🇸 US <span class="cnt-pill" data-cc-cnt="US">0</span></button>
+              <button class="chip-btn" type="button" data-reg-cc="SG">🇸🇬 SG <span class="cnt-pill" data-cc-cnt="SG">0</span></button>
+              <button class="chip-btn" type="button" data-reg-cc="JP">🇯🇵 JP <span class="cnt-pill" data-cc-cnt="JP">0</span></button>
+            </div>
+            <div id="vpnDiscoverStatusLbl" class="small muted" style="margin-top:5px" hidden></div>
           </div>
           <div id="vpnQuickAddBox" class="vpn-quick-add" hidden>
             <textarea id="vpnQuickAddInput" class="mono ltr" rows="2" placeholder="vless://... | vmess://... | trojan://... | ss://... | hy2://... | tuic://... | http://... | https://sub-link"></textarea>
@@ -705,7 +746,10 @@
           </div>
           <div class="field">
             <label for="exitCountry" data-i18n="exitCountryLbl">کشور ترجیحی (مثلاً QA, OM, AE, SA, DE, US)</label>
-            <input type="text" id="exitCountry" class="ltr" placeholder="QA, OM, AE, SA, DE, US, REGION:ARAB...">
+            <div class="copy-row">
+              <input type="text" id="exitCountry" class="ltr" placeholder="QA, OM, AE, SA, DE, US, REGION:ARAB...">
+              <button class="btn sm primary" id="mDiscoverRegionBtn" type="button" data-i18n="mDiscoverRegionBtn">🔍 کشف واقعی</button>
+            </div>
           </div>
         </div>
         <div class="preset-bar" id="regionQuickChips" style="margin-top:8px">
@@ -1474,6 +1518,16 @@
               </select>
             </div>
             <div class="field">
+              <label for="sUiScale" data-i18n="uiScaleLbl">مقیاس رابط کاربری (DPI Scale)</label>
+              <select id="sUiScale" class="ltr">
+                <option value="auto" selected>Auto DPI (هوشمند)</option>
+                <option value="90">90% Compact</option>
+                <option value="100">100% Standard</option>
+                <option value="110">110% Comfort</option>
+                <option value="125">125% Large</option>
+              </select>
+            </div>
+            <div class="field">
               <label for="sPort" data-i18n="portLbl">پورت سرور محلی</label>
               <input type="number" id="sPort" class="mono ltr" value="8787" min="1024" max="65535">
             </div>
@@ -1511,7 +1565,7 @@
           </div>
           <div class="col-checks" style="margin-top:14px">
             <label class="chk"><input type="checkbox" id="sLanShare"><span data-i18n="lanShareLbl">اشتراک‌گذاری در شبکه محلی (LAN) برای گوشی (نیازمند ری‌استارت)</span></label>
-            <label class="chk"><input type="checkbox" id="sCloseTray" checked><span data-i18n="closeTrayLbl">بستن پنجره، برنامه را در System Tray نگه دارد</span></label>
+            <label class="chk"><input type="checkbox" id="sCloseTray"><span data-i18n="closeTrayLbl">دکمه × همیشه برنامه را کامل می‌بندد (مخفی‌سازی فقط از منوی Tray)</span></label>
             <label class="chk"><input type="checkbox" id="sAutostart"><span data-i18n="autostartLbl">اجرای خودکار همراه با روشن شدن ویندوز</span></label>
           </div>
           <p class="muted small" id="sDataDir" style="margin-top:12px"></p>

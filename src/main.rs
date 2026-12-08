@@ -5,7 +5,8 @@ use masque_lantern_studio::server::{build_router, AppState};
 use masque_lantern_studio::storage::AppStorage;
 use masque_lantern_studio::sync_util::lock_unpoison;
 use masque_lantern_studio::win_native::{
-    acquire_single_instance, apply_windows_dwm, generate_app_icon_rgba, open_folder_in_explorer,
+    acquire_single_instance, apply_windows_dwm, enable_per_monitor_dpi_v2,
+    generate_app_icon_rgba, get_primary_work_area_logical, open_folder_in_explorer,
     sanitize_geometry,
 };
 use muda::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
@@ -27,6 +28,7 @@ enum UserEvent {
     SetTheme(bool),
     TrayMenu(String),
     TrayClick,
+    QuitApp,
 }
 
 struct CliArgs {
@@ -60,6 +62,7 @@ fn parse_args() -> CliArgs {
 }
 
 fn main() {
+    enable_per_monitor_dpi_v2();
     let cli = parse_args();
     let storage = AppStorage::new();
     let mut initial_settings = storage.load_settings();
@@ -122,6 +125,7 @@ fn main() {
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy_focus = event_loop.create_proxy();
     let proxy_theme = event_loop.create_proxy();
+    let proxy_quit = event_loop.create_proxy();
 
     let focus_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
         let _ = proxy_focus.send_event(UserEvent::FocusWindow);
@@ -131,6 +135,9 @@ fn main() {
     });
 
     let state = AppState::new(Some(focus_cb), Some(theme_cb));
+    state.set_quit_callback(Arc::new(move || {
+        let _ = proxy_quit.send_event(UserEvent::QuitApp);
+    }));
     state
         .runtime_port
         .store(port, std::sync::atomic::Ordering::Relaxed);
@@ -200,10 +207,15 @@ fn main() {
     let tao_icon = TaoIcon::from_rgba(icon_rgba.clone(), icon_w, icon_h).ok();
     let tray_icon_img = TrayIcon::from_rgba(icon_rgba, icon_w, icon_h).ok();
 
+    let (work_w, work_h) = get_primary_work_area_logical();
+    let init_w = ((work_w as f64) * 0.90).clamp(640.0, 1260.0);
+    let init_h = ((work_h as f64) * 0.88).clamp(480.0, 820.0);
+    let app_title = concat!("AetherGlass v", env!("CARGO_PKG_VERSION"));
+
     let mut wb = WindowBuilder::new()
-        .with_title("AetherGlass v1.0.0")
-        .with_inner_size(LogicalSize::new(1240.0, 820.0))
-        .with_min_inner_size(LogicalSize::new(840.0, 580.0))
+        .with_title(app_title)
+        .with_inner_size(LogicalSize::new(init_w, init_h))
+        .with_min_inner_size(LogicalSize::new(420.0, 380.0))
         .with_visible(!cli.minimized && !initial_settings.start_minimized);
 
     if let Some(ic) = tao_icon {
@@ -233,15 +245,17 @@ fn main() {
 
     // Native Windows System Tray
     let tray_menu = Menu::new();
-    let item_open = MenuItem::with_id("open", "Open AetherGlass v1.0.0", true, None);
+    let item_open = MenuItem::with_id("open", concat!("Open AetherGlass v", env!("CARGO_PKG_VERSION")), true, None);
+    let item_minimize_tray = MenuItem::with_id("minimize_tray", "Hide to System Tray", true, None);
     let item_disconnect_vpn = MenuItem::with_id("disconnect_vpn", "Disconnect Built-In VPN", true, None);
     let item_refresh = MenuItem::with_id("refresh_lantern", "Refresh Lantern Servers Now", true, None);
     let item_copy_clash = MenuItem::with_id("copy_clash", "Copy Mixed Clash Sub URL", true, None);
     let item_copy_sb = MenuItem::with_id("copy_singbox", "Copy Mixed sing-box Sub URL", true, None);
     let item_copy_links = MenuItem::with_id("copy_links", "Copy Mixed Links Sub URL", true, None);
     let item_data_dir = MenuItem::with_id("data_dir", "Open Data Folder", true, None);
-    let item_quit = MenuItem::with_id("quit", "Quit", true, None);
+    let item_quit = MenuItem::with_id("quit", "Quit Completely", true, None);
     let _ = tray_menu.append(&item_open);
+    let _ = tray_menu.append(&item_minimize_tray);
     let _ = tray_menu.append(&item_disconnect_vpn);
     let _ = tray_menu.append(&item_refresh);
     let _ = tray_menu.append(&PredefinedMenuItem::separator());
@@ -252,10 +266,10 @@ fn main() {
     let _ = tray_menu.append(&item_data_dir);
     let _ = tray_menu.append(&item_quit);
 
-    let _tray = tray_icon_img.and_then(|icon| {
+    let mut tray_slot = tray_icon_img.and_then(|icon| {
         TrayIconBuilder::new()
             .with_menu(Box::new(tray_menu))
-            .with_tooltip("AetherGlass v1.0.0")
+            .with_tooltip(app_title)
             .with_icon(icon)
             .build()
             .ok()
@@ -297,6 +311,9 @@ fn main() {
                     window.set_minimized(false);
                     window.set_focus();
                 }
+                "minimize_tray" => {
+                    window.set_visible(false);
+                }
                 "disconnect_vpn" => {
                     state.vpn.disconnect_sync();
                 }
@@ -335,37 +352,47 @@ fn main() {
                     let _ = open_folder_in_explorer(state.storage.data_dir());
                 }
                 "quit" => {
-                    state.vpn.disconnect_sync();
-                    save_window_geometry(&window, &state);
-                    state.flush_dirty_identities();
-                    state.storage.remove_runtime_port();
-                    if let Some(tx) = shutdown_tx.take() {
-                        let _ = tx.send(());
-                    }
+                    perform_clean_shutdown(&window, &state, &mut tray_slot, &mut shutdown_tx);
                     *control_flow = ControlFlow::Exit;
                 }
                 _ => {}
             },
+            Event::UserEvent(UserEvent::QuitApp) => {
+                perform_clean_shutdown(&window, &state, &mut tray_slot, &mut shutdown_tx);
+                *control_flow = ControlFlow::Exit;
+            }
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
-                let close_to_tray = lock_unpoison(&state.settings).close_to_tray;
-                save_window_geometry(&window, &state);
-                state.flush_dirty_identities();
-                if close_to_tray {
-                    window.set_visible(false);
-                } else {
-                    state.storage.remove_runtime_port();
-                    if let Some(tx) = shutdown_tx.take() {
-                        let _ = tx.send(());
-                    }
-                    *control_flow = ControlFlow::Exit;
-                }
+                perform_clean_shutdown(&window, &state, &mut tray_slot, &mut shutdown_tx);
+                *control_flow = ControlFlow::Exit;
+            }
+            Event::LoopDestroyed => {
+                std::process::exit(0);
             }
             _ => {}
         }
     });
+}
+
+fn perform_clean_shutdown(
+    window: &tao::window::Window,
+    state: &Arc<AppState>,
+    tray_slot: &mut Option<tray_icon::TrayIcon>,
+    shutdown_tx: &mut Option<tokio::sync::oneshot::Sender<()>>,
+) {
+    state.vpn.disconnect_sync();
+    state.psiphon.stop_sync();
+    save_window_geometry(window, state);
+    state.flush_dirty_identities();
+    state.storage.remove_runtime_port();
+    window.set_visible(false);
+    tray_slot.take();
+    if let Some(tx) = shutdown_tx.take() {
+        let _ = tx.send(());
+    }
+    std::process::exit(0);
 }
 
 fn save_window_geometry(window: &tao::window::Window, state: &Arc<AppState>) {
