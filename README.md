@@ -1,4 +1,4 @@
-# AetherGlass v1.0.0
+# AetherGlass v1.1.0
 
 <p align="center">
   <img src="assets/logo.png" alt="AetherGlass Logo" width="140" />
@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-1.0.0-blue.svg" alt="Version 1.0.0" />
+  <img src="https://img.shields.io/badge/Version-1.1.0-blue.svg" alt="Version 1.1.0" />
   <img src="https://img.shields.io/badge/Platform-Windows%2011%20%2F%2010%20x64-0078D6.svg" alt="Windows x64" />
   <img src="https://img.shields.io/badge/Built%20With-Rust%20%2B%20WebView2-orange.svg" alt="Rust + WebView2" />
   <img src="https://img.shields.io/badge/UI-Liquid%20Glass%203.0-22d3ee.svg" alt="Liquid Glass 3.0" />
@@ -21,11 +21,12 @@
 
 **AetherGlass** is a native Windows desktop VPN and anti-censorship engineering suite (Rust + Axum + Wry/WebView2) built for maximum security, self-healing connectivity, and world-class macOS 26 Tahoe Liquid Glass 3.0 aesthetics:
 
-1. **Built-In Native VPN Cockpit (`#tab-vpn`)** — Connect directly inside AetherGlass across **MASQUE**, **Lantern**, **VLESS**, **VMess**, **Trojan**, **Shadowsocks**, **Hysteria2**, **TUIC**, and **Psiphon**:
-   - **Auto-Best & Auto-Fallback Groups** (`url-test` + `fallback`) + **Post-Connect 204 Verification** & **Self-Healing Watchdog** (automatic failover after 3 consecutive probe failures).
+1. **Built-In Native VPN Cockpit (`#tab-vpn`)** — Connect directly inside AetherGlass across **MASQUE**, **Lantern** (persistent multi-country cache), **VLESS**, **VMess**, **Trojan**, **Shadowsocks**, **Hysteria / Hysteria2**, **TUIC**, **WireGuard**, **SOCKS5**, **HTTP/HTTPS**, and **Psiphon**:
+   - **Auto-Best & Auto-Fallback Groups** (`url-test` + `fallback`, `GLOBAL -> PROXY` synchronized) + **Post-Connect 204 Verification** & **Self-Healing Watchdog**.
+   - **Unified Regional Discovery & Exit-Pin Sync** — Automatic country/region tagging (`🇦🇪 Arab Gulf/MENA`, `🇪🇺 Europe`, `🇺🇸 Americas`, `🌏 Asia-Pacific`) across English, Persian, ISO codes, and city names, plus live Pinned-Exit, Stealth AdBlock (`REJECT-DROP`), and protocol-safe SNI Spoof integration.
    - **System Proxy Mode** with crash-resilient `proxy_guard.json` snapshot & automatic orphan recovery on startup.
-   - **Full-System TUN Mode** (`wintun.dll`, `strict-route: true`, encrypted DoH/DoT DNS, `sniffer` enabled, one-click UAC elevation).
-   - **Chain VPN (Double-Hop)** (`Hop 1 Entry -> Hop 2 Exit` via `dialer-proxy`), live throughput sparkline graph, real `generate_204` ping, health grade (`A+`–`Degraded`), and `Ping All` server benchmark.
+   - **Full-System TUN Mode** (`wintun.dll`, `strict-route: true`, encrypted DoH/DoT DNS with dynamic port + `fake-ip-filter`, `sniffer` enabled, one-click UAC elevation).
+   - **Chain VPN (Double-Hop)** (`Hop 1 Entry -> Hop 2 Exit` via `dialer-proxy` with strict same-server & loopback-exit guards), live throughput sparkline graph, real `generate_204` ping, health grade (`A+`–`Degraded`), Quick-Add drawer, and protocol-aware `Ping All` benchmark.
 2. **Multi-Stage Clean IP Discovery Engine** — Stratified sampling across 10 Cloudflare MASQUE/Anycast `/24` ranges (`162.159.*` & `188.114.*`) + IPv6:
    - **Stage 1 (32 concurrent workers):** Real TLS `ServerHello` (H2) or RFC 9000 QUIC (H3) handshake filter — eliminates TCP-only DPI false positives.
    - **Stage 2 (Top 24 survivors):** 4-sample stability, jitter, and packet-loss scoring (`0–100`, Grades `S`/`A+`/`A`/`B`/`C`/`F`).

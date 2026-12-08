@@ -397,6 +397,22 @@ impl AppStorage {
         self.write_json_atomic("custom_nodes.json", &nodes)
     }
 
+    pub fn load_lantern_cache(&self) -> Option<crate::models::LanternPayload> {
+        let p: crate::models::LanternPayload = self.read_json("lantern_cache.json");
+        if p.entries.is_empty() {
+            None
+        } else {
+            Some(p)
+        }
+    }
+
+    pub fn save_lantern_cache(&self, payload: &crate::models::LanternPayload) -> Result<(), String> {
+        if payload.entries.is_empty() {
+            return Ok(());
+        }
+        self.write_json_atomic("lantern_cache.json", payload)
+    }
+
     pub fn load_audit_log(&self) -> Vec<AuditEvent> {
         self.read_json("audit_log.json")
     }

@@ -48,6 +48,7 @@ fn test_champ_vpn_security_secret_doh_sniffer_and_auto_groups() {
         mixed_port: 17899,
         allow_lan: false,
         auto_failover: true,
+        exit_pin_country: None,
     };
     let built = build_vpn_clash_config(
         Some(&key),
@@ -142,7 +143,7 @@ async fn test_champ_anti_csrf_origin_and_security_headers() {
     let body = axum::body::to_bytes(r_ok.into_body(), usize::MAX).await.unwrap();
     let j: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(j["app"], "AetherGlass");
-    assert_eq!(j["version"], "1.0.0");
+    assert_eq!(j["version"], env!("CARGO_PKG_VERSION"));
 
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -220,7 +221,7 @@ fn test_champ_ui_aetherglass_menus_and_optics() {
     let css = include_str!("../src/ui/styles.css");
     let js = include_str!("../src/ui/app.js");
 
-    assert!(html.contains("<title>AetherGlass v1.0.0</title>"));
+    assert!(html.contains("<title>AetherGlass v1.1.0</title>"));
     assert!(html.contains("id=\"mixedSubNav\""));
     assert!(html.contains("id=\"latencySubNav\""));
     assert!(html.contains("id=\"vpnTrafficCanvas\""));

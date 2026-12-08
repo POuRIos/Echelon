@@ -108,10 +108,14 @@ impl AppState {
         let identities = storage.load_identities();
         let mixed_settings = storage.load_mixed_settings();
         let initial_port = settings.port;
+        let lantern_client = LanternClient::new();
+        if let Some(cached) = storage.load_lantern_cache() {
+            lantern_client.seed_cache(cached);
+        }
         Arc::new(Self {
             storage,
             masque_client: MasqueClient::new(),
-            lantern_client: LanternClient::new(),
+            lantern_client,
             settings: Mutex::new(settings),
             vault: Mutex::new(vault),
             custom_nodes: Mutex::new(custom_nodes),
@@ -364,6 +368,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/vpn/elevate", post(post_vpn_elevate))
         .route("/api/vpn/logs", get(get_vpn_logs))
         .route("/api/vpn/ping-all", post(post_vpn_ping_all))
+        .route("/api/vpn/sync", post(post_vpn_sync))
         .route("/api/core/verify", post(post_core_verify))
         .route("/api/core/live-test", post(post_core_live_test))
         .route("/api/custom", get(get_custom).post(post_custom))
@@ -1217,6 +1222,8 @@ async fn get_lantern_fetch(
         .await
     {
         Ok(payload) => {
+            let merged = state.lantern_client.cached_all_merged();
+            let _ = state.storage.save_lantern_cache(&merged);
             state.storage.append_audit(
                 "info",
                 "lantern_fetch",
@@ -1317,7 +1324,7 @@ async fn post_mixed_generate(
                 false,
             )
             .await
-            .unwrap_or_else(|_| state.lantern_client.cached_default().unwrap_or_default())
+            .unwrap_or_else(|_| state.lantern_client.cached_all_merged())
     } else {
         LanternPayload::default()
     };
@@ -2202,7 +2209,7 @@ async fn get_exit_candidates(
         .lantern_client
         .fetch(None, None, false)
         .await
-        .unwrap_or_else(|_| state.lantern_client.cached_default().unwrap_or_default());
+        .unwrap_or_else(|_| state.lantern_client.cached_all_merged());
 
     let mut probe_map = std::collections::HashMap::new();
     if q.probe.as_deref() == Some("1") && !payload.entries.is_empty() {
@@ -2487,7 +2494,7 @@ async fn post_mixed_export_bundle(
             .lantern_client
             .fetch(ms.lantern_country.as_deref(), ms.lantern_city.as_deref(), false)
             .await
-            .unwrap_or_else(|_| state.lantern_client.cached_default().unwrap_or_default())
+            .unwrap_or_else(|_| state.lantern_client.cached_all_merged())
     } else {
         LanternPayload::default()
     };
@@ -2747,7 +2754,7 @@ async fn get_download_mixed(
             .lantern_client
             .fetch(ms.lantern_country.as_deref(), ms.lantern_city.as_deref(), false)
             .await
-            .unwrap_or_else(|_| state.lantern_client.cached_default().unwrap_or_default())
+            .unwrap_or_else(|_| state.lantern_client.cached_all_merged())
     } else {
         LanternPayload::default()
     };
@@ -2837,7 +2844,7 @@ async fn post_identities(
             .lantern_client
             .fetch(ms.lantern_country.as_deref(), ms.lantern_city.as_deref(), false)
             .await
-            .unwrap_or_else(|_| state.lantern_client.cached_default().unwrap_or_default())
+            .unwrap_or_else(|_| state.lantern_client.cached_all_merged())
     } else {
         LanternPayload::default()
     };
@@ -2976,7 +2983,7 @@ async fn post_identity_compile(
             .lantern_client
             .fetch(ms.lantern_country.as_deref(), ms.lantern_city.as_deref(), false)
             .await
-            .unwrap_or_else(|_| state.lantern_client.cached_default().unwrap_or_default())
+            .unwrap_or_else(|_| state.lantern_client.cached_all_merged())
     } else {
         LanternPayload::default()
     };
@@ -3174,7 +3181,7 @@ async fn serve_user_identity_sub(
                 force_refresh,
             )
             .await
-            .unwrap_or_else(|_| state.lantern_client.cached_default().unwrap_or_default())
+            .unwrap_or_else(|_| state.lantern_client.cached_all_merged())
     } else {
         LanternPayload::default()
     };
@@ -3433,7 +3440,7 @@ async fn post_sub_verify(
             .lantern_client
             .fetch(ms.lantern_country.as_deref(), ms.lantern_city.as_deref(), false)
             .await
-            .unwrap_or_else(|_| state.lantern_client.cached_default().unwrap_or_default())
+            .unwrap_or_else(|_| state.lantern_client.cached_all_merged())
     } else {
         LanternPayload::default()
     };
@@ -3677,7 +3684,18 @@ async fn get_vpn_status(State(state): State<Arc<AppState>>) -> Json<Value> {
     let mut st = state.vpn.status();
     if st.available_servers.is_empty() || st.state == "disconnected" {
         let key = state.active_key();
-        let lantern = state.lantern_client.cached_default().unwrap_or_default();
+        let mut lantern = state.lantern_client.cached_all_merged();
+        if lantern.entries.is_empty() && st.state == "disconnected" {
+            if let Ok(Ok(fetched)) = tokio::time::timeout(
+                std::time::Duration::from_secs(4),
+                state.lantern_client.fetch(None, None, false),
+            )
+            .await
+            {
+                let _ = state.storage.save_lantern_cache(&fetched);
+                lantern = state.lantern_client.cached_all_merged();
+            }
+        }
         let custom = lock_unpoison(&state.custom_nodes).clone();
         let mixed = lock_unpoison(&state.last_mixed_settings).clone();
         if let Ok(built) = build_vpn_clash_config(
@@ -3692,6 +3710,13 @@ async fn get_vpn_status(State(state): State<Arc<AppState>>) -> Json<Value> {
             19090,
         ) {
             st.available_servers = built.servers;
+            st.exit_pin_active = built.exit_pin_active;
+            st.exit_pin_country = built.exit_pin_country;
+            st.exit_pin_target = built.exit_pin_target;
+            st.exit_pin_status = built.exit_pin_status;
+            st.exit_pin_notice = built.exit_pin_notice;
+            st.adblock_active = built.adblock_active;
+            st.sni_spoof_active = built.sni_spoof_active;
         }
     }
     Json(json!({ "ok": true, "status": st }))
@@ -3703,7 +3728,18 @@ async fn post_vpn_connect(
 ) -> (StatusCode, Json<Value>) {
     let custom_core_dir = lock_unpoison(&state.settings).core_bin_dir.clone();
     let key = state.active_key();
-    let lantern = state.lantern_client.cached_default().unwrap_or_default();
+    let mut lantern = state.lantern_client.cached_all_merged();
+    if lantern.entries.is_empty() {
+        if let Ok(Ok(fetched)) = tokio::time::timeout(
+            std::time::Duration::from_secs(4),
+            state.lantern_client.fetch(None, None, false),
+        )
+        .await
+        {
+            let _ = state.storage.save_lantern_cache(&fetched);
+            lantern = state.lantern_client.cached_all_merged();
+        }
+    }
     let custom = lock_unpoison(&state.custom_nodes).clone();
     let mixed = lock_unpoison(&state.last_mixed_settings).clone();
 
@@ -3801,7 +3837,7 @@ async fn post_vpn_ping_all(State(state): State<Arc<AppState>>) -> Json<Value> {
         st.available_servers
     } else {
         let key = state.active_key();
-        let lantern = state.lantern_client.cached_default().unwrap_or_default();
+        let lantern = state.lantern_client.cached_all_merged();
         let custom = lock_unpoison(&state.custom_nodes).clone();
         let mixed = lock_unpoison(&state.last_mixed_settings).clone();
         build_vpn_clash_config(
@@ -3820,4 +3856,69 @@ async fn post_vpn_ping_all(State(state): State<Arc<AppState>>) -> Json<Value> {
     };
     let results = state.vpn.ping_all_servers(candidates).await;
     Json(json!({ "ok": true, "results": results }))
+}
+
+#[derive(Deserialize, Default)]
+struct VpnSyncBody {
+    #[serde(default)]
+    refresh_lantern: bool,
+}
+
+async fn post_vpn_sync(
+    State(state): State<Arc<AppState>>,
+    body: Option<Json<VpnSyncBody>>,
+) -> Json<Value> {
+    let refresh = body.map(|b| b.refresh_lantern).unwrap_or(false);
+    let mut lantern = state.lantern_client.cached_all_merged();
+    if refresh || lantern.entries.is_empty() {
+        if let Ok(Ok(fetched)) = tokio::time::timeout(
+            std::time::Duration::from_secs(6),
+            state.lantern_client.fetch(None, None, refresh),
+        )
+        .await
+        {
+            let _ = state.storage.save_lantern_cache(&fetched);
+            lantern = state.lantern_client.cached_all_merged();
+        }
+    }
+    let key = state.active_key();
+    let custom = lock_unpoison(&state.custom_nodes).clone();
+    let mixed = lock_unpoison(&state.last_mixed_settings).clone();
+    let mut st = state.vpn.status();
+    if let Ok(built) = build_vpn_clash_config(
+        key.as_ref(),
+        &lantern,
+        &custom,
+        &mixed,
+        &VpnConnectRequest::default(),
+        &st.mode,
+        &st.routing_mode,
+        st.mixed_port,
+        19090,
+    ) {
+        st.available_servers = built.servers;
+        st.exit_pin_active = built.exit_pin_active;
+        st.exit_pin_country = built.exit_pin_country;
+        st.exit_pin_target = built.exit_pin_target;
+        st.exit_pin_status = built.exit_pin_status;
+        st.exit_pin_notice = built.exit_pin_notice;
+        st.adblock_active = built.adblock_active;
+        st.sni_spoof_active = built.sni_spoof_active;
+    }
+    let total = st.available_servers.len();
+    let masque_cnt = st.available_servers.iter().filter(|s| s.group == "MASQUE").count();
+    let lantern_cnt = st.available_servers.iter().filter(|s| s.group == "Lantern").count();
+    let custom_cnt = st.available_servers.iter().filter(|s| s.group == "Custom").count();
+    let psiphon_cnt = st.available_servers.iter().filter(|s| s.group == "Psiphon").count();
+    Json(json!({
+        "ok": true,
+        "status": st,
+        "counts": {
+            "total": total,
+            "masque": masque_cnt,
+            "lantern": lantern_cnt,
+            "custom": custom_cnt,
+            "psiphon": psiphon_cnt,
+        }
+    }))
 }

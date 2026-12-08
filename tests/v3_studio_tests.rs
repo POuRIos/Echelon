@@ -330,7 +330,7 @@ async fn test_v3_profiles_and_sub_token_http() {
     assert_eq!(resp_h.status(), 200);
     let body_h = axum::body::to_bytes(resp_h.into_body(), usize::MAX).await.unwrap();
     let jh: Value = serde_json::from_slice(&body_h).unwrap();
-    assert_eq!(jh["version"], "1.0.0");
+    assert_eq!(jh["version"], env!("CARGO_PKG_VERSION"));
 
     // 2. Create a profile & fetch /sub?profile=WorkAG
     let prof_req = json!({

@@ -122,6 +122,71 @@ impl LanternClient {
             .map(|(p, _)| p.clone())
     }
 
+    pub fn seed_cache(&self, payload: LanternPayload) {
+        if payload.entries.is_empty() {
+            return;
+        }
+        let mut cache = write_unpoison(&self.cache);
+        cache
+            .entry("default".to_string())
+            .or_insert_with(|| (payload, Instant::now()));
+    }
+
+    pub fn cached_all_merged(&self) -> LanternPayload {
+        let cache = read_unpoison(&self.cache);
+        if cache.is_empty() {
+            return LanternPayload::default();
+        }
+        let mut base = cache
+            .get("default")
+            .map(|(p, _)| p.clone())
+            .unwrap_or_else(|| cache.values().next().map(|(p, _)| p.clone()).unwrap_or_default());
+
+        let mut merged_entries: Vec<LanternEntry> = Vec::new();
+        let mut idx_by_key: HashMap<(String, String, String), usize> = HashMap::new();
+
+        // Keep default first, then merge any regional/city cached payloads
+        let mut ordered: Vec<&LanternPayload> = Vec::new();
+        if let Some((def, _)) = cache.get("default") {
+            ordered.push(def);
+        }
+        for (k, (p, _)) in cache.iter() {
+            if k != "default" {
+                ordered.push(p);
+            }
+        }
+
+        for payload in ordered {
+            for e in &payload.entries {
+                let key = (
+                    e.host.trim().to_string(),
+                    e.port.trim().to_string(),
+                    e.protocol.trim().to_ascii_lowercase(),
+                );
+                if let Some(&pos) = idx_by_key.get(&key) {
+                    let cur = &merged_entries[pos];
+                    let replace = (cur.raw_outbound.is_none() && e.raw_outbound.is_some())
+                        || (cur.country_code.trim().is_empty() && !e.country_code.trim().is_empty());
+                    if replace {
+                        merged_entries[pos] = e.clone();
+                    }
+                } else {
+                    idx_by_key.insert(key, merged_entries.len());
+                    merged_entries.push(e.clone());
+                }
+            }
+        }
+
+        base.ok = !merged_entries.is_empty();
+        base.links = merged_entries
+            .iter()
+            .filter(|e| !e.protocol.eq_ignore_ascii_case("samizdat") && !e.link.trim().is_empty())
+            .map(|e| e.link.clone())
+            .collect();
+        base.entries = merged_entries;
+        base
+    }
+
     pub async fn fetch(
         &self,
         country: Option<&str>,
@@ -1055,6 +1120,50 @@ pub fn parse_custom_link(raw_link: &str) -> Result<CustomNode, String> {
         });
     }
 
+    if proto == "http" || proto == "https" {
+        let (user_opt, hp) = match authority_part.rsplit_once('@') {
+            Some((u, h)) => (Some(u), h),
+            None => (None, authority_part),
+        };
+        let (host, port, _) = split_host_port_hop(hp)?;
+        let is_tls = proto == "https";
+        let name = if frag.trim().is_empty() {
+            format!("{} · {}:{}", if is_tls { "HTTPS" } else { "HTTP" }, host, port)
+        } else {
+            frag.trim().to_string()
+        };
+        let mut ob = serde_json::Map::new();
+        ob.insert("type".into(), json!("http"));
+        ob.insert("tag".into(), json!(name));
+        ob.insert("server".into(), json!(host));
+        ob.insert("server_port".into(), json!(port));
+        if let Some(ui) = user_opt {
+            let (u, p) = ui.split_once(':').unwrap_or((ui, ""));
+            let u_dec = urlencoding::decode(u).unwrap_or_else(|_| u.into()).into_owned();
+            let p_dec = urlencoding::decode(p).unwrap_or_else(|_| p.into()).into_owned();
+            if !u_dec.is_empty() {
+                ob.insert("username".into(), json!(u_dec));
+            }
+            if !p_dec.is_empty() {
+                ob.insert("password".into(), json!(p_dec));
+            }
+        }
+        if is_tls {
+            ob.insert("tls".into(), json!({ "enabled": true, "server_name": host }));
+        }
+        return Ok(CustomNode {
+            id: Uuid::new_v4().to_string(),
+            name,
+            protocol: proto,
+            link: link.to_string(),
+            host,
+            port,
+            parsed_outbound: Some(Value::Object(ob)),
+            added_at: Utc::now().to_rfc3339(),
+            enabled: true,
+        });
+    }
+
     let legacy_ss_decoded;
     let effective_authority = if proto == "ss" && !authority_part.contains('@') {
         if let Ok(decoded) = decode_b64_flexible(authority_part) {
@@ -1709,6 +1818,25 @@ pub fn parse_clash_yaml_proxies(yaml_text: &str) -> Result<Vec<CustomNode>, Stri
                 }
                 if let Some(pw) = p.get("password").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
                     m.insert("password".into(), json!(pw));
+                }
+                Some(Value::Object(m))
+            }
+            "http" => {
+                let mut m = serde_json::Map::new();
+                m.insert("type".into(), json!("http"));
+                m.insert("tag".into(), json!(name));
+                m.insert("server".into(), json!(server));
+                m.insert("server_port".into(), json!(port_u16));
+                if let Some(u) = p.get("username").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                    m.insert("username".into(), json!(u));
+                }
+                if let Some(pw) = p.get("password").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                    m.insert("password".into(), json!(pw));
+                }
+                if p.get("tls").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    let sni = p.get("sni").or_else(|| p.get("servername")).and_then(|v| v.as_str()).unwrap_or(server);
+                    let insec = p.get("skip-cert-verify").and_then(|v| v.as_bool()).unwrap_or(false);
+                    m.insert("tls".into(), json!({ "enabled": true, "server_name": sni, "insecure": insec }));
                 }
                 Some(Value::Object(m))
             }

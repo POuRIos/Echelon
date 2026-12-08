@@ -302,6 +302,16 @@
       vpnChainHint: "ترافیک ابتدا از سرور ورود عبور کرده و سپس از داخل تونل به سرور خروج منتقل می‌شود.",
       vpnLogsTitle: "لاگ زنده هسته VPN",
       vpnMiniIdle: "VPN قطع است",
+      vpnSyncBtn: "↻ همگام‌سازی",
+      vpnQuickAddBtn: "+ افزودن سرور",
+      vpnRegAll: "🌍 همه مناطق",
+      vpnRegArab: "🌴 عربی/خاورمیانه",
+      vpnRegEu: "🇪🇺 اروپا",
+      vpnRegUs: "🇺🇸 آمریکا",
+      vpnRegAsia: "🌏 آسیا",
+      cancelBtn: "انصراف",
+      vpnQuickAddSubmit: "افزودن و همگام‌سازی",
+      vpnChainApplyBtn: "🔄 اعمال زنجیره و اتصال مجدد",
       subMixOverview: "نمای کلی و اشتراک‌گذاری",
       subMixSni: "SNI Spoofing و ضد-DPI",
       subMixExit: "IP خروجی و ادبلاکر",
@@ -523,6 +533,16 @@
       vpnChainHint: "Traffic enters through Hop 1 (e.g. MASQUE/Cloudflare) and exits cleanly inside the tunnel via Hop 2.",
       vpnLogsTitle: "Live VPN Core Logs",
       vpnMiniIdle: "VPN Disconnected",
+      vpnSyncBtn: "↻ Sync Pool",
+      vpnQuickAddBtn: "+ Add Server",
+      vpnRegAll: "🌍 All Regions",
+      vpnRegArab: "🌴 Arab Gulf/MENA",
+      vpnRegEu: "🇪🇺 Europe",
+      vpnRegUs: "🇺🇸 Americas",
+      vpnRegAsia: "🌏 Asia-Pacific",
+      cancelBtn: "Cancel",
+      vpnQuickAddSubmit: "Add & Sync",
+      vpnChainApplyBtn: "🔄 Apply Chain & Reconnect",
       subMixOverview: "Overview & Share",
       subMixSni: "SNI Spoofing & Anti-DPI",
       subMixExit: "Exit Pin & AdBlocker",
@@ -1144,6 +1164,7 @@
     document.querySelectorAll(".nav-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
     document.querySelectorAll(".tab-view").forEach((v) => v.classList.toggle("active", v.id === "tab-" + tab));
     if (tab === "settings") loadDiagnostics();
+    if (tab === "vpn") refreshVpnStatus();
   }
 
   async function renderQrSvg(text, boxEl) {
@@ -1761,6 +1782,7 @@
       $("mixByteInfo").textContent = `${res.output.validation.byte_len.toLocaleString()} bytes · ${res.output.validation.node_count} nodes`;
       if ($("mixWinTitle")) $("mixWinTitle").textContent = `masque-lantern-mixed.${res.output.ext || "txt"}`;
       if (res.compatibility) renderCompatibilityStrip(res.compatibility);
+      refreshVpnStatus();
       if ($("mixLinksCountBadge")) $("mixLinksCountBadge").textContent = String(state.mixLinks.length);
       if ($("mixServerLinksCard")) $("mixServerLinksCard").hidden = state.mixLinks.length === 0;
       renderServerLinksBox($("mixServerLinksList"), state.mixLinks);
@@ -1862,6 +1884,7 @@
             <span class="proto-tag">${esc(e.protocol)}</span>
             ${udpBadge}
             ${gBadge}
+            <button class="btn sm primary" data-lvpn="${i}" type="button" title="Connect in VPN">⚡ VPN</button>
             <button class="btn sm" data-lpin="${i}" type="button" title="Pin as Google/Antigravity Exit">📌</button>
             <button class="btn sm" data-lqr="${i}" type="button" title="QR / Deep Link">📱</button>
             <button class="btn sm" data-lcopy="${i}" type="button">${esc(t("copy"))}</button>
@@ -1874,6 +1897,14 @@
       cb.addEventListener("change", () => {
         if (cb.checked) state.selectedLanternTags.add(cb.dataset.ltag);
         else state.selectedLanternTags.delete(cb.dataset.ltag);
+      });
+    });
+    $("lCards").querySelectorAll("[data-lvpn]").forEach((b) => {
+      b.addEventListener("click", () => {
+        const entry = entries[+b.dataset.lvpn];
+        if (!entry) return;
+        const cleanLbl = stripAtHandle(entry.name || entry.tag);
+        connectServerInVpn(`Lantern | ${cleanLbl}`);
       });
     });
     $("lCards").querySelectorAll("[data-lpin]").forEach((b) => {
@@ -1931,6 +1962,7 @@
       $("kpiLanternVal").textContent = `${(data.entries || []).length} (${data.country || "IR"})`;
       renderLanternCards();
       populateExitSelect();
+      refreshVpnStatus();
       setStatus("ok", t("ready"));
     } catch (e) {
       $("lErrorBox").innerHTML = `<div class="card" style="border-color:var(--err);color:#fca5a5">${esc(e.message)}</div>`;
@@ -1972,13 +2004,26 @@
         if (r.http_status) statsParts.push(`HTTP ${r.http_status}`);
         if (r.probe_method) statsParts.push(r.probe_method);
         const statsText = statsParts.length ? ` · ${statsParts.join(" · ")}` : "";
+        const scanVpnBtn = r.ok && r.source === "masque-scan"
+          ? `<button class="btn sm primary" data-scan-vpn-ip="${esc(r.host)}" data-scan-vpn-port="${esc(r.port)}" type="button">⚡ VPN</button>`
+          : "";
         return `<div class="lat-row">
           <div><span class="grade-badge ${gCls}">${esc(grade)}</span> <strong>${esc(stripAtHandle(r.name))}</strong> <span class="muted small mono">(${esc(r.source)} · ${esc(tr)} · ${esc(r.protocol)} · ${esc(r.host)}:${esc(r.port)}${esc(statsText)})</span></div>
           ${barHtml}
-          <span class="lat-ms ${cls}">${esc(lbl)}</span>
+          <div class="row" style="gap:6px">${scanVpnBtn}<span class="lat-ms ${cls}">${esc(lbl)}</span></div>
         </div>`;
       })
       .join("");
+    $("latencyResults").querySelectorAll("[data-scan-vpn-ip]").forEach((b) => {
+      b.addEventListener("click", async () => {
+        const ip = b.dataset.scanVpnIp;
+        const port = String(b.dataset.scanVpnPort || "443");
+        state.pinnedEndpoints = [{ server: ip, port, prefix: "Pinned Clean", latency_ms: null }];
+        renderPinnedStatus();
+        await generateMixed(false);
+        await connectServerInVpn(ip);
+      });
+    });
     if ($("exportLatCsvBtn")) {
       $("exportLatCsvBtn").hidden = rows.length === 0;
     }
@@ -2132,6 +2177,7 @@
           badge.className = "badge";
         }
         generateMixed(false);
+        refreshVpnStatus();
       } else if (badge) {
         badge.textContent = (res.binaries && res.binaries.length) ? `Binary Found (${res.binaries[0].kind})` : "Not Running";
         badge.className = "badge warn";
@@ -2709,7 +2755,10 @@
           <input type="checkbox" class="c-toggle" data-cid="${esc(n.id)}" ${n.enabled !== false ? "checked" : ""}>
           <div><strong>${esc(n.name)}</strong> <span class="muted small mono">${esc(n.protocol)} · ${esc(n.host)}:${esc(n.port)}</span></div>
         </div>
-        <button class="btn sm" data-del-custom="${esc(n.id)}" type="button">✕</button>
+        <div class="row" style="gap:6px">
+          <button class="btn sm primary" data-cvpn="${esc(n.name)}" type="button" title="Connect in VPN">⚡ VPN</button>
+          <button class="btn sm" data-del-custom="${esc(n.id)}" type="button">✕</button>
+        </div>
       </div>`)
       .join("");
     $("customNodesList").querySelectorAll(".c-toggle").forEach((cb) => {
@@ -2718,12 +2767,16 @@
         await loadCustomNodes();
       });
     });
+    $("customNodesList").querySelectorAll("[data-cvpn]").forEach((b) => {
+      b.addEventListener("click", () => connectServerInVpn(`Custom | ${b.dataset.cvpn}`));
+    });
     $("customNodesList").querySelectorAll("[data-del-custom]").forEach((b) => {
       b.addEventListener("click", async () => {
         await api("/api/custom/" + b.dataset.delCustom, { method: "DELETE" });
         await loadCustomNodes();
       });
     });
+    if (typeof refreshVpnStatus === "function" && state.settings) refreshVpnStatus();
   }
 
   async function loadDiagnostics() {
@@ -3089,12 +3142,12 @@
     ["Generate Mixed Config (Ctrl+G)", () => generateMixed()],
     ["Auto-Optimize for My ISP", () => { switchTab("mixed"); runAutoOptimize(); }],
     ["Auto Setup: Key + Lantern + Mix", () => $("mixedQuickSetupBtn").click()],
-    ["Open User Identities (Ctrl+2)", () => switchTab("identities")],
-    ["Open UDP Protocol Builder (Ctrl+5)", () => switchTab("builder")],
+    ["Open User Identities (Ctrl+3)", () => switchTab("identities")],
+    ["Open UDP Protocol Builder (Ctrl+6)", () => switchTab("builder")],
     ["Run R7 System Self-Test", () => { switchTab("settings"); runR7SelfTest(); }],
     ["Test Google & Antigravity Route Suite", () => { switchTab("mixed"); $("simSuiteBtn").click(); }],
     ["Scan Cloudflare White SNIs & Ports", () => { switchTab("mixed"); runSniPortScan(); }],
-    ["Scan 32 Clean Cloudflare MASQUE IPs", () => { switchTab("latency"); runMasqueScan(); }],
+    ["Deep Scan Clean Cloudflare MASQUE IPs", () => { switchTab("latency"); runMasqueScan(); }],
     ["Run 204 Connectivity Suite", () => { switchTab("latency"); run204Suite(); }],
     ["Run Dual-Hop IP Leak Audit", () => { switchTab("latency"); runIpLeakAudit(); }],
     ["Auto-Detect Psiphon Bridge", () => { switchTab("mixed"); detectPsiphon(); }],
@@ -3131,8 +3184,18 @@
     $("cmdList")._filtered = filtered;
   }
 
-  // ── Built-In Native VPN Panel (AetherGlass v1.0.0) ────────────────────────
-  let vpnState = { mode: "system_proxy", routing_mode: "rule", filter: "all", pings: {}, status: null, pollTimer: 0 };
+  // ── Built-In Native VPN Panel (AetherGlass v1.1.0) ────────────────────────
+  let vpnState = {
+    mode: "system_proxy",
+    routing_mode: "rule",
+    filter: "all",
+    regionFilter: "all",
+    pings: {},
+    status: null,
+    pollTimer: 0,
+    lastServerSig: "",
+    chainDirty: false,
+  };
 
   function fmtBytes(n) {
     const v = Number(n || 0);
@@ -3207,55 +3270,101 @@
     const q = ($("vpnServerSearch")?.value || "").trim().toLowerCase();
     const list = Array.isArray(servers) ? servers : [];
 
-    [sel, fSel, eSel].forEach((s, idx) => {
-      if (!s) return;
-      const prev = s.value;
-      s.innerHTML = "";
-      if (idx === 0) {
-        const autoOpt = document.createElement("option");
-        autoOpt.value = "⚡ Auto-Best";
-        autoOpt.textContent = "⚡ Auto-Best (Fastest Verified)";
-        s.appendChild(autoOpt);
-      }
-      list.forEach((srv, i) => {
-        const opt = document.createElement("option");
-        opt.value = srv.name;
-        const pInfo = vpnState.pings[srv.name];
-        const pTxt = pInfo && pInfo.ok && pInfo.ping_ms ? ` · ${pInfo.ping_ms}ms` : "";
-        opt.textContent = `[${srv.group}] ${srv.name} (${srv.protocol})${pTxt}`;
-        s.appendChild(opt);
-        if (idx === 0 && activeName && srv.name === activeName) opt.selected = true;
-        else if (prev && srv.name === prev) opt.selected = true;
-        else if (!prev && idx === 2 && i === 1) opt.selected = true;
+    // Update source filter chip counts
+    if ($("vpnSrvFilterBar")) {
+      const counts = { all: list.length, MASQUE: 0, Lantern: 0, Custom: 0, Psiphon: 0 };
+      list.forEach((s) => { if (counts[s.group] !== undefined) counts[s.group]++; });
+      $("vpnSrvFilterBar").querySelectorAll("button").forEach((b) => {
+        const grp = b.dataset.vsfilter || "all";
+        const lbl = grp === "all" ? "All" : grp;
+        b.textContent = `${lbl} (${counts[grp] ?? 0})`;
       });
-    });
+    }
+
+    // Build stable signature so 2s telemetry polling does NOT wipe open dropdowns
+    const sig = list.map((s) => {
+      const p = vpnState.pings[s.name];
+      return `${s.name}:${p?.ping_ms || ""}`;
+    }).join("|") + "::" + (activeName || "");
+    const activeEl = document.activeElement;
+    const userInteracting = activeEl === sel || activeEl === fSel || activeEl === eSel;
+
+    if (!userInteracting && sig !== vpnState.lastServerSig) {
+      vpnState.lastServerSig = sig;
+      [sel, fSel, eSel].forEach((s, idx) => {
+        if (!s) return;
+        const prev = s.value;
+        s.innerHTML = "";
+        if (idx === 0) {
+          const autoOpt = document.createElement("option");
+          autoOpt.value = "⚡ Auto-Best";
+          autoOpt.textContent = "⚡ Auto-Best (Fastest Verified)";
+          s.appendChild(autoOpt);
+          const fbOpt = document.createElement("option");
+          fbOpt.value = "🛡️ Auto-Fallback";
+          fbOpt.textContent = "🛡️ Auto-Fallback (Resilient)";
+          s.appendChild(fbOpt);
+        }
+        list.forEach((srv, i) => {
+          const opt = document.createElement("option");
+          opt.value = srv.name;
+          const pInfo = vpnState.pings[srv.name];
+          const pTxt = pInfo && pInfo.ok && pInfo.ping_ms ? ` · ${pInfo.ping_ms}ms` : "";
+          const flg = srv.flag ? `${srv.flag} ` : "";
+          const ccTxt = srv.country_code ? ` [${srv.country_code}]` : "";
+          opt.textContent = `${flg}[${srv.group}] ${srv.name} (${srv.protocol})${ccTxt}${pTxt}`;
+          s.appendChild(opt);
+          if (idx === 0 && activeName && srv.name === activeName) opt.selected = true;
+          else if (prev && srv.name === prev) opt.selected = true;
+          else if (!prev && idx === 2 && i === 1) opt.selected = true;
+        });
+        if (idx === 0 && (activeName === "⚡ Auto-Best" || activeName === "🛡️ Auto-Fallback")) {
+          s.value = activeName;
+        }
+      });
+    }
 
     if (!grid) return;
     grid.innerHTML = "";
-    list
+    const filtered = list
       .filter((srv) => vpnState.filter === "all" || srv.group === vpnState.filter)
-      .filter((srv) => !q || srv.name.toLowerCase().includes(q) || srv.protocol.toLowerCase().includes(q) || srv.group.toLowerCase().includes(q))
-      .slice(0, 24)
-      .forEach((srv) => {
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "vpn-srv-chip" + (srv.name === activeName ? " active" : "");
-        const pInfo = vpnState.pings[srv.name];
-        const pSuffix = pInfo ? (pInfo.ok && pInfo.ping_ms ? ` · ${pInfo.ping_ms}ms` : " · ×") : "";
-        btn.textContent = `${srv.name} · ${srv.protocol}${pSuffix}`;
-        btn.addEventListener("click", async () => {
-          if ($("vpnServerSelect")) $("vpnServerSelect").value = srv.name;
-          if (vpnState.status && vpnState.status.state === "connected") {
-            try {
-              const r = await api("/api/vpn/select", { method: "POST", body: JSON.stringify({ server_name: srv.name }) });
-              if (r.status) applyVpnStatus(r.status);
-            } catch (e) { toast(e.message, true); }
-          } else {
-            renderVpnServers(list, srv.name);
-          }
-        });
-        grid.appendChild(btn);
+      .filter((srv) => vpnState.regionFilter === "all" || srv.region === vpnState.regionFilter)
+      .filter((srv) => !q
+        || srv.name.toLowerCase().includes(q)
+        || srv.protocol.toLowerCase().includes(q)
+        || srv.group.toLowerCase().includes(q)
+        || (srv.country_code || "").toLowerCase().includes(q)
+        || (srv.host || "").toLowerCase().includes(q));
+
+    if (!filtered.length) {
+      grid.innerHTML = `<div class="muted small">${state.lang === "en" ? "No matching servers for this filter. Use + Add Server or Sync Pool." : "سروری با این فیلتر یافت نشد. از «+ افزودن سرور» یا «همگام‌سازی» استفاده کنید."}</div>`;
+      return;
+    }
+
+    filtered.forEach((srv) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "vpn-srv-chip" + (srv.name === activeName ? " active" : "");
+      const pInfo = vpnState.pings[srv.name];
+      const pSuffix = pInfo ? (pInfo.ok && pInfo.ping_ms ? ` · ${pInfo.ping_ms}ms` : " · ×") : "";
+      const flg = srv.flag ? `${srv.flag} ` : "";
+      btn.textContent = `${flg}${srv.name} · ${srv.protocol}${pSuffix}`;
+      btn.addEventListener("click", async () => {
+        if ($("vpnServerSelect")) $("vpnServerSelect").value = srv.name;
+        if ($("vpnActiveServerLbl") && vpnState.status?.state !== "connected") {
+          $("vpnActiveServerLbl").textContent = srv.name;
+        }
+        if (vpnState.status && vpnState.status.state === "connected") {
+          try {
+            const r = await api("/api/vpn/select", { method: "POST", body: JSON.stringify({ server_name: srv.name }) });
+            if (r.status) applyVpnStatus(r.status);
+          } catch (e) { toast(e.message, true); }
+        } else {
+          renderVpnServers(list, srv.name);
+        }
       });
+      grid.appendChild(btn);
+    });
   }
 
   function applyVpnStatus(st) {
@@ -3294,10 +3403,39 @@
       }
     }
     if ($("vpnFailoverBadge")) $("vpnFailoverBadge").textContent = `Failovers: ${st.failover_count || 0}`;
-    if ($("vpnActiveServerLbl")) $("vpnActiveServerLbl").textContent = st.server_name || "⚡ Auto-Best";
+    if ($("vpnActiveServerLbl")) $("vpnActiveServerLbl").textContent = st.server_name || $("vpnServerSelect")?.value || "⚡ Auto-Best";
+    if ($("vpnResolvedServerLbl")) {
+      $("vpnResolvedServerLbl").hidden = !st.resolved_server;
+      if (st.resolved_server) $("vpnResolvedServerLbl").textContent = `→ ${st.resolved_server}`;
+    }
     if ($("vpnActiveChainLbl")) {
       $("vpnActiveChainLbl").hidden = !st.chain_enabled || !st.chain_summary;
       if (st.chain_summary) $("vpnActiveChainLbl").textContent = `Chain: ${st.chain_summary}`;
+    }
+    if ($("vpnExitPinPill")) {
+      const pinCc = st.exit_pin_country ? ` (${st.exit_pin_country})` : "";
+      const pinTarget = st.exit_pin_target ? ` → ${st.exit_pin_target}` : "";
+      $("vpnExitPinPill").textContent = st.exit_pin_active
+        ? `📌 Exit Pin${pinCc}${pinTarget}`
+        : "📌 Exit Pin: Off";
+      $("vpnExitPinPill").className = "badge ltr " + (
+        !st.exit_pin_active ? "" : (st.exit_pin_status === "matched_exact" || st.exit_pin_status === "matched_region" ? "ok" : "warn")
+      );
+    }
+    if ($("vpnExitPinNotice")) {
+      $("vpnExitPinNotice").hidden = !st.exit_pin_notice;
+      if (st.exit_pin_notice) $("vpnExitPinNotice").textContent = `⚠️ ${st.exit_pin_notice}`;
+    }
+    if ($("vpnAdBlockPill")) {
+      $("vpnAdBlockPill").textContent = st.adblock_active ? "🥷 AdBlock: On" : "🥷 AdBlock: Off";
+      $("vpnAdBlockPill").className = "badge ltr " + (st.adblock_active ? "ok" : "");
+    }
+    if ($("vpnSniPill")) {
+      $("vpnSniPill").textContent = st.sni_spoof_active ? "🛡️ SNI Spoof: On" : "🛡️ SNI Spoof: Off";
+      $("vpnSniPill").className = "badge ltr " + (st.sni_spoof_active ? "ok" : "");
+    }
+    if ($("vpnChainApplyBtn")) {
+      $("vpnChainApplyBtn").hidden = !(st.state === "connected" && vpnState.chainDirty);
     }
     if ($("vpnAdminBadge")) {
       $("vpnAdminBadge").textContent = st.is_admin ? "Admin Elevated" : "Standard User";
@@ -3342,11 +3480,53 @@
     } catch (_) {}
   }
 
+  async function syncVpnPool(refreshLantern = true) {
+    try {
+      const res = await api("/api/vpn/sync", {
+        method: "POST",
+        body: JSON.stringify({ refresh_lantern: refreshLantern }),
+      });
+      if (res.status) applyVpnStatus(res.status);
+      if (res.counts) {
+        toast(`Pool synced: ${res.counts.total} servers (MASQUE ${res.counts.masque} · Lantern ${res.counts.lantern} · Custom ${res.counts.custom})`);
+      }
+    } catch (e) {
+      toast(e.message, true);
+    }
+  }
+
+  async function connectServerInVpn(hintName) {
+    switchTab("vpn");
+    await refreshVpnStatus();
+    const list = vpnState.status?.available_servers || [];
+    const needle = String(hintName || "").trim().toLowerCase();
+    const match = list.find((s) => s.name.toLowerCase() === needle)
+      || list.find((s) => s.name.toLowerCase().includes(needle))
+      || list.find((s) => (s.host || "").toLowerCase() === needle);
+    const chosen = match ? match.name : "⚡ Auto-Best";
+    if ($("vpnServerSelect")) $("vpnServerSelect").value = chosen;
+    if ($("vpnActiveServerLbl")) $("vpnActiveServerLbl").textContent = chosen;
+    renderVpnServers(list, chosen);
+
+    const curState = vpnState.status?.state || "disconnected";
+    if (curState === "connected" && chosen) {
+      try {
+        const res = await api("/api/vpn/select", { method: "POST", body: JSON.stringify({ server_name: chosen }) });
+        if (res.status) applyVpnStatus(res.status);
+        refreshVpnLogs();
+        toast(`Switched VPN to ${chosen}`);
+      } catch (e) { toast(e.message, true); }
+    } else {
+      await toggleVpnConnection();
+    }
+  }
+
   async function toggleVpnConnection() {
     const curState = vpnState.status ? vpnState.status.state : "disconnected";
     if (curState === "connected" || curState === "connecting") {
       try {
         const res = await api("/api/vpn/disconnect", { method: "POST" });
+        vpnState.chainDirty = false;
         if (res.status) applyVpnStatus(res.status);
         refreshVpnLogs();
         toast("VPN disconnected");
@@ -3369,6 +3549,7 @@
         auto_failover: $("vpnAutoFailover") ? $("vpnAutoFailover").checked : true,
       };
       const res = await api("/api/vpn/connect", { method: "POST", body: JSON.stringify(payload) });
+      vpnState.chainDirty = false;
       if (res.status) applyVpnStatus(res.status);
       refreshVpnLogs();
       toast("VPN Connected");
@@ -3384,8 +3565,82 @@
     initSubNav("latencySubNav", "tab-latency", "scanner");
     if ($("vpnPowerOrb")) $("vpnPowerOrb").addEventListener("click", toggleVpnConnection);
     if ($("vpnRefreshLogsBtn")) $("vpnRefreshLogsBtn").addEventListener("click", refreshVpnLogs);
+    if ($("vpnSyncBtn")) $("vpnSyncBtn").addEventListener("click", () => syncVpnPool(true));
+    if ($("vpnQuickAddToggleBtn") && $("vpnQuickAddBox")) {
+      $("vpnQuickAddToggleBtn").addEventListener("click", () => {
+        $("vpnQuickAddBox").hidden = !$("vpnQuickAddBox").hidden;
+      });
+    }
+    if ($("vpnQuickAddCancelBtn") && $("vpnQuickAddBox")) {
+      $("vpnQuickAddCancelBtn").addEventListener("click", () => {
+        $("vpnQuickAddBox").hidden = true;
+      });
+    }
+    if ($("vpnQuickAddSubmitBtn")) {
+      $("vpnQuickAddSubmitBtn").addEventListener("click", async () => {
+        const raw = ($("vpnQuickAddInput")?.value || "").trim();
+        if (!raw) return;
+        $("vpnQuickAddSubmitBtn").disabled = true;
+        try {
+          let added = 0;
+          if (/^https?:\/\//i.test(raw) && !raw.includes("\n")) {
+            const r = await api("/api/custom/import-sub", { method: "POST", body: JSON.stringify({ url: raw }) });
+            added = r.added || 0;
+          } else {
+            const r = await api("/api/custom", { method: "POST", body: JSON.stringify({ links: raw }) });
+            added = r.added || 0;
+          }
+          if ($("vpnQuickAddInput")) $("vpnQuickAddInput").value = "";
+          if ($("vpnQuickAddBox")) $("vpnQuickAddBox").hidden = true;
+          await loadCustomNodes();
+          await refreshVpnStatus();
+          toast(`Added ${added} server(s) to VPN Pool ✓`);
+        } catch (e) {
+          toast(e.message, true);
+        } finally {
+          $("vpnQuickAddSubmitBtn").disabled = false;
+        }
+      });
+    }
     if ($("vpnGoScanBtn")) {
       $("vpnGoScanBtn").addEventListener("click", () => { switchTab("latency"); });
+    }
+    if ($("vpnServerSelect")) {
+      $("vpnServerSelect").addEventListener("change", async () => {
+        const name = $("vpnServerSelect").value;
+        if ($("vpnActiveServerLbl")) $("vpnActiveServerLbl").textContent = name;
+        if (vpnState.status?.state === "connected") {
+          try {
+            const r = await api("/api/vpn/select", { method: "POST", body: JSON.stringify({ server_name: name }) });
+            if (r.status) applyVpnStatus(r.status);
+          } catch (e) { toast(e.message, true); }
+        } else if (vpnState.status?.available_servers) {
+          renderVpnServers(vpnState.status.available_servers, name);
+        }
+      });
+    }
+    ["vpnChainEnabled", "vpnChainFront", "vpnChainExit"].forEach((id) => {
+      if ($(id)) {
+        $(id).addEventListener("change", () => {
+          const same = $("vpnChainEnabled")?.checked
+            && $("vpnChainFront")?.value
+            && $("vpnChainFront").value === $("vpnChainExit")?.value;
+          if (same) {
+            toast("Hop 1 (Entry) and Hop 2 (Exit) must be different servers", true);
+          }
+          vpnState.chainDirty = true;
+          if ($("vpnChainApplyBtn")) {
+            $("vpnChainApplyBtn").hidden = !(vpnState.status?.state === "connected" && vpnState.chainDirty);
+          }
+        });
+      }
+    });
+    if ($("vpnChainApplyBtn")) {
+      $("vpnChainApplyBtn").addEventListener("click", async () => {
+        await api("/api/vpn/disconnect", { method: "POST" }).catch(() => {});
+        vpnState.status = { ...(vpnState.status || {}), state: "disconnected" };
+        await toggleVpnConnection();
+      });
     }
     if ($("vpnPingAllBtn")) {
       $("vpnPingAllBtn").addEventListener("click", async () => {
@@ -3407,6 +3662,16 @@
         $("vpnSrvFilterBar").querySelectorAll("button").forEach((x) => x.classList.remove("active"));
         b.classList.add("active");
         vpnState.filter = b.dataset.vsfilter || "all";
+        if (vpnState.status?.available_servers) {
+          renderVpnServers(vpnState.status.available_servers, $("vpnServerSelect")?.value);
+        }
+      }));
+    }
+    if ($("vpnRegionFilterBar")) {
+      $("vpnRegionFilterBar").querySelectorAll("button").forEach((b) => b.addEventListener("click", () => {
+        $("vpnRegionFilterBar").querySelectorAll("button").forEach((x) => x.classList.remove("active"));
+        b.classList.add("active");
+        vpnState.regionFilter = b.dataset.vrfilter || "all";
         if (vpnState.status?.available_servers) {
           renderVpnServers(vpnState.status.available_servers, $("vpnServerSelect")?.value);
         }
@@ -3502,8 +3767,8 @@
     initVpnPanel();
 
     fetchLantern(false).then(() => {
-      if (msRes && msRes.settings && msRes.settings.exit_pin && msRes.settings.exit_pin.server_tag && $("exitServer") && !$("exitServer").value) {
-        $("exitServer").value = msRes.settings.exit_pin.server_tag;
+      if (msRes && msRes.settings && msRes.settings.exit_pin && msRes.settings.exit_pin.lantern_tag && $("exitServer") && !$("exitServer").value) {
+        $("exitServer").value = msRes.settings.exit_pin.lantern_tag;
       }
       return generateMixed(false);
     }).catch(() => {});
@@ -3616,6 +3881,9 @@
       b.addEventListener("click", () => {
         if ($("exitCountry")) $("exitCountry").value = b.dataset.regionPick;
         if ($("exitEnabled")) $("exitEnabled").checked = true;
+        if ($("mixIncLantern") && !$("mixIncLantern").checked && !($("psiphonEnabled") && $("psiphonEnabled").checked)) {
+          $("mixIncLantern").checked = true;
+        }
         document.querySelectorAll("[data-region-pick]").forEach((x) => x.classList.toggle("active", x === b));
         generateMixed(false);
       });
@@ -4279,6 +4547,7 @@
       renderPinnedStatus();
       await generateMasque();
       await generateMixed();
+      refreshVpnStatus();
       toast(`Pinned ${state.pinnedEndpoints.length} fastest MASQUE IPs 📌`);
     });
 

@@ -464,7 +464,7 @@ async fn test_v9_smart_ua_routing_headers_and_ui_assets() {
     let js = include_str!("../src/ui/app.js");
     assert!(html.contains("mixCompatStrip"));
     assert!(html.contains("mixLiveTestBtn"));
-    assert!(html.contains("v9.0") || html.contains("v10.0") || html.contains("v1.0"));
+    assert!(html.contains("v9.0") || html.contains("v10.0") || html.contains("v1.0") || html.contains("v1.1"));
     assert!(css.contains(".ico3d"));
     assert!(css.contains("lgAuroraDrift"));
     assert!(css.contains("--lg-rx"));

@@ -746,3 +746,115 @@ pub fn resolve_exit_entries_with_backups<'a>(
     }
     out
 }
+
+pub fn region_id_for_country(cc: &str) -> String {
+    let norm = cc.trim().to_ascii_uppercase();
+    if norm.is_empty() {
+        return "global".into();
+    }
+    for grp in region_catalog() {
+        if grp.countries.iter().any(|c| c.code.eq_ignore_ascii_case(&norm)) {
+            return grp.id;
+        }
+    }
+    if norm == "HK" {
+        return "asia_pacific".into();
+    }
+    "global".into()
+}
+
+pub fn flag_for_country(cc: &str) -> String {
+    let norm = cc.trim().to_ascii_uppercase();
+    for grp in region_catalog() {
+        if let Some(c) = grp.countries.iter().find(|c| c.code.eq_ignore_ascii_case(&norm)) {
+            return c.flag.clone();
+        }
+    }
+    match norm.as_str() {
+        "HK" => "🇭🇰".into(),
+        _ => "🌐".into(),
+    }
+}
+
+fn contains_ascii_token(haystack_lower: &str, token_lower: &str) -> bool {
+    let h = haystack_lower.as_bytes();
+    let t = token_lower.as_bytes();
+    if t.is_empty() || h.len() < t.len() {
+        return false;
+    }
+    for i in 0..=(h.len() - t.len()) {
+        if &h[i..i + t.len()] == t {
+            let left_ok = i == 0 || !h[i - 1].is_ascii_alphanumeric();
+            let right_ok = i + t.len() == h.len() || !h[i + t.len()].is_ascii_alphanumeric();
+            if left_ok && right_ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Infer `(country_code, flag, region_id)` from node names, remarks, or hostnames
+/// across English, Persian, ISO codes, city names, and flag emojis.
+pub fn infer_country_from_text(text: &str) -> Option<(String, String, String)> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+
+    struct CountryPattern {
+        code: &'static str,
+        flag: &'static str,
+        region: &'static str,
+        iso_tokens: &'static [&'static str],
+        substrings: &'static [&'static str],
+    }
+
+    const PATTERNS: &[CountryPattern] = &[
+        // Arab Gulf & MENA
+        CountryPattern { code: "AE", flag: "🇦🇪", region: "arab_gulf", iso_tokens: &["ae", "uae", "dxb"], substrings: &["🇦🇪", "emirates", "dubai", "abu dhabi", "abudhabi", "امارات", "دبی", "دبي"] },
+        CountryPattern { code: "QA", flag: "🇶🇦", region: "arab_gulf", iso_tokens: &["qa", "doh"], substrings: &["🇶🇦", "qatar", "doha", "قطر", "دوحه"] },
+        CountryPattern { code: "OM", flag: "🇴🇲", region: "arab_gulf", iso_tokens: &["om", "mct"], substrings: &["🇴🇲", "oman", "muscat", "عمان", "مسقط"] },
+        CountryPattern { code: "SA", flag: "🇸🇦", region: "arab_gulf", iso_tokens: &["sa", "ksa", "ruh"], substrings: &["🇸🇦", "saudi", "riyadh", "jeddah", "عربستان", "ریاض", "سعودی"] },
+        CountryPattern { code: "BH", flag: "🇧🇭", region: "arab_gulf", iso_tokens: &["bh", "bah"], substrings: &["🇧🇭", "bahrain", "manama", "بحرین", "منامه"] },
+        CountryPattern { code: "KW", flag: "🇰🇼", region: "arab_gulf", iso_tokens: &["kw", "kwi"], substrings: &["🇰🇼", "kuwait", "کویت"] },
+        CountryPattern { code: "JO", flag: "🇯🇴", region: "arab_gulf", iso_tokens: &["jo", "amm"], substrings: &["🇯🇴", "jordan", "amman", "اردن", "امان"] },
+        CountryPattern { code: "TR", flag: "🇹🇷", region: "arab_gulf", iso_tokens: &["tr", "ist"], substrings: &["🇹🇷", "turkey", "turkiye", "istanbul", "ankara", "ترکیه", "استانبول"] },
+        // Europe
+        CountryPattern { code: "DE", flag: "🇩🇪", region: "europe", iso_tokens: &["de", "fra", "ger"], substrings: &["🇩🇪", "germany", "deutschland", "frankfurt", "berlin", "munich", "آلمان", "فرانکفورت"] },
+        CountryPattern { code: "NL", flag: "🇳🇱", region: "europe", iso_tokens: &["nl", "ams"], substrings: &["🇳🇱", "netherlands", "holland", "amsterdam", "هلند", "آمستردام"] },
+        CountryPattern { code: "GB", flag: "🇬🇧", region: "europe", iso_tokens: &["gb", "uk", "lon", "lhr"], substrings: &["🇬🇧", "united kingdom", "britain", "england", "london", "manchester", "انگلیس", "لندن", "بریتانیا"] },
+        CountryPattern { code: "FR", flag: "🇫🇷", region: "europe", iso_tokens: &["fr", "par", "cdg"], substrings: &["🇫🇷", "france", "paris", "marseille", "فرانسه", "پاریس"] },
+        CountryPattern { code: "CH", flag: "🇨🇭", region: "europe", iso_tokens: &["ch", "zrh"], substrings: &["🇨🇭", "switzerland", "swiss", "zurich", "geneva", "سوئیس", "زوریخ"] },
+        CountryPattern { code: "SE", flag: "🇸🇪", region: "europe", iso_tokens: &["se", "sto", "arn"], substrings: &["🇸🇪", "sweden", "stockholm", "سوئد", "استکهلم"] },
+        CountryPattern { code: "FI", flag: "🇫🇮", region: "europe", iso_tokens: &["fi", "hel"], substrings: &["🇫🇮", "finland", "helsinki", "فنلاند", "هلسینکی"] },
+        CountryPattern { code: "AT", flag: "🇦🇹", region: "europe", iso_tokens: &["at", "vie"], substrings: &["🇦🇹", "austria", "vienna", "اتریش", "وین"] },
+        CountryPattern { code: "NO", flag: "🇳🇴", region: "europe", iso_tokens: &["no", "osl"], substrings: &["🇳🇴", "norway", "oslo", "نروژ", "اسلو"] },
+        CountryPattern { code: "PL", flag: "🇵🇱", region: "europe", iso_tokens: &["pl", "waw"], substrings: &["🇵🇱", "poland", "warsaw", "لهستان", "ورشو"] },
+        CountryPattern { code: "IT", flag: "🇮🇹", region: "europe", iso_tokens: &["it", "mil"], substrings: &["🇮🇹", "italy", "milan", "rome", "ایتالیا", "میلان"] },
+        CountryPattern { code: "ES", flag: "🇪🇸", region: "europe", iso_tokens: &["es", "mad"], substrings: &["🇪🇸", "spain", "madrid", "barcelona", "اسپانیا", "مادرید"] },
+        CountryPattern { code: "IE", flag: "🇮🇪", region: "europe", iso_tokens: &["ie", "dub"], substrings: &["🇮🇪", "ireland", "dublin", "ایرلند", "دوبلین"] },
+        // Americas
+        CountryPattern { code: "US", flag: "🇺🇸", region: "americas", iso_tokens: &["us", "usa", "nyc", "lax", "dfw", "iad", "sjc", "ord", "mia"], substrings: &["🇺🇸", "united states", "america", "new york", "los angeles", "dallas", "ashburn", "chicago", "miami", "seattle", "آمریکا", "نیویورک"] },
+        CountryPattern { code: "CA", flag: "🇨🇦", region: "americas", iso_tokens: &["ca", "yyz", "yul"], substrings: &["🇨🇦", "canada", "toronto", "montreal", "vancouver", "کانادا", "تورنتو"] },
+        CountryPattern { code: "BR", flag: "🇧🇷", region: "americas", iso_tokens: &["br", "gru"], substrings: &["🇧🇷", "brazil", "sao paulo", "برزیل"] },
+        // Asia-Pacific
+        CountryPattern { code: "JP", flag: "🇯🇵", region: "asia_pacific", iso_tokens: &["jp", "nrt", "tyo"], substrings: &["🇯🇵", "japan", "tokyo", "osaka", "ژاپن", "توکیو"] },
+        CountryPattern { code: "SG", flag: "🇸🇬", region: "asia_pacific", iso_tokens: &["sg", "sin"], substrings: &["🇸🇬", "singapore", "سنگاپور"] },
+        CountryPattern { code: "KR", flag: "🇰🇷", region: "asia_pacific", iso_tokens: &["kr", "icn"], substrings: &["🇰🇷", "korea", "seoul", "کره", "سئول"] },
+        CountryPattern { code: "AU", flag: "🇦🇺", region: "asia_pacific", iso_tokens: &["au", "syd", "mel"], substrings: &["🇦🇺", "australia", "sydney", "melbourne", "استرالیا", "سیدنی"] },
+        CountryPattern { code: "TW", flag: "🇹🇼", region: "asia_pacific", iso_tokens: &["tw", "tpe"], substrings: &["🇹🇼", "taiwan", "taipei", "تایوان"] },
+        CountryPattern { code: "IN", flag: "🇮🇳", region: "asia_pacific", iso_tokens: &["in", "bom"], substrings: &["🇮🇳", "india", "mumbai", "هند"] },
+        CountryPattern { code: "HK", flag: "🇭🇰", region: "asia_pacific", iso_tokens: &["hk", "hkg"], substrings: &["🇭🇰", "hong kong", "hongkong", "هنگ‌کنگ", "هنگ کنگ"] },
+    ];
+
+    for pat in PATTERNS {
+        if pat.substrings.iter().any(|s| trimmed.contains(s) || lower.contains(s))
+            || pat.iso_tokens.iter().any(|tok| contains_ascii_token(&lower, tok))
+        {
+            return Some((pat.code.into(), pat.flag.into(), pat.region.into()));
+        }
+    }
+    None
+}

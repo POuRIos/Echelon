@@ -546,6 +546,49 @@ pub fn outbound_to_clash_yaml(
             out.push_str(&dialer);
             Some(out)
         }
+        "http" => {
+            let user = ob.get("username").and_then(|v| v.as_str()).unwrap_or("");
+            let pass = ob.get("password").and_then(|v| v.as_str()).unwrap_or("");
+            let tls_on = ob
+                .get("tls")
+                .and_then(|t| t.get("enabled"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let sni = ob
+                .get("tls")
+                .and_then(|t| t.get("server_name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let skip_cert = ob
+                .get("tls")
+                .and_then(|t| t.get("insecure"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let mut lines = vec![
+                format!("  - name: {q_name}"),
+                "    type: http".into(),
+                format!("    server: {}", yaml_quote(server)),
+                format!("    port: {port}"),
+            ];
+            if !user.is_empty() {
+                lines.push(format!("    username: {}", yaml_quote(user)));
+            }
+            if !pass.is_empty() {
+                lines.push(format!("    password: {}", yaml_quote(pass)));
+            }
+            if tls_on {
+                lines.push("    tls: true".into());
+                if !sni.is_empty() {
+                    lines.push(format!("    sni: {}", yaml_quote(sni)));
+                }
+                if skip_cert {
+                    lines.push("    skip-cert-verify: true".into());
+                }
+            }
+            let mut out = lines.join("\n");
+            out.push_str(&dialer);
+            Some(out)
+        }
         "trojan" => {
             let password = ob.get("password").and_then(|v| v.as_str()).unwrap_or("");
             let sni = ob
@@ -2588,6 +2631,14 @@ pub fn apply_sni_spoof_clash(yaml: String, spoof: &SniSpoofSettings) -> String {
             return;
         }
         let is_masque = block.iter().any(|l| l.trim() == "type: masque");
+        let is_tcp_tls = block.iter().any(|l| {
+            let t = l.trim();
+            t.starts_with("type: vless") || t.starts_with("type: vmess") || t.starts_with("type: trojan")
+        });
+        let is_quic_tls = block.iter().any(|l| {
+            let t = l.trim();
+            t.starts_with("type: hysteria") || t.starts_with("type: tuic")
+        });
         let applies = if is_masque {
             spoof.apply_to_masque
         } else {
@@ -2597,14 +2648,11 @@ pub fn apply_sni_spoof_clash(yaml: String, spoof: &SniSpoofSettings) -> String {
             out.append(block);
             return;
         }
-        let has_tls = is_masque
+        let has_tls_or_quic = is_masque
+            || is_quic_tls
             || block.iter().any(|l| {
                 let t = l.trim();
-                t == "tls: true"
-                    || t.starts_with("type: vless")
-                    || t.starts_with("type: trojan")
-                    || t.starts_with("type: hysteria")
-                    || t.starts_with("type: tuic")
+                t == "tls: true" || t.starts_with("type: vless") || t.starts_with("type: trojan")
             });
 
         let mut saw_fp = false;
@@ -2621,37 +2669,37 @@ pub fn apply_sni_spoof_clash(yaml: String, spoof: &SniSpoofSettings) -> String {
                     *line = format!("    servername: {}", yaml_quote(clean_sni));
                 }
             }
-            if !fp.is_empty() && fp != "none" && trimmed.starts_with("client-fingerprint:") {
+            if is_tcp_tls && !fp.is_empty() && fp != "none" && trimmed.starts_with("client-fingerprint:") {
                 *line = format!("    client-fingerprint: {}", yaml_quote(fp));
                 saw_fp = true;
             }
-            if spoof.allow_insecure && trimmed.starts_with("skip-cert-verify:") {
+            if has_tls_or_quic && spoof.allow_insecure && trimmed.starts_with("skip-cert-verify:") {
                 *line = "    skip-cert-verify: true".to_string();
                 saw_skip = true;
             }
-            if spoof.tls_fragment && trimmed.starts_with("tls-fragment:") {
+            if is_tcp_tls && spoof.tls_fragment && trimmed.starts_with("tls-fragment:") {
                 *line = "    tls-fragment: true".to_string();
                 saw_tls_frag = true;
             }
-            if spoof.record_fragment && trimmed.starts_with("record-fragment:") {
+            if is_tcp_tls && spoof.record_fragment && trimmed.starts_with("record-fragment:") {
                 *line = "    record-fragment: true".to_string();
                 saw_rec_frag = true;
             }
         }
 
-        if has_tls {
+        if is_tcp_tls {
             if !fp.is_empty() && fp != "none" && !saw_fp {
                 block.push(format!("    client-fingerprint: {}", yaml_quote(fp)));
             }
-            if spoof.allow_insecure && !saw_skip {
-                block.push("    skip-cert-verify: true".to_string());
-            }
-            if spoof.tls_fragment && !saw_tls_frag && !is_masque {
+            if spoof.tls_fragment && !saw_tls_frag {
                 block.push("    tls-fragment: true".to_string());
             }
-            if spoof.record_fragment && !saw_rec_frag && !is_masque {
+            if spoof.record_fragment && !saw_rec_frag {
                 block.push("    record-fragment: true".to_string());
             }
+        }
+        if has_tls_or_quic && spoof.allow_insecure && !saw_skip {
+            block.push("    skip-cert-verify: true".to_string());
         }
         out.append(block);
     };

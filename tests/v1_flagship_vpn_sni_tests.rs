@@ -186,6 +186,7 @@ fn test_v1_vpn_clash_config_chain_and_tun() {
         mixed_port: 17895,
         allow_lan: false,
         auto_failover: true,
+        exit_pin_country: None,
     };
 
     let built = build_vpn_clash_config(

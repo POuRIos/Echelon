@@ -151,7 +151,7 @@ async fn test_r7_lan_auth_qr_block_and_health_redaction() {
     let r_h = app.oneshot(req_h).await.unwrap();
     let jh: Value = serde_json::from_slice(&axum::body::to_bytes(r_h.into_body(), usize::MAX).await.unwrap()).unwrap();
     assert!(jh.get("data_dir").is_none());
-    assert_eq!(jh["version"], "1.0.0");
+    assert_eq!(jh["version"], env!("CARGO_PKG_VERSION"));
 
     let _ = std::fs::remove_dir_all(dir);
 }

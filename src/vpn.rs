@@ -1,7 +1,14 @@
 use crate::core_check::detect_single_core;
-use crate::latency::probe_tls_sni_handshake;
+use crate::latency::{probe_psiphon_socks, probe_quic, probe_tls_sni_handshake};
 use crate::masque::data::{resolve_nodes, sni_for_index};
 use crate::masque::generator::build_clash_masque_proxy_yaml;
+use crate::mixed::adblock::{
+    ANTI_ADBLOCK_BAIT_DOMAINS, PERSIAN_AD_DOMAINS, TELEMETRY_DOMAINS,
+};
+use crate::mixed::exit_pin::{
+    expand_country_preference, flag_for_country, infer_country_from_text, is_google_friendly,
+    is_loopback_host, pin_domains, region_id_for_country,
+};
 use crate::mixed::{
     apply_sni_spoof_clash, build_psiphon_singbox_outbound, outbound_to_clash_yaml, psiphon_label,
     yaml_quote,
@@ -39,6 +46,8 @@ pub struct VpnConnectRequest {
     pub mixed_port: u16,
     pub allow_lan: bool,
     pub auto_failover: bool,
+    #[serde(default)]
+    pub exit_pin_country: Option<String>,
 }
 
 impl Default for VpnConnectRequest {
@@ -53,6 +62,7 @@ impl Default for VpnConnectRequest {
             mixed_port: 17890,
             allow_lan: false,
             auto_failover: true,
+            exit_pin_country: None,
         }
     }
 }
@@ -66,6 +76,14 @@ pub struct VpnServerOption {
     pub host: String,
     #[serde(default)]
     pub port: u16,
+    #[serde(default)]
+    pub country_code: String,
+    #[serde(default)]
+    pub flag: String,
+    #[serde(default)]
+    pub region: String,
+    #[serde(default)]
+    pub sni: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -85,10 +103,14 @@ pub struct VpnStatus {
     pub routing_mode: String,
     pub server_name: Option<String>,
     pub server_protocol: Option<String>,
+    #[serde(default)]
+    pub resolved_server: Option<String>,
     pub chain_enabled: bool,
     pub chain_summary: Option<String>,
     pub mixed_port: u16,
     pub controller_port: u16,
+    #[serde(default)]
+    pub dns_port: u16,
     pub up_bps: u64,
     pub down_bps: u64,
     pub up_total: u64,
@@ -105,6 +127,20 @@ pub struct VpnStatus {
     pub failover_count: u32,
     pub auto_failover: bool,
     pub traffic_history: Vec<(u64, u64)>,
+    #[serde(default)]
+    pub exit_pin_active: bool,
+    #[serde(default)]
+    pub exit_pin_country: Option<String>,
+    #[serde(default)]
+    pub exit_pin_target: Option<String>,
+    #[serde(default)]
+    pub exit_pin_status: String,
+    #[serde(default)]
+    pub exit_pin_notice: Option<String>,
+    #[serde(default)]
+    pub adblock_active: bool,
+    #[serde(default)]
+    pub sni_spoof_active: bool,
     pub error: Option<String>,
     pub error_code: Option<String>,
 }
@@ -117,10 +153,12 @@ impl Default for VpnStatus {
             routing_mode: "rule".into(),
             server_name: None,
             server_protocol: None,
+            resolved_server: None,
             chain_enabled: false,
             chain_summary: None,
             mixed_port: 17890,
             controller_port: 0,
+            dns_port: 0,
             up_bps: 0,
             down_bps: 0,
             up_total: 0,
@@ -137,6 +175,13 @@ impl Default for VpnStatus {
             failover_count: 0,
             auto_failover: true,
             traffic_history: Vec::new(),
+            exit_pin_active: false,
+            exit_pin_country: None,
+            exit_pin_target: None,
+            exit_pin_status: "off".into(),
+            exit_pin_notice: None,
+            adblock_active: false,
+            sni_spoof_active: false,
             error: None,
             error_code: None,
         }
@@ -153,6 +198,7 @@ struct VpnRuntime {
     connected_instant: Option<Instant>,
     logs: VecDeque<String>,
     stop_flag: Arc<AtomicBool>,
+    force_reprobe: Arc<AtomicBool>,
 }
 
 impl Default for VpnRuntime {
@@ -167,6 +213,7 @@ impl Default for VpnRuntime {
             connected_instant: None,
             logs: VecDeque::with_capacity(200),
             stop_flag: Arc::new(AtomicBool::new(false)),
+            force_reprobe: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -257,6 +304,8 @@ impl VpnManager {
             }
             rt.connected_instant = None;
             rt.status.state = "disconnected".into();
+            rt.status.resolved_server = None;
+            rt.status.dns_port = 0;
             rt.status.up_bps = 0;
             rt.status.down_bps = 0;
             rt.status.ping_ms = None;
@@ -354,9 +403,14 @@ impl VpnManager {
         let ctrl_port = pick_free_local_port().ok_or_else(|| {
             ("Unable to allocate free local controller port".to_string(), None)
         })?;
-        let mixed_port = if req.mixed_port == 0 { 17890 } else { req.mixed_port };
+        let dns_port = pick_free_local_port().ok_or_else(|| {
+            ("Unable to allocate free local DNS port".to_string(), None)
+        })?;
+        let requested_mixed = if req.mixed_port == 0 { 17890 } else { req.mixed_port };
+        let mixed_port = pick_available_mixed_port(requested_mixed);
+        let geoip_available = runtime_dir.join("geoip.metadb").is_file();
 
-        let built = build_vpn_clash_config(
+        let built = build_vpn_clash_config_with_options(
             key,
             lantern,
             custom_nodes,
@@ -366,6 +420,8 @@ impl VpnManager {
             &routing_mode,
             mixed_port,
             ctrl_port,
+            dns_port,
+            geoip_available,
         )?;
 
         let cfg_path = runtime_dir.join("config.yaml");
@@ -401,11 +457,13 @@ impl VpnManager {
         let child_pid = child.id();
 
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let force_reprobe = Arc::new(AtomicBool::new(false));
         let ctrl_secret = built.controller_secret.clone();
         {
             let mut rt = self.runtime.lock().unwrap_or_else(|p| p.into_inner());
             rt.child = Some(child);
             rt.stop_flag = stop_flag.clone();
+            rt.force_reprobe = force_reprobe.clone();
             rt.controller_secret = ctrl_secret.clone();
             rt.data_dir = Some(data_dir.to_path_buf());
             rt.config_path = Some(cfg_path);
@@ -414,20 +472,32 @@ impl VpnManager {
             rt.status.routing_mode = routing_mode.clone();
             rt.status.server_name = Some(built.selected_server.clone());
             rt.status.server_protocol = Some(built.selected_protocol.clone());
+            rt.status.resolved_server = None;
             rt.status.chain_enabled = built.chain_active;
             rt.status.chain_summary = built.chain_summary.clone();
             rt.status.mixed_port = mixed_port;
             rt.status.controller_port = ctrl_port;
+            rt.status.dns_port = dns_port;
             rt.status.available_servers = built.servers.clone();
             rt.status.auto_failover = req.auto_failover;
             rt.status.failover_count = 0;
             rt.status.traffic_history.clear();
+            rt.status.exit_pin_active = built.exit_pin_active;
+            rt.status.exit_pin_country = built.exit_pin_country.clone();
+            rt.status.exit_pin_target = built.exit_pin_target.clone();
+            rt.status.exit_pin_status = built.exit_pin_status.clone();
+            rt.status.exit_pin_notice = built.exit_pin_notice.clone();
+            rt.status.adblock_active = built.adblock_active;
+            rt.status.sni_spoof_active = built.sni_spoof_active;
             rt.status.error = None;
             rt.status.error_code = None;
+            if mixed_port != requested_mixed {
+                Self::push_log(&mut rt, format!("Mixed port {requested_mixed} busy -> switched to {mixed_port}"));
+            }
             Self::push_log(
                 &mut rt,
                 format!(
-                    "Launching Mihomo ({mode}, {routing_mode}, auth=Bearer) on 127.0.0.1:{mixed_port}, target={}",
+                    "Launching Mihomo ({mode}, {routing_mode}, dns=:{dns_port}, auth=Bearer) on 127.0.0.1:{mixed_port}, target={}",
                     built.selected_server
                 ),
             );
@@ -471,7 +541,7 @@ impl VpnManager {
             return Err((err_line, None));
         }
 
-        // Select target proxy in PROXY selector
+        // Select target proxy in PROXY selector and bind GLOBAL -> PROXY
         let mut active_server = built.selected_server.clone();
         let _ = client
             .put(format!("{ctrl_base}/proxies/PROXY"))
@@ -479,10 +549,23 @@ impl VpnManager {
             .json(&json!({ "name": active_server }))
             .send()
             .await;
+        let _ = client
+            .put(format!("{ctrl_base}/proxies/GLOBAL"))
+            .bearer_auth(&ctrl_secret)
+            .json(&json!({ "name": "PROXY" }))
+            .send()
+            .await;
 
-        // Post-connect 204 handshake verification + auto-failover if selected node is dead
-        let mut initial_ping: Option<u64> = probe_controller_delay(&client, &ctrl_base, &ctrl_secret, &active_server).await;
-        if initial_ping.is_none() && req.auto_failover && !built.servers.is_empty() {
+        let resolved_now = resolve_group_now(&client, &ctrl_base, &ctrl_secret, &active_server).await;
+        let resolved_init = resolved_now.clone();
+
+        // Post-connect 204 handshake verification + auto-failover if selected node is dead (skipped in direct mode)
+        let mut initial_ping: Option<u64> = if routing_mode == "direct" {
+            None
+        } else {
+            probe_controller_delay(&client, &ctrl_base, &ctrl_secret, &active_server).await
+        };
+        if routing_mode != "direct" && initial_ping.is_none() && req.auto_failover && !built.servers.is_empty() {
             if let Some((best_srv, best_ms)) = find_fastest_live_proxy(&client, &ctrl_base, &ctrl_secret, &built.servers, &active_server).await {
                 let _ = client
                     .put(format!("{ctrl_base}/proxies/PROXY"))
@@ -490,10 +573,17 @@ impl VpnManager {
                     .json(&json!({ "name": best_srv }))
                     .send()
                     .await;
+                let _ = client
+                    .put(format!("{ctrl_base}/proxies/GLOBAL"))
+                    .bearer_auth(&ctrl_secret)
+                    .json(&json!({ "name": "PROXY" }))
+                    .send()
+                    .await;
                 active_server = best_srv;
                 initial_ping = Some(best_ms);
                 let mut rt = self.runtime.lock().unwrap_or_else(|p| p.into_inner());
                 rt.status.server_name = Some(active_server.clone());
+                rt.status.resolved_server = None;
                 rt.status.failover_count += 1;
                 Self::push_log(&mut rt, format!("Initial target timed out -> auto-switched to {active_server} ({best_ms}ms)"));
             }
@@ -520,6 +610,7 @@ impl VpnManager {
             rt.connected_instant = Some(Instant::now());
             rt.status.state = "connected".into();
             rt.status.ping_ms = initial_ping;
+            rt.status.resolved_server = if rt.status.failover_count == 0 { resolved_init } else { None };
             rt.status.health_grade = compute_health_grade(initial_ping, 0);
             Self::push_log(
                 &mut rt,
@@ -534,6 +625,7 @@ impl VpnManager {
             poll_vpn_telemetry(
                 rt_arc,
                 stop_flag,
+                force_reprobe,
                 ctrl_port,
                 ctrl_secret,
                 mixed_port,
@@ -553,12 +645,16 @@ impl VpnManager {
             "direct" => "direct",
             _ => "rule",
         };
-        let (ctrl_port, ctrl_secret) = {
+        let (ctrl_port, ctrl_secret, force_reprobe) = {
             let rt = self.runtime.lock().unwrap_or_else(|p| p.into_inner());
             if rt.status.state != "connected" || rt.status.controller_port == 0 {
                 return Err("VPN is not connected".into());
             }
-            (rt.status.controller_port, rt.controller_secret.clone())
+            (
+                rt.status.controller_port,
+                rt.controller_secret.clone(),
+                rt.force_reprobe.clone(),
+            )
         };
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(3))
@@ -575,21 +671,36 @@ impl VpnManager {
         if !resp.status().is_success() {
             return Err(format!("Controller returned {}", resp.status()));
         }
+        if normalized == "global" {
+            let _ = client
+                .put(format!("http://127.0.0.1:{ctrl_port}/proxies/GLOBAL"))
+                .bearer_auth(&ctrl_secret)
+                .json(&json!({ "name": "PROXY" }))
+                .send()
+                .await;
+        }
+        force_reprobe.store(true, Ordering::SeqCst);
         {
             let mut rt = self.runtime.lock().unwrap_or_else(|p| p.into_inner());
             rt.status.routing_mode = normalized.to_string();
+            rt.status.exit_ip = None;
             Self::push_log(&mut rt, format!("Routing mode switched to {normalized}"));
         }
         Ok(self.status())
     }
 
     pub async fn select_server(&self, server_name: &str) -> Result<VpnStatus, String> {
-        let (ctrl_port, ctrl_secret) = {
+        let (ctrl_port, ctrl_secret, routing_mode, force_reprobe) = {
             let rt = self.runtime.lock().unwrap_or_else(|p| p.into_inner());
             if rt.status.state != "connected" || rt.status.controller_port == 0 {
                 return Err("VPN is not connected".into());
             }
-            (rt.status.controller_port, rt.controller_secret.clone())
+            (
+                rt.status.controller_port,
+                rt.controller_secret.clone(),
+                rt.status.routing_mode.clone(),
+                rt.force_reprobe.clone(),
+            )
         };
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(3))
@@ -606,9 +717,31 @@ impl VpnManager {
         if !resp.status().is_success() {
             return Err(format!("Controller returned {}", resp.status()));
         }
+        if routing_mode == "global" {
+            let _ = client
+                .put(format!("http://127.0.0.1:{ctrl_port}/proxies/GLOBAL"))
+                .bearer_auth(&ctrl_secret)
+                .json(&json!({ "name": "PROXY" }))
+                .send()
+                .await;
+        }
+        let resolved_now = resolve_group_now(
+            &client,
+            &format!("http://127.0.0.1:{ctrl_port}"),
+            &ctrl_secret,
+            server_name,
+        )
+        .await;
+        force_reprobe.store(true, Ordering::SeqCst);
         {
             let mut rt = self.runtime.lock().unwrap_or_else(|p| p.into_inner());
             rt.status.server_name = Some(server_name.to_string());
+            rt.status.resolved_server = resolved_now;
+            if let Some(found) = rt.status.available_servers.iter().find(|s| s.name == server_name) {
+                rt.status.server_protocol = Some(found.protocol.clone());
+            } else if server_name == AUTO_BEST_GROUP || server_name == AUTO_FALLBACK_GROUP {
+                rt.status.server_protocol = Some("auto".into());
+            }
             rt.status.ping_ms = None;
             rt.status.exit_ip = None;
             Self::push_log(&mut rt, format!("Switched active server to {server_name}"));
@@ -647,17 +780,7 @@ impl VpnManager {
                 let ping_ms = if connected {
                     probe_controller_delay(&cl, &base, &sec, &srv.name).await
                 } else if !srv.host.is_empty() && srv.port > 0 {
-                    let sni = if srv.protocol == "masque" {
-                        "consumer-masque.cloudflareclient.com"
-                    } else {
-                        &srv.host
-                    };
-                    let res = probe_tls_sni_handshake(&srv.host, srv.port, sni, 2200).await;
-                    if res["ok"].as_bool().unwrap_or(false) {
-                        res["rtt_ms"].as_u64()
-                    } else {
-                        None
-                    }
+                    probe_server_disconnected(&srv).await
                 } else {
                     None
                 };
@@ -734,9 +857,118 @@ async fn find_fastest_live_proxy(
     best
 }
 
+async fn probe_server_disconnected(srv: &VpnServerOption) -> Option<u64> {
+    let p = srv.protocol.trim().to_ascii_lowercase();
+    if matches!(p.as_str(), "hysteria2" | "hysteria2x" | "hysteria" | "tuic") {
+        return probe_quic(&srv.host, srv.port, 2200).await.ok();
+    }
+    if p == "masque" {
+        if srv.name.contains("(H3)") {
+            if let Ok(ms) = probe_quic(&srv.host, srv.port, 2200).await {
+                return Some(ms);
+            }
+        }
+        let sni = if srv.sni.trim().is_empty() {
+            "consumer-masque.cloudflareclient.com"
+        } else {
+            srv.sni.trim()
+        };
+        let res = probe_tls_sni_handshake(&srv.host, srv.port, sni, 2200).await;
+        return if res["ok"].as_bool().unwrap_or(false) {
+            res["rtt_ms"].as_u64()
+        } else {
+            None
+        };
+    }
+    if matches!(p.as_str(), "socks5" | "socks") {
+        let res = probe_psiphon_socks(&srv.host, srv.port, 2500).await;
+        return if res.ok { res.http_204_ms } else { None };
+    }
+    if p == "wireguard" {
+        return probe_quic(&srv.host, srv.port, 1800).await.ok();
+    }
+    // TCP protocols (vless, vmess, trojan, ss, shadowsocks, http, https): direct TCP RTT
+    let addr_target = format!("{}:{}", srv.host.trim(), srv.port);
+    let t0 = Instant::now();
+    if let Ok(Ok(_)) = tokio::time::timeout(
+        Duration::from_millis(2200),
+        tokio::net::TcpStream::connect(&addr_target),
+    )
+    .await
+    {
+        return Some(t0.elapsed().as_millis().max(1) as u64);
+    }
+    None
+}
+
+async fn resolve_group_now(
+    client: &reqwest::Client,
+    ctrl_base: &str,
+    secret: &str,
+    proxy_name: &str,
+) -> Option<String> {
+    if proxy_name != AUTO_BEST_GROUP && proxy_name != AUTO_FALLBACK_GROUP {
+        return None;
+    }
+    let encoded = url_encode_segment(proxy_name);
+    let resp = client
+        .get(format!("{ctrl_base}/proxies/{encoded}"))
+        .bearer_auth(secret)
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let val = resp.json::<Value>().await.ok()?;
+    val.get("now")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+async fn fetch_exit_ip_via_proxy(pc: &reqwest::Client) -> Option<(String, Option<String>, Option<String>)> {
+    if let Ok(resp) = pc.get("https://www.cloudflare.com/cdn-cgi/trace").send().await {
+        if let Ok(txt) = resp.text().await {
+            let mut ip = None;
+            let mut loc = None;
+            let mut warp = None;
+            for line in txt.lines() {
+                if let Some(v) = line.strip_prefix("ip=") {
+                    ip = Some(v.trim().to_string());
+                } else if let Some(v) = line.strip_prefix("loc=") {
+                    loc = Some(v.trim().to_string());
+                } else if let Some(v) = line.strip_prefix("warp=") {
+                    warp = Some(v.trim().to_string());
+                }
+            }
+            if let Some(ip_val) = ip.filter(|s| !s.is_empty()) {
+                return Some((ip_val, loc, warp));
+            }
+        }
+    }
+    if let Ok(resp) = pc.get("https://ipwho.is/").send().await {
+        if let Ok(val) = resp.json::<Value>().await {
+            if let Some(ip_val) = val.get("ip").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                let cc = val.get("country_code").and_then(|v| v.as_str()).map(|s| s.to_string());
+                return Some((ip_val.to_string(), cc, None));
+            }
+        }
+    }
+    if let Ok(resp) = pc.get("https://api.ipify.org?format=json").send().await {
+        if let Ok(val) = resp.json::<Value>().await {
+            if let Some(ip_val) = val.get("ip").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                return Some((ip_val.to_string(), None, None));
+            }
+        }
+    }
+    None
+}
+
 async fn poll_vpn_telemetry(
     rt_arc: Arc<Mutex<VpnRuntime>>,
     stop_flag: Arc<AtomicBool>,
+    force_reprobe: Arc<AtomicBool>,
     ctrl_port: u16,
     ctrl_secret: String,
     mixed_port: u16,
@@ -767,6 +999,7 @@ async fn poll_vpn_telemetry(
     let mut fail_streak: u32 = 0;
 
     while !stop_flag.load(Ordering::SeqCst) {
+        let routing_mode_now: String;
         {
             let mut rt = rt_arc.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(child) = rt.child.as_mut() {
@@ -791,7 +1024,10 @@ async fn poll_vpn_telemetry(
             if let Some(srv) = rt.status.server_name.clone() {
                 active_server = srv;
             }
+            routing_mode_now = rt.status.routing_mode.clone();
         }
+
+        let immediate = force_reprobe.swap(false, Ordering::SeqCst);
 
         // Poll /connections for uploadTotal/downloadTotal
         if let Ok(resp) = ctrl_client
@@ -819,8 +1055,15 @@ async fn poll_vpn_telemetry(
             }
         }
 
-        // Poll 204 delay every 6 seconds + Self-Healing Failover Watchdog
-        if tick % 3 == 0 {
+        // Update resolved_server if active_server is an auto group
+        if immediate || tick % 2 == 0 {
+            let now_srv = resolve_group_now(&ctrl_client, &ctrl_base, &ctrl_secret, &active_server).await;
+            let mut rt = rt_arc.lock().unwrap_or_else(|p| p.into_inner());
+            rt.status.resolved_server = now_srv;
+        }
+
+        // Poll 204 delay every 6 seconds (or immediately on switch) + Self-Healing Failover Watchdog
+        if routing_mode_now != "direct" && (immediate || tick % 3 == 0) {
             if let Some(delay) = probe_controller_delay(&ctrl_client, &ctrl_base, &ctrl_secret, &active_server).await {
                 fail_streak = 0;
                 let mut rt = rt_arc.lock().unwrap_or_else(|p| p.into_inner());
@@ -848,10 +1091,19 @@ async fn poll_vpn_telemetry(
                             .json(&json!({ "name": best_srv }))
                             .send()
                             .await;
+                        if routing_mode_now == "global" {
+                            let _ = ctrl_client
+                                .put(format!("{ctrl_base}/proxies/GLOBAL"))
+                                .bearer_auth(&ctrl_secret)
+                                .json(&json!({ "name": "PROXY" }))
+                                .send()
+                                .await;
+                        }
                         active_server = best_srv.clone();
                         fail_streak = 0;
                         let mut rt = rt_arc.lock().unwrap_or_else(|p| p.into_inner());
                         rt.status.server_name = Some(best_srv.clone());
+                        rt.status.resolved_server = None;
                         rt.status.ping_ms = Some(best_ms);
                         rt.status.failover_count += 1;
                         rt.status.health_grade = compute_health_grade(Some(best_ms), 0);
@@ -864,30 +1116,14 @@ async fn poll_vpn_telemetry(
             }
         }
 
-        // Poll exit IP via cloudflare trace every 14 seconds (or first tick)
-        if (tick == 1 || tick % 7 == 0) && proxy_client.is_some() {
+        // Poll exit IP via multi-provider lookup every 14 seconds (or first tick / switch)
+        if (immediate || tick == 1 || tick % 7 == 0) && proxy_client.is_some() {
             if let Some(ref pc) = proxy_client {
-                if let Ok(resp) = pc.get("https://www.cloudflare.com/cdn-cgi/trace").send().await {
-                    if let Ok(txt) = resp.text().await {
-                        let mut ip = None;
-                        let mut loc = None;
-                        let mut warp = None;
-                        for line in txt.lines() {
-                            if let Some(v) = line.strip_prefix("ip=") {
-                                ip = Some(v.trim().to_string());
-                            } else if let Some(v) = line.strip_prefix("loc=") {
-                                loc = Some(v.trim().to_string());
-                            } else if let Some(v) = line.strip_prefix("warp=") {
-                                warp = Some(v.trim().to_string());
-                            }
-                        }
-                        if ip.is_some() {
-                            let mut rt = rt_arc.lock().unwrap_or_else(|p| p.into_inner());
-                            rt.status.exit_ip = ip;
-                            rt.status.exit_country = loc;
-                            rt.status.warp_status = warp;
-                        }
-                    }
+                if let Some((ip, loc, warp)) = fetch_exit_ip_via_proxy(pc).await {
+                    let mut rt = rt_arc.lock().unwrap_or_else(|p| p.into_inner());
+                    rt.status.exit_ip = Some(ip);
+                    rt.status.exit_country = loc;
+                    rt.status.warp_status = warp;
                 }
             }
         }
@@ -915,6 +1151,20 @@ fn pick_free_local_port() -> Option<u16> {
     Some(l.local_addr().ok()?.port())
 }
 
+fn pick_available_mixed_port(preferred: u16) -> u16 {
+    if TcpListener::bind(("127.0.0.1", preferred)).is_ok() {
+        return preferred;
+    }
+    for offset in 1..=50u16 {
+        if let Some(cand) = preferred.checked_add(offset) {
+            if TcpListener::bind(("127.0.0.1", cand)).is_ok() {
+                return cand;
+            }
+        }
+    }
+    pick_free_local_port().unwrap_or(preferred)
+}
+
 pub struct BuiltVpnConfig {
     pub yaml: String,
     pub controller_secret: String,
@@ -923,6 +1173,13 @@ pub struct BuiltVpnConfig {
     pub chain_active: bool,
     pub chain_summary: Option<String>,
     pub servers: Vec<VpnServerOption>,
+    pub exit_pin_active: bool,
+    pub exit_pin_country: Option<String>,
+    pub exit_pin_target: Option<String>,
+    pub exit_pin_status: String,
+    pub exit_pin_notice: Option<String>,
+    pub adblock_active: bool,
+    pub sni_spoof_active: bool,
 }
 
 struct NodeCandidate {
@@ -931,6 +1188,10 @@ struct NodeCandidate {
     group: String,
     host: String,
     port: u16,
+    country_code: String,
+    flag: String,
+    region: String,
+    sni: String,
     yaml_without_dialer: String,
     build_chained_yaml: Box<dyn Fn(&str, &str) -> String + Send>,
 }
@@ -945,6 +1206,34 @@ pub fn build_vpn_clash_config(
     routing_mode: &str,
     mixed_port: u16,
     ctrl_port: u16,
+) -> Result<BuiltVpnConfig, (String, Option<String>)> {
+    build_vpn_clash_config_with_options(
+        key,
+        lantern,
+        custom_nodes,
+        mixed_settings,
+        req,
+        mode,
+        routing_mode,
+        mixed_port,
+        ctrl_port,
+        15353,
+        false,
+    )
+}
+
+pub fn build_vpn_clash_config_with_options(
+    key: Option<&MasqueKey>,
+    lantern: &LanternPayload,
+    custom_nodes: &[CustomNode],
+    mixed_settings: &MixedSettings,
+    req: &VpnConnectRequest,
+    mode: &str,
+    routing_mode: &str,
+    mixed_port: u16,
+    ctrl_port: u16,
+    dns_port: u16,
+    geoip_available: bool,
 ) -> Result<BuiltVpnConfig, (String, Option<String>)> {
     let mut candidates: Vec<NodeCandidate> = Vec::new();
     let mut used_names = std::collections::HashSet::new();
@@ -966,13 +1255,27 @@ pub fn build_vpn_clash_config(
         }
     };
 
-    // 1. MASQUE nodes
+    // 1. MASQUE nodes (respect full count 1..=10 & pinned_endpoints)
     if let Some(k) = key.filter(|k| !crate::win_native::is_dpapi_ciphertext(&k.private_key)) {
-        let nodes: Vec<_> = resolve_nodes(&mixed_settings.masque).into_iter().take(6).collect();
+        let nodes = resolve_nodes(&mixed_settings.masque);
         let total = nodes.len().max(1);
+        let mode_lbl = if mixed_settings.masque.l4 {
+            "H3-L4"
+        } else if mixed_settings.masque.mode.eq_ignore_ascii_case("h3") {
+            "H3"
+        } else {
+            "H2"
+        };
         for (i, node) in nodes.into_iter().enumerate() {
             let sni = sni_for_index(&mixed_settings.masque.sni, i, total);
-            let name = unique_name(format!("MASQUE-{}", i + 1));
+            let is_pinned = node.prefix.to_ascii_lowercase().contains("pinned");
+            let name = if is_pinned {
+                unique_name(format!("MASQUE-{} · Pinned {}:{} ({mode_lbl})", i + 1, node.server, node.port))
+            } else {
+                unique_name(format!("MASQUE-{} · {}:{} ({mode_lbl})", i + 1, node.server, node.port))
+            };
+            let (cc, flag, region) = infer_country_from_text(&node.prefix)
+                .unwrap_or_else(|| (String::new(), "☁️".into(), "global".into()));
             let k_c = k.clone();
             let ms_c = mixed_settings.masque.clone();
             let node_c = node.clone();
@@ -984,6 +1287,10 @@ pub fn build_vpn_clash_config(
                 group: "MASQUE".into(),
                 host: node.server.clone(),
                 port: node.port.parse::<u16>().unwrap_or(443),
+                country_code: cc,
+                flag,
+                region,
+                sni,
                 yaml_without_dialer: yaml_plain,
                 build_chained_yaml: Box::new(move |cname, dialer| {
                     build_clash_masque_proxy_yaml(&k_c, &ms_c, &node_c, cname, &sni_c, Some(dialer))
@@ -992,11 +1299,15 @@ pub fn build_vpn_clash_config(
         }
     }
 
-    // 2. Custom nodes
+    // 2. Custom nodes (all enabled, including http/https/vless/vmess/trojan/ss/hy2/hy/tuic/wg/socks5)
     for c in custom_nodes.iter().filter(|n| n.enabled) {
         if let Some(ob) = &c.parsed_outbound {
-            let name = unique_name(format!("Custom | {}", c.name));
+            let clean_lbl = crate::lantern::strip_at_handle(&c.name);
+            let lbl = if clean_lbl.is_empty() { c.name.as_str() } else { clean_lbl.as_str() };
+            let name = unique_name(format!("Custom | {lbl}"));
             if let Some(block) = outbound_to_clash_yaml(ob, &name, None) {
+                let (cc, flag, region) = infer_country_from_text(&format!("{} {}", c.name, c.host))
+                    .unwrap_or_else(|| (String::new(), "🌐".into(), "global".into()));
                 let ob_c = ob.clone();
                 candidates.push(NodeCandidate {
                     name,
@@ -1004,6 +1315,10 @@ pub fn build_vpn_clash_config(
                     group: "Custom".into(),
                     host: c.host.clone(),
                     port: c.port,
+                    country_code: cc,
+                    flag,
+                    region,
+                    sni: c.host.clone(),
                     yaml_without_dialer: block,
                     build_chained_yaml: Box::new(move |cname, dialer| {
                         outbound_to_clash_yaml(&ob_c, cname, Some(dialer)).unwrap_or_default()
@@ -1013,17 +1328,38 @@ pub fn build_vpn_clash_config(
         }
     }
 
-    // 3. Lantern entries
-    for entry in lantern.entries.iter().take(40) {
+    // 3. Lantern entries (up to 60 from merged cache, preserving regional/country flags)
+    for entry in lantern.entries.iter().take(60) {
+        if entry.protocol.eq_ignore_ascii_case("samizdat") {
+            continue;
+        }
         if let Some(ob) = &entry.raw_outbound {
             let raw_label = if entry.name.trim().is_empty() {
                 entry.tag.clone()
             } else {
-                entry.name.split('@').next().unwrap_or(&entry.name).trim().to_string()
+                crate::lantern::strip_at_handle(entry.name.split('@').next().unwrap_or(&entry.name))
             };
-            let name = unique_name(format!("Lantern | {raw_label}"));
+            let label_final = if raw_label.is_empty() { entry.tag.clone() } else { raw_label };
+            let name = unique_name(format!("Lantern | {label_final}"));
             if let Some(block) = outbound_to_clash_yaml(ob, &name, None) {
                 let proto = ob.get("type").and_then(|v| v.as_str()).unwrap_or("lantern").to_string();
+                let mut cc = entry.country_code.trim().to_ascii_uppercase();
+                let mut flag = if !entry.flag.trim().is_empty() && entry.flag.trim() != "🌐" {
+                    entry.flag.trim().to_string()
+                } else {
+                    flag_for_country(&cc)
+                };
+                let mut region = region_id_for_country(&cc);
+                if cc.is_empty() {
+                    if let Some((inf_cc, inf_flag, inf_reg)) = infer_country_from_text(&format!(
+                        "{} {} {} {}",
+                        entry.name, entry.country_name, entry.city, entry.host
+                    )) {
+                        cc = inf_cc;
+                        flag = inf_flag;
+                        region = inf_reg;
+                    }
+                }
                 let ob_c = ob.clone();
                 candidates.push(NodeCandidate {
                     name,
@@ -1031,6 +1367,10 @@ pub fn build_vpn_clash_config(
                     group: "Lantern".into(),
                     host: entry.host.clone(),
                     port: entry.port.parse::<u16>().unwrap_or(443),
+                    country_code: cc,
+                    flag,
+                    region,
+                    sni: entry.host.clone(),
                     yaml_without_dialer: block,
                     build_chained_yaml: Box::new(move |cname, dialer| {
                         outbound_to_clash_yaml(&ob_c, cname, Some(dialer)).unwrap_or_default()
@@ -1041,9 +1381,20 @@ pub fn build_vpn_clash_config(
     }
 
     // 4. Psiphon
-    if mixed_settings.psiphon.enabled {
+    if mixed_settings.psiphon.enabled
+        && !mixed_settings.psiphon.socks_host.trim().is_empty()
+        && mixed_settings.psiphon.socks_port > 0
+    {
         let ps_ob = build_psiphon_singbox_outbound(&mixed_settings.psiphon);
-        let name = unique_name(format!("Psiphon | {}", psiphon_label(&mixed_settings.psiphon)));
+        let reg_up = mixed_settings.psiphon.region.trim().to_ascii_uppercase();
+        let cc = if reg_up.len() == 2 && reg_up != "AUTO" {
+            reg_up.clone()
+        } else {
+            String::new()
+        };
+        let flag = if cc.is_empty() { "🌀".into() } else { flag_for_country(&cc) };
+        let region = region_id_for_country(&cc);
+        let name = unique_name(format!("Psiphon | {flag} {}", psiphon_label(&mixed_settings.psiphon)));
         if let Some(block) = outbound_to_clash_yaml(&ps_ob, &name, None) {
             let ob_c = ps_ob.clone();
             candidates.push(NodeCandidate {
@@ -1052,6 +1403,10 @@ pub fn build_vpn_clash_config(
                 group: "Psiphon".into(),
                 host: mixed_settings.psiphon.socks_host.clone(),
                 port: mixed_settings.psiphon.socks_port,
+                country_code: cc,
+                flag,
+                region,
+                sni: String::new(),
                 yaml_without_dialer: block,
                 build_chained_yaml: Box::new(move |cname, dialer| {
                     outbound_to_clash_yaml(&ob_c, cname, Some(dialer)).unwrap_or_default()
@@ -1075,6 +1430,10 @@ pub fn build_vpn_clash_config(
             group: c.group.clone(),
             host: c.host.clone(),
             port: c.port,
+            country_code: c.country_code.clone(),
+            flag: c.flag.clone(),
+            region: c.region.clone(),
+            sni: c.sni.clone(),
         })
         .collect();
 
@@ -1103,6 +1462,12 @@ pub fn build_vpn_clash_config(
     };
 
     if req.chain_enabled {
+        if candidates.len() < 2 {
+            return Err((
+                "Chain VPN requires at least two distinct servers (Hop 1 Entry and Hop 2 Exit).".into(),
+                Some("CHAIN_SAME_SERVER".into()),
+            ));
+        }
         let front = req
             .chain_front_name
             .as_deref()
@@ -1114,19 +1479,34 @@ pub fn build_vpn_clash_config(
             .and_then(|e| candidates.iter().find(|c| c.name == e))
             .or_else(|| candidates.get(1));
 
-        if let (Some(f), Some(e)) = (front, exit) {
-            if f.name != e.name {
-                let chain_name = unique_name(format!("Chain | {} -> {}", f.name, e.name));
-                let chain_block = (e.build_chained_yaml)(&chain_name, &f.name);
-                if !chain_block.trim().is_empty() {
-                    proxy_blocks.insert(0, chain_block);
-                    select_names.push(chain_name.clone());
-                    selected_server = chain_name;
-                    selected_protocol = format!("chain:{}+{}", f.protocol, e.protocol);
-                    chain_active = true;
-                    chain_summary = Some(format!("{} -> {}", f.name, e.name));
-                }
-            }
+        let (Some(f), Some(e)) = (front, exit) else {
+            return Err((
+                "Chain VPN requires valid Hop 1 (Entry) and Hop 2 (Exit) servers.".into(),
+                Some("CHAIN_SAME_SERVER".into()),
+            ));
+        };
+        if f.name == e.name {
+            return Err((
+                "Chain VPN Hop 1 (Entry) and Hop 2 (Exit) cannot be the same server.".into(),
+                Some("CHAIN_SAME_SERVER".into()),
+            ));
+        }
+        if is_loopback_host(&e.host) {
+            return Err((
+                "Cannot chain a remote Hop 1 into a local loopback Hop 2 (127.0.0.1). Select a remote server as Hop 2 or use Psiphon directly.".into(),
+                Some("CHAIN_LOOPBACK_EXIT".into()),
+            ));
+        }
+
+        let chain_name = unique_name(format!("Chain | {} -> {}", f.name, e.name));
+        let chain_block = (e.build_chained_yaml)(&chain_name, &f.name);
+        if !chain_block.trim().is_empty() {
+            proxy_blocks.insert(0, chain_block);
+            select_names.push(chain_name.clone());
+            selected_server = chain_name;
+            selected_protocol = format!("chain:{}+{}", f.protocol, e.protocol);
+            chain_active = true;
+            chain_summary = Some(format!("{} -> {}", f.name, e.name));
         }
     }
 
@@ -1134,7 +1514,136 @@ pub fn build_vpn_clash_config(
     select_names.push(AUTO_FALLBACK_GROUP.into());
     select_names.extend(raw_proxy_names.clone());
 
+    // Regional Pinned-Exit resolution across Custom + Lantern + Psiphon
+    let effective_pin_country = req
+        .exit_pin_country
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .or_else(|| {
+            mixed_settings
+                .exit_pin
+                .country
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+        });
+    let exit_pin_active = mixed_settings.exit_pin.enabled
+        || req
+            .exit_pin_country
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+
+    let mut exit_pin_status = "off".to_string();
+    let mut exit_pin_target: Option<String> = None;
+    let mut exit_pin_notice: Option<String> = None;
+    let mut pinned_group_yaml = String::new();
+    let mut pin_rules: Vec<String> = Vec::new();
+    let mut has_pinned_group = false;
+
+    if exit_pin_active {
+        let exit_pool: Vec<&NodeCandidate> = candidates
+            .iter()
+            .filter(|c| c.group != "MASQUE")
+            .collect();
+        let mut chosen_exit: Option<&NodeCandidate> = None;
+
+        if let Some(ref pref_str) = effective_pin_country {
+            let prefs = expand_country_preference(pref_str);
+            let primary_cc = prefs.first().cloned().unwrap_or_default();
+            if let Some(hit) = exit_pool
+                .iter()
+                .find(|c| !primary_cc.is_empty() && c.country_code.eq_ignore_ascii_case(&primary_cc))
+                .copied()
+            {
+                chosen_exit = Some(hit);
+                exit_pin_status = "matched_exact".into();
+            } else if let Some(hit) = prefs.iter().skip(1).find_map(|sib| {
+                exit_pool
+                    .iter()
+                    .find(|c| c.country_code.eq_ignore_ascii_case(sib))
+                    .copied()
+            }) {
+                chosen_exit = Some(hit);
+                exit_pin_status = "matched_region".into();
+                exit_pin_notice = Some(format!(
+                    "No {primary_cc} server in pool — using regional sibling {} ({}).",
+                    hit.name, hit.country_code
+                ));
+            }
+        }
+
+        if chosen_exit.is_none() {
+            if let Some(hit) = exit_pool
+                .iter()
+                .find(|c| is_google_friendly(&c.country_code))
+                .copied()
+                .or_else(|| exit_pool.first().copied())
+            {
+                chosen_exit = Some(hit);
+                exit_pin_status = "fallback".into();
+                if let Some(ref pref_str) = effective_pin_country {
+                    exit_pin_notice = Some(format!(
+                        "No {pref_str} server in pool (Lantern free pool only returned {}). Import a {pref_str} server or enable Psiphon {pref_str} for exact exit.",
+                        if hit.country_code.is_empty() { &hit.name } else { &hit.country_code }
+                    ));
+                }
+            } else if let Some(m_hit) = candidates.first() {
+                chosen_exit = Some(m_hit);
+                exit_pin_status = "fallback".into();
+                if let Some(ref pref_str) = effective_pin_country {
+                    exit_pin_notice = Some(format!(
+                        "No {pref_str} or non-MASQUE exit server cached — falling back to {}.",
+                        m_hit.name
+                    ));
+                }
+            } else {
+                exit_pin_status = "missing".into();
+            }
+        }
+
+        if let Some(ex) = chosen_exit {
+            exit_pin_target = Some(ex.name.clone());
+            let first_masque = candidates.iter().find(|c| c.group == "MASQUE");
+            let mut pin_members: Vec<String> = Vec::new();
+            if mixed_settings.exit_pin.via_masque
+                && ex.group != "MASQUE"
+                && !is_loopback_host(&ex.host)
+            {
+                if let Some(m_front) = first_masque {
+                    let p_name = unique_name(format!("📌 Exit | {} -> {}", m_front.name, ex.name));
+                    let p_block = (ex.build_chained_yaml)(&p_name, &m_front.name);
+                    if !p_block.trim().is_empty() {
+                        proxy_blocks.push(p_block);
+                        pin_members.push(yaml_quote(&p_name));
+                    }
+                }
+            }
+            pin_members.push(yaml_quote(&ex.name));
+            if !mixed_settings.exit_pin.strict {
+                pin_members.push("\"PROXY\"".into());
+            } else {
+                pin_members.push("REJECT-DROP".into());
+            }
+            pinned_group_yaml = format!(
+                "\n  - name: \"Pinned-Exit\"\n    type: fallback\n    url: \"http://www.gstatic.com/generate_204\"\n    interval: 120\n    proxies: [{}]",
+                pin_members.join(", ")
+            );
+            for dom in pin_domains(&mixed_settings.exit_pin) {
+                pin_rules.push(format!("  - DOMAIN-SUFFIX,{dom},Pinned-Exit"));
+            }
+            has_pinned_group = true;
+        }
+    }
+
     let allow_lan_bool = if req.allow_lan { "true" } else { "false" };
+    let dns_listen_ip = if req.allow_lan { "0.0.0.0" } else { "127.0.0.1" };
+    let has_v6 = mixed_settings.masque.with_v6 || candidates.iter().any(|c| c.host.contains(':'));
+    let ipv6_bool = if has_v6 { "true" } else { "false" };
+
     let tun_block = if mode == "tun" {
         r#"
 tun:
@@ -1163,11 +1672,139 @@ tun:
         .collect::<Vec<_>>()
         .join(", ");
 
-    let adblock_rules = if mixed_settings.ad_block {
-        "  - DOMAIN-KEYWORD,doubleclick,REJECT\n  - DOMAIN-KEYWORD,googlesyndication,REJECT\n  - DOMAIN-SUFFIX,pagead2.googlesyndication.com,REJECT\n"
+    // Build full Stealth AdBlock rules
+    let mut rule_lines: Vec<String> = Vec::new();
+    if mixed_settings.ad_block {
+        let block_action = if mixed_settings.adblock.silent_drop && mixed_settings.adblock.mode != "strict" {
+            "REJECT-DROP"
+        } else {
+            "REJECT"
+        };
+        if mixed_settings.adblock.anti_adblock_bypass && mixed_settings.adblock.mode != "strict" {
+            for &d in ANTI_ADBLOCK_BAIT_DOMAINS {
+                rule_lines.push(format!("  - DOMAIN,{d},PROXY"));
+            }
+        }
+        for raw_w in &mixed_settings.adblock.custom_whitelist {
+            let w = raw_w.trim().to_ascii_lowercase();
+            if !w.is_empty() && !w.contains(',') {
+                rule_lines.push(format!("  - DOMAIN-SUFFIX,{w},PROXY"));
+            }
+        }
+        for d in [
+            "doubleclick.net",
+            "googlesyndication.com",
+            "googleadservices.com",
+            "adservice.google.com",
+            "ads.yahoo.com",
+            "adnxs.com",
+            "taboola.com",
+            "outbrain.com",
+        ] {
+            rule_lines.push(format!("  - DOMAIN-SUFFIX,{d},{block_action}"));
+        }
+        if mixed_settings.adblock.providers.iter().any(|p| p == "iran_persian_ads") {
+            for &d in PERSIAN_AD_DOMAINS {
+                rule_lines.push(format!("  - DOMAIN-SUFFIX,{d},{block_action}"));
+            }
+        }
+        if mixed_settings.adblock.providers.iter().any(|p| p == "telemetry_spy") {
+            for &d in TELEMETRY_DOMAINS {
+                rule_lines.push(format!("  - DOMAIN-SUFFIX,{d},{block_action}"));
+            }
+        }
+        for raw_b in &mixed_settings.adblock.custom_blacklist {
+            let b = raw_b.trim().to_ascii_lowercase();
+            if !b.is_empty() && !b.contains(',') {
+                rule_lines.push(format!("  - DOMAIN-SUFFIX,{b},{block_action}"));
+            }
+        }
+    }
+
+    // Custom rules
+    let blk_act = if mixed_settings.adblock.silent_drop && mixed_settings.adblock.mode != "strict" {
+        "REJECT-DROP"
     } else {
-        ""
+        "REJECT"
     };
+    for cr in &mixed_settings.custom_rules {
+        if !cr.enabled {
+            continue;
+        }
+        let val = cr.value.trim();
+        if val.is_empty() || val.contains(',') || val.contains('\n') || val.contains('\r') {
+            continue;
+        }
+        let action = match cr.action.as_str() {
+            "direct" => "DIRECT",
+            "block" => blk_act,
+            "pinned_exit" => {
+                if has_pinned_group {
+                    "Pinned-Exit"
+                } else {
+                    "PROXY"
+                }
+            }
+            _ => "PROXY",
+        };
+        let rule_type = match cr.match_type.as_str() {
+            "domain" => "DOMAIN",
+            "domain_keyword" => "DOMAIN-KEYWORD",
+            "ip_cidr" => "IP-CIDR",
+            _ => "DOMAIN-SUFFIX",
+        };
+        if rule_type == "IP-CIDR" {
+            rule_lines.push(format!("  - {rule_type},{val},{action},no-resolve"));
+        } else {
+            rule_lines.push(format!("  - {rule_type},{val},{action}"));
+        }
+    }
+
+    // Pinned-Exit domain rules
+    rule_lines.extend(pin_rules);
+
+    // Block QUIC if enabled
+    if mixed_settings.block_quic {
+        rule_lines.push("  - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT-DROP".into());
+    }
+
+    // Private & Domestic IR bypass (in rule mode)
+    if routing_mode != "global" {
+        rule_lines.push("  - DOMAIN-SUFFIX,ir,DIRECT".into());
+        for ir_dom in [
+            "digikala.com",
+            "aparat.com",
+            "snapp.ir",
+            "shaparak.ir",
+            "torob.com",
+            "divar.ir",
+            "varzesh3.com",
+            "bale.ai",
+            "rubika.ir",
+            "cafebazaar.ir",
+            "alibaba.ir",
+            "soft98.ir",
+            "nobitex.ir",
+            "arvancloud.ir",
+        ] {
+            rule_lines.push(format!("  - DOMAIN-SUFFIX,{ir_dom},DIRECT"));
+        }
+        if geoip_available {
+            rule_lines.push("  - GEOIP,IR,DIRECT,no-resolve".into());
+        }
+    }
+    for cidr in [
+        "127.0.0.0/8",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "::1/128",
+        "fc00::/7",
+        "fe80::/10",
+    ] {
+        rule_lines.push(format!("  - IP-CIDR,{cidr},DIRECT,no-resolve"));
+    }
+    rule_lines.push("  - MATCH,PROXY".into());
 
     let controller_secret = generate_controller_secret();
 
@@ -1176,7 +1813,7 @@ tun:
 allow-lan: {allow_lan_bool}
 mode: {routing_mode}
 log-level: info
-ipv6: false
+ipv6: {ipv6_bool}
 external-controller: 127.0.0.1:{ctrl_port}
 secret: "{controller_secret}"
 {tun_block}
@@ -1194,17 +1831,29 @@ sniffer:
 
 dns:
   enable: true
-  listen: 0.0.0.0:1053
+  listen: {dns_listen_ip}:{dns_port}
   enhanced-mode: fake-ip
   fake-ip-range: 198.18.0.1/16
+  fake-ip-filter:
+    - "*.lan"
+    - "*.local"
+    - "*.arpa"
+    - "*.ir"
+    - "time.windows.com"
+    - "time.apple.com"
+    - "www.msftconnecttest.com"
+    - "*.msftncsi.com"
+    - "+.ntp.org"
+    - "+.push.apple.com"
   respect-rules: true
   default-nameserver:
     - 1.1.1.1
     - 8.8.8.8
   proxy-server-nameserver:
-    - https://doh.pub/dns-query
-    - 223.5.5.5
+    - system
     - 1.1.1.1
+    - 8.8.8.8
+    - https://1.1.1.1/dns-query
   nameserver:
     - https://1.1.1.1/dns-query
     - https://dns.google/dns-query
@@ -1231,17 +1880,13 @@ proxy-groups:
     type: fallback
     url: "http://www.gstatic.com/generate_204"
     interval: 60
-    proxies: [{quoted_raw}]
+    proxies: [{quoted_raw}]{pinned_group_yaml}
 
 rules:
-{adblock_rules}  - DOMAIN-SUFFIX,ir,DIRECT
-  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
-  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
-  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve
-  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
-  - MATCH,PROXY
+{rules}
 "#,
         nodes = proxy_blocks.join("\n\n"),
+        rules = rule_lines.join("\n"),
     );
 
     yaml = apply_sni_spoof_clash(yaml, &mixed_settings.sni_spoof);
@@ -1254,5 +1899,12 @@ rules:
         chain_active,
         chain_summary,
         servers,
+        exit_pin_active,
+        exit_pin_country: effective_pin_country,
+        exit_pin_target,
+        exit_pin_status,
+        exit_pin_notice,
+        adblock_active: mixed_settings.ad_block,
+        sni_spoof_active: mixed_settings.sni_spoof.enabled,
     })
 }

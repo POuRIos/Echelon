@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>AetherGlass v1.0.0</title>
+<title>AetherGlass v1.1.0</title>
 <link rel="icon" href="/favicon.ico">
 <link rel="stylesheet" href="/styles.css">
 </head>
@@ -48,7 +48,7 @@
         <img src="/logo.png" alt="AetherGlass" class="brand-logo-img">
       </div>
       <div class="brand-text">
-        <div class="brand-title">AetherGlass <span class="ver-pill">v1.0.0</span></div>
+        <div class="brand-title">AetherGlass <span class="ver-pill">v1.1.0</span></div>
         <div class="brand-sub" data-i18n="appSub">کلاینت VPN و استودیو ضدتحریم</div>
       </div>
     </div>
@@ -147,6 +147,8 @@
         <div class="head-actions">
           <span class="badge" id="vpnAdminBadge">Standard User</span>
           <span class="badge" id="vpnWintunBadge">wintun.dll: Checking…</span>
+          <button class="btn sm" id="vpnSyncBtn" type="button" data-i18n="vpnSyncBtn">↻ همگام‌سازی</button>
+          <button class="btn sm" id="vpnQuickAddToggleBtn" type="button" data-i18n="vpnQuickAddBtn">+ افزودن سرور</button>
           <button class="btn sm" id="vpnGoScanBtn" type="button" data-i18n="vpnQuickScan">اسکن IP تمیز</button>
           <button class="btn sm" id="vpnElevateBtn" type="button" hidden data-i18n="vpnElevateBtn">اجرای با دسترسی ادمین (TUN)</button>
         </div>
@@ -168,6 +170,7 @@
               <span class="badge ltr" id="vpnHealthBadge" dir="ltr" hidden>A+</span>
             </div>
             <div class="vpn-active-srv mono ltr" id="vpnActiveServerLbl">⚡ Auto-Best</div>
+            <div class="vpn-resolved-srv mono ltr" id="vpnResolvedServerLbl" hidden></div>
             <div class="vpn-chain-pill mono ltr" id="vpnActiveChainLbl" hidden></div>
           </div>
         </div>
@@ -201,7 +204,13 @@
               <label class="chk"><input type="checkbox" id="vpnAllowLan"><span data-i18n="allowLanLbl">Allow LAN</span></label>
             </div>
           </div>
-          <div class="vpn-spark-wrap" style="margin-top:12px">
+          <div class="vpn-feature-strip" id="vpnFeatureStrip" style="margin-top:10px">
+            <span class="badge ltr" id="vpnExitPinPill" dir="ltr">📌 Exit Pin: Off</span>
+            <span class="badge ltr" id="vpnAdBlockPill" dir="ltr">🥷 AdBlock: On</span>
+            <span class="badge ltr" id="vpnSniPill" dir="ltr">🛡️ SNI Spoof: Off</span>
+          </div>
+          <div class="vpn-exit-notice" id="vpnExitPinNotice" hidden></div>
+          <div class="vpn-spark-wrap" style="margin-top:10px">
             <div class="row" style="justify-content:space-between;margin-bottom:4px">
               <span class="muted small" data-i18n="vpnTrafficChartLbl">نمودار ترافیک زنده</span>
               <span class="muted small mono ltr" id="vpnFailoverBadge">Failovers: 0</span>
@@ -245,11 +254,26 @@
               <button class="btn sm primary" id="vpnPingAllBtn" type="button" data-i18n="vpnPingAllBtn">تست پینگ همه</button>
             </div>
           </div>
-          <div class="preset-bar" id="vpnSrvFilterBar" style="margin-bottom:8px">
+          <div class="preset-bar" id="vpnSrvFilterBar" style="margin-bottom:6px">
             <button class="chip-btn active" data-vsfilter="all" type="button">All</button>
             <button class="chip-btn" data-vsfilter="MASQUE" type="button">MASQUE</button>
             <button class="chip-btn" data-vsfilter="Lantern" type="button">Lantern</button>
             <button class="chip-btn" data-vsfilter="Custom" type="button">Custom</button>
+            <button class="chip-btn" data-vsfilter="Psiphon" type="button">Psiphon</button>
+          </div>
+          <div class="preset-bar" id="vpnRegionFilterBar" style="margin-bottom:8px">
+            <button class="chip-btn active" data-vrfilter="all" type="button" data-i18n="vpnRegAll">🌍 همه مناطق</button>
+            <button class="chip-btn" data-vrfilter="arab_gulf" type="button" data-i18n="vpnRegArab">🌴 عربی/خاورمیانه</button>
+            <button class="chip-btn" data-vrfilter="europe" type="button" data-i18n="vpnRegEu">🇪🇺 اروپا</button>
+            <button class="chip-btn" data-vrfilter="americas" type="button" data-i18n="vpnRegUs">🇺🇸 آمریکا</button>
+            <button class="chip-btn" data-vrfilter="asia_pacific" type="button" data-i18n="vpnRegAsia">🌏 آسیا</button>
+          </div>
+          <div id="vpnQuickAddBox" class="vpn-quick-add" hidden>
+            <textarea id="vpnQuickAddInput" class="mono ltr" rows="2" placeholder="vless://... | vmess://... | trojan://... | ss://... | hy2://... | tuic://... | http://... | https://sub-link"></textarea>
+            <div class="row" style="justify-content:flex-end;margin-top:6px">
+              <button class="btn sm" id="vpnQuickAddCancelBtn" type="button" data-i18n="cancelBtn">انصراف</button>
+              <button class="btn sm primary" id="vpnQuickAddSubmitBtn" type="button" data-i18n="vpnQuickAddSubmit">افزودن و همگام‌سازی</button>
+            </div>
           </div>
           <div class="field">
             <select id="vpnServerSelect" class="ltr"></select>
@@ -272,7 +296,10 @@
               <select id="vpnChainExit" class="ltr"></select>
             </div>
           </div>
-          <p class="muted small" style="margin-top:8px" data-i18n="vpnChainHint">ترافیک ابتدا از سرور ورود عبور کرده و سپس از داخل تونل به سرور خروج منتقل می‌شود.</p>
+          <div class="row" style="justify-content:space-between;align-items:center;margin-top:8px">
+            <p class="muted small" style="margin:0" data-i18n="vpnChainHint">ترافیک ابتدا از سرور ورود عبور کرده و سپس از داخل تونل به سرور خروج منتقل می‌شود.</p>
+            <button class="btn sm primary" id="vpnChainApplyBtn" type="button" hidden data-i18n="vpnChainApplyBtn">🔄 اعمال زنجیره و اتصال مجدد</button>
+          </div>
           <details class="vpn-logs-details" style="margin-top:12px">
             <summary class="sum-hdr" data-i18n="vpnLogsTitle">لاگ زنده هسته VPN</summary>
             <div class="row" style="justify-content:flex-end;margin-top:8px">
