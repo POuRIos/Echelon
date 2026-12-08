@@ -187,6 +187,7 @@ fn test_v1_vpn_clash_config_chain_and_tun() {
         allow_lan: false,
         auto_failover: true,
         exit_pin_country: None,
+        ..Default::default()
     };
 
     let built = build_vpn_clash_config(

@@ -49,6 +49,7 @@ fn test_champ_vpn_security_secret_doh_sniffer_and_auto_groups() {
         allow_lan: false,
         auto_failover: true,
         exit_pin_country: None,
+        ..Default::default()
     };
     let built = build_vpn_clash_config(
         Some(&key),
@@ -221,7 +222,7 @@ fn test_champ_ui_aetherglass_menus_and_optics() {
     let css = include_str!("../src/ui/styles.css");
     let js = include_str!("../src/ui/app.js");
 
-    assert!(html.contains("<title>AetherGlass v1.1.0</title>"));
+    assert!(html.contains("<title>AetherGlass v1.2.0</title>"));
     assert!(html.contains("id=\"mixedSubNav\""));
     assert!(html.contains("id=\"latencySubNav\""));
     assert!(html.contains("id=\"vpnTrafficCanvas\""));

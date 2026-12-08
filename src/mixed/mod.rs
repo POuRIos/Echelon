@@ -44,6 +44,18 @@ fn filter_lantern_entries<'a>(
 }
 
 pub fn build_psiphon_singbox_outbound(ps: &PsiphonSettings) -> Value {
+    if ps.mode.trim().eq_ignore_ascii_case("local_http") {
+        let port = if ps.socks_port > 0 {
+            ps.socks_port
+        } else {
+            ps.http_port
+        };
+        return json!({
+            "type": "http",
+            "server": ps.socks_host.trim(),
+            "server_port": port
+        });
+    }
     json!({
         "type": "socks",
         "server": ps.socks_host.trim(),

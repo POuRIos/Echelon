@@ -4,10 +4,10 @@ use crate::lantern::{
     is_udp_protocol, parse_clash_yaml_proxies, parse_custom_link, LanternClient,
 };
 use crate::latency::{
-    detect_psiphon_status, probe_outbounds_with_xray_core, probe_psiphon_socks,
-    run_connectivity_suite, run_deep_network_check, run_ip_leak_audit, run_latency_probes,
-    run_network_trace, run_precision_latency_probes, scan_clean_cloudflare_ips,
-    scan_cloudflare_sni_and_ports,
+    detect_psiphon_status, probe_outbounds_with_xray_core, probe_psiphon_endpoint,
+    run_connectivity_suite, run_connectivity_suite_with_proto, run_deep_network_check,
+    run_ip_leak_audit, run_latency_probes, run_network_trace, run_precision_latency_probes,
+    scan_clean_cloudflare_ips, scan_cloudflare_sni_and_ports,
 };
 use crate::masque::data::{
     generate_deep_clean_ip_candidates, generate_masque_scan_candidates, is_verified_white_sni,
@@ -27,6 +27,7 @@ use crate::models::{
     ConfigSnapshot, CustomNode, LanternPayload, LatencyTarget, MasqueKey, MasqueSettings,
     MixedSettings, SelfTestItem, SelfTestReport, UserIdentity, WorkspaceProfile,
 };
+use crate::psiphon_mgr::PsiphonManager;
 use crate::security::{hmac_sha256_hex, redact_secrets, sha256_hex, AuthRateLimiter, RuntimeMetrics};
 use crate::storage::AppStorage;
 use crate::sync_util::{ct_eq, fnv1a_128_hex, lock_unpoison};
@@ -79,6 +80,7 @@ pub struct AppState {
     pub rate_limiter: AuthRateLimiter,
     pub metrics: RuntimeMetrics,
     pub vpn: Arc<VpnManager>,
+    pub psiphon: Arc<PsiphonManager>,
     pub identities_dirty: AtomicBool,
     pub started_at: Instant,
     pub focus_tx: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -112,6 +114,8 @@ impl AppState {
         if let Some(cached) = storage.load_lantern_cache() {
             lantern_client.seed_cache(cached);
         }
+        lantern_client.seed_radiance_account(storage.load_lantern_account());
+        lantern_client.set_custom_worker_url(settings.custom_lantern_url.clone());
         Arc::new(Self {
             storage,
             masque_client: MasqueClient::new(),
@@ -128,6 +132,7 @@ impl AppState {
             rate_limiter: AuthRateLimiter::default_limiter(),
             metrics: RuntimeMetrics::default(),
             vpn: Arc::new(VpnManager::new()),
+            psiphon: Arc::new(PsiphonManager::new()),
             identities_dirty: AtomicBool::new(false),
             started_at: Instant::now(),
             focus_tx,
@@ -337,6 +342,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/vault/select", post(post_vault_select))
         .route("/api/vault/rename", post(post_vault_rename))
         .route("/api/lantern/fetch", get(get_lantern_fetch))
+        .route("/api/lantern/sources", get(get_lantern_sources))
+        .route("/api/lantern/renew-account", post(post_lantern_renew_account))
         .route("/api/exit/candidates", get(get_exit_candidates))
         .route("/api/mixed/settings", get(get_mixed_settings))
         .route("/api/mixed/generate", post(post_mixed_generate))
@@ -351,6 +358,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/latency/connectivity", post(post_latency_connectivity))
         .route("/api/psiphon/detect", get(get_psiphon_detect))
         .route("/api/psiphon/probe", post(post_psiphon_probe))
+        .route("/api/psiphon/start", post(post_psiphon_start))
+        .route("/api/psiphon/stop", post(post_psiphon_stop))
+        .route("/api/psiphon/status", get(get_psiphon_bridge_status))
         .route("/api/network/trace", get(get_network_trace))
         .route("/api/network/deep-check", post(post_network_deep_check))
         .route("/api/network/ip-leak-audit", post(post_network_ip_leak_audit))
@@ -369,6 +379,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/vpn/logs", get(get_vpn_logs))
         .route("/api/vpn/ping-all", post(post_vpn_ping_all))
         .route("/api/vpn/sync", post(post_vpn_sync))
+        .route("/api/vpn/connections", get(get_vpn_connections).delete(delete_vpn_connections))
+        .route("/api/vpn/connections/:id", delete(delete_vpn_connection_by_id))
+        .route("/api/vpn/flush-dns", post(post_vpn_flush_dns))
+        .route("/api/vpn/recheck", post(post_vpn_recheck))
         .route("/api/core/verify", post(post_core_verify))
         .route("/api/core/live-test", post(post_core_live_test))
         .route("/api/custom", get(get_custom).post(post_custom))
@@ -1208,6 +1222,7 @@ struct LanternQuery {
     country: Option<String>,
     city: Option<String>,
     refresh: Option<String>,
+    source: Option<String>,
 }
 
 async fn get_lantern_fetch(
@@ -1216,18 +1231,33 @@ async fn get_lantern_fetch(
 ) -> Response {
     let t0 = Instant::now();
     let refresh = q.refresh.as_deref() == Some("1");
+    let default_src = lock_unpoison(&state.settings).lantern_source.clone();
+    let src = q
+        .source
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(if default_src.is_empty() { "all" } else { &default_src });
     match state
         .lantern_client
-        .fetch(q.country.as_deref(), q.city.as_deref(), refresh)
+        .fetch_with_source(q.country.as_deref(), q.city.as_deref(), refresh, src)
         .await
     {
         Ok(payload) => {
+            if let Some(acc) = state.lantern_client.get_radiance_account() {
+                let _ = state.storage.save_lantern_account(&acc);
+            }
             let merged = state.lantern_client.cached_all_merged();
             let _ = state.storage.save_lantern_cache(&merged);
             state.storage.append_audit(
                 "info",
                 "lantern_fetch",
-                format!("Fetched {} Lantern servers ({})", payload.entries.len(), payload.country),
+                format!(
+                    "Fetched {} Lantern servers ({}, src={})",
+                    payload.entries.len(),
+                    payload.country,
+                    payload.source
+                ),
                 Some(t0.elapsed().as_millis() as u64),
                 None,
             );
@@ -1247,6 +1277,58 @@ async fn get_lantern_fetch(
             )
                 .into_response()
         }
+    }
+}
+
+async fn get_lantern_sources(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let settings = lock_unpoison(&state.settings).clone();
+    let acc = state.lantern_client.get_radiance_account();
+    let cached = state.lantern_client.cached_all_merged();
+    Json(json!({
+        "ok": true,
+        "default_source": if settings.lantern_source.is_empty() { "all" } else { &settings.lantern_source },
+        "custom_worker_url": settings.custom_lantern_url,
+        "radiance_registered": acc.is_some(),
+        "radiance_user_id": acc.as_ref().map(|a| a.user_id.clone()),
+        "cached_total": cached.entries.len(),
+        "sources_used": cached.sources_used,
+        "source_counts": cached.source_counts,
+        "sources": [
+            { "id": "all", "name": "All Merged (Official Radiance + Worker)", "description": "Combines Official Lantern Radiance API and Cloudflare Worker mirror with automatic deduplication" },
+            { "id": "radiance", "name": "Official Lantern Radiance API", "description": "Direct getlantern/radiance config-new endpoint with automatic device registration" },
+            { "id": "worker", "name": "Worker Mirror", "description": "Edge Cloudflare Worker proxy feed (or Custom Worker URL)" }
+        ]
+    }))
+}
+
+async fn post_lantern_renew_account(State(state): State<Arc<AppState>>) -> Response {
+    let _ = state.storage.clear_lantern_account();
+    match state.lantern_client.renew_radiance_account().await {
+        Ok(acc) => {
+            let _ = state.storage.save_lantern_account(&acc);
+            state.storage.append_audit(
+                "info",
+                "lantern_renew",
+                format!("Renewed Lantern Radiance device identity (userId={})", acc.user_id),
+                None,
+                None,
+            );
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "user_id": acc.user_id,
+                    "device_id": acc.device_id,
+                    "created_at": acc.created_at
+                })),
+            )
+                .into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
     }
 }
 
@@ -1474,13 +1556,23 @@ async fn post_latency_test(
             mixed.psiphon.socks_port
         };
         active_psiphon_socks = Some((ph.clone(), pp));
+        let mut proto = if mixed.psiphon.mode.trim().eq_ignore_ascii_case("local_http") {
+            "http".into()
+        } else {
+            "socks5".into()
+        };
+        if let Some(ref ps_live) = state.psiphon.status().running.then(|| state.psiphon.status()) {
+            if !ps_live.protocol.is_empty() {
+                proto = ps_live.protocol.clone();
+            }
+        }
         targets.push(LatencyTarget {
             id: "psiphon-exit".into(),
             name: format!("🌀 Psiphon Exit ({})", mixed.psiphon.region),
             host: ph,
             port: pp,
             source: "psiphon".into(),
-            protocol: "socks5".into(),
+            protocol: proto,
             transport: "socks5".into(),
         });
     }
@@ -1548,22 +1640,38 @@ struct ConnectivityReq {
     test_url: Option<String>,
     socks_host: Option<String>,
     socks_port: Option<u16>,
+    proxy_protocol: Option<String>,
+    use_active_vpn: Option<bool>,
 }
 
-async fn post_latency_connectivity(Json(req): Json<ConnectivityReq>) -> Json<Value> {
-    let sp = req.socks_port.filter(|&p| p > 0).map(|p| {
-        let h = req
-            .socks_host
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("127.0.0.1")
-            .to_string();
-        (h, p)
-    });
-    let probes = run_connectivity_suite(
+async fn post_latency_connectivity(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ConnectivityReq>,
+) -> Json<Value> {
+    let vpn_st = state.vpn.status();
+    let sp = if req.use_active_vpn.unwrap_or(false) && vpn_st.state == "connected" && vpn_st.mixed_port > 0 {
+        Some(("127.0.0.1".to_string(), vpn_st.mixed_port, "http".to_string()))
+    } else {
+        req.socks_port.filter(|&p| p > 0).map(|p| {
+            let h = req
+                .socks_host
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("127.0.0.1")
+                .to_string();
+            let proto = req
+                .proxy_protocol
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| s == "http" || s == "socks5")
+                .unwrap_or_else(|| "socks5".into());
+            (h, p, proto)
+        })
+    };
+    let probes = run_connectivity_suite_with_proto(
         req.test_url.as_deref(),
-        sp.as_ref().map(|(h, p)| (h.as_str(), *p)),
+        sp.as_ref().map(|(h, p, pr)| (h.as_str(), *p, pr.as_str())),
     )
     .await;
     let ok_count = probes.iter().filter(|p| p.ok).count();
@@ -1588,7 +1696,10 @@ async fn get_psiphon_detect(State(state): State<Arc<AppState>>) -> Json<Value> {
     } else {
         mixed.psiphon.socks_port
     };
-    let report = detect_psiphon_status(host, port, core_dir.as_deref()).await;
+    let mut report = detect_psiphon_status(host, port, core_dir.as_deref()).await;
+    let bridge = state.psiphon.status();
+    report.managed_running = bridge.running;
+    report.managed_pid = bridge.pid;
     Json(json!(report))
 }
 
@@ -1596,6 +1707,8 @@ async fn get_psiphon_detect(State(state): State<Arc<AppState>>) -> Json<Value> {
 struct PsiphonProbeReq {
     host: Option<String>,
     port: Option<u16>,
+    protocol: Option<String>,
+    auto_enable: Option<bool>,
 }
 
 async fn post_psiphon_probe(
@@ -1621,8 +1734,102 @@ async fn post_psiphon_probe(
     } else {
         mixed.psiphon.socks_port
     });
-    let probe = probe_psiphon_socks(&host, port, 4000).await;
-    Json(json!({ "ok": probe.ok, "probe": probe }))
+    let pref = req
+        .protocol
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s == "http" || s == "socks5")
+        .unwrap_or_else(|| {
+            if mixed.psiphon.mode.eq_ignore_ascii_case("local_http") {
+                "http".into()
+            } else {
+                "socks5".into()
+            }
+        });
+    let probe = probe_psiphon_endpoint(&host, port, &pref, 4500).await;
+    let mut synced = false;
+    if probe.ok && req.auto_enable.unwrap_or(false) {
+        let mut ms = lock_unpoison(&state.last_mixed_settings);
+        ms.psiphon.enabled = true;
+        ms.psiphon.socks_host = probe.host.clone();
+        ms.psiphon.socks_port = probe.port;
+        ms.psiphon.mode = if probe.protocol == "http" {
+            "local_http".into()
+        } else {
+            "local_socks".into()
+        };
+        let _ = state.storage.save_mixed_settings(&ms);
+        synced = true;
+    }
+    Json(json!({ "ok": probe.ok, "probe": probe, "synced": synced }))
+}
+
+#[derive(Deserialize, Default)]
+struct PsiphonStartReq {
+    region: Option<String>,
+    port: Option<u16>,
+    binary_path: Option<String>,
+}
+
+async fn post_psiphon_start(
+    State(state): State<Arc<AppState>>,
+    body: Option<Json<PsiphonStartReq>>,
+) -> Response {
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let core_dir = lock_unpoison(&state.settings).core_bin_dir.clone();
+    let (def_reg, def_port, def_bin) = {
+        let ms = lock_unpoison(&state.last_mixed_settings);
+        (
+            ms.psiphon.region.clone(),
+            ms.psiphon.socks_port,
+            ms.psiphon.binary_path.clone(),
+        )
+    };
+    let region = req.region.unwrap_or(def_reg);
+    let port = req.port.filter(|&p| p > 0).unwrap_or(def_port);
+    let bin = req.binary_path.or(def_bin);
+    match state
+        .psiphon
+        .start(
+            bin.as_deref(),
+            core_dir.as_deref(),
+            &region,
+            port,
+            state.storage.data_dir(),
+        )
+        .await
+    {
+        Ok(st) => {
+            {
+                let mut ms = lock_unpoison(&state.last_mixed_settings);
+                ms.psiphon.enabled = true;
+                ms.psiphon.socks_host = st.host.clone();
+                ms.psiphon.socks_port = st.port;
+                ms.psiphon.mode = if st.protocol == "http" {
+                    "local_http".into()
+                } else {
+                    "local_socks".into()
+                };
+                ms.psiphon.region = st.region.clone();
+                let _ = state.storage.save_mixed_settings(&ms);
+            }
+            (StatusCode::OK, Json(json!({ "ok": true, "status": st }))).into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e, "status": state.psiphon.status() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn post_psiphon_stop(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let st = state.psiphon.stop_sync();
+    Json(json!({ "ok": true, "status": st }))
+}
+
+async fn get_psiphon_bridge_status(State(state): State<Arc<AppState>>) -> Json<Value> {
+    Json(json!({ "ok": true, "status": state.psiphon.status() }))
 }
 
 #[derive(Deserialize, Default)]
@@ -1631,6 +1838,7 @@ struct IpLeakAuditReq {
     hop1_socks_port: Option<u16>,
     hop2_socks_host: Option<String>,
     hop2_socks_port: Option<u16>,
+    use_active_vpn: Option<bool>,
     settings: Option<MixedSettings>,
 }
 
@@ -1642,16 +1850,30 @@ async fn post_network_ip_leak_audit(
     let mixed = req
         .settings
         .unwrap_or_else(|| lock_unpoison(&state.last_mixed_settings).clone());
-    let hop1 = req.hop1_socks_port.filter(|&p| p > 0).map(|p| {
-        let h = req
-            .hop1_socks_host
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("127.0.0.1")
-            .to_string();
-        (h, p)
-    });
+    let vpn_st = state.vpn.status();
+    let hop1 = req
+        .hop1_socks_port
+        .filter(|&p| p > 0)
+        .map(|p| {
+            let h = req
+                .hop1_socks_host
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("127.0.0.1")
+                .to_string();
+            (h, p)
+        })
+        .or_else(|| {
+            if req.use_active_vpn.unwrap_or(false)
+                && vpn_st.state == "connected"
+                && vpn_st.mixed_port > 0
+            {
+                Some(("127.0.0.1".to_string(), vpn_st.mixed_port))
+            } else {
+                None
+            }
+        });
     let hop2 = req
         .hop2_socks_port
         .filter(|&p| p > 0)
@@ -1769,6 +1991,18 @@ async fn post_settings(
         "system" => "system".into(),
         _ => "dark".into(),
     };
+    new_settings.lantern_source = match new_settings.lantern_source.trim().to_ascii_lowercase().as_str() {
+        "radiance" | "official" => "radiance".into(),
+        "worker" | "mirror" => "worker".into(),
+        _ => "all".into(),
+    };
+    new_settings.custom_lantern_url = new_settings
+        .custom_lantern_url
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| s.starts_with("https://") || s.starts_with("http://"));
+    state
+        .lantern_client
+        .set_custom_worker_url(new_settings.custom_lantern_url.clone());
     let prev = lock_unpoison(&state.settings).clone();
     if new_settings.autostart != prev.autostart {
         if let Err(e) = set_autostart(new_settings.autostart) {
@@ -3921,4 +4155,57 @@ async fn post_vpn_sync(
             "psiphon": psiphon_cnt,
         }
     }))
+}
+
+async fn get_vpn_connections(State(state): State<Arc<AppState>>) -> (StatusCode, Json<Value>) {
+    match state.vpn.get_connections().await {
+        Ok(data) => (StatusCode::OK, Json(json!({ "ok": true, "data": data }))),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e })),
+        ),
+    }
+}
+
+async fn delete_vpn_connections(State(state): State<Arc<AppState>>) -> (StatusCode, Json<Value>) {
+    match state.vpn.close_connections(None).await {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e })),
+        ),
+    }
+}
+
+async fn delete_vpn_connection_by_id(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> (StatusCode, Json<Value>) {
+    match state.vpn.close_connections(Some(&id)).await {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e })),
+        ),
+    }
+}
+
+async fn post_vpn_flush_dns(State(state): State<Arc<AppState>>) -> (StatusCode, Json<Value>) {
+    match state.vpn.flush_fakeip_dns().await {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e })),
+        ),
+    }
+}
+
+async fn post_vpn_recheck(State(state): State<Arc<AppState>>) -> (StatusCode, Json<Value>) {
+    match state.vpn.recheck_now().await {
+        Ok(st) => (StatusCode::OK, Json(json!({ "ok": true, "status": st }))),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e, "status": state.vpn.status() })),
+        ),
+    }
 }

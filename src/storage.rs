@@ -413,6 +413,59 @@ impl AppStorage {
         self.write_json_atomic("lantern_cache.json", payload)
     }
 
+    pub fn load_lantern_account(&self) -> Option<crate::models::LanternRadianceAccount> {
+        let path = self.dir.join("lantern_account.json");
+        if !path.exists() {
+            return None;
+        }
+        let mut acc: crate::models::LanternRadianceAccount = self.read_json("lantern_account.json");
+        if acc.device_id.trim().is_empty() || acc.user_id.trim().is_empty() {
+            return None;
+        }
+        if is_dpapi_ciphertext(&acc.pro_token) {
+            match dpapi_decrypt_string(&acc.pro_token) {
+                Ok(plain) => acc.pro_token = plain,
+                Err(e) => {
+                    self.record_dpapi_failure(format!("lantern_account pro_token: {e}"));
+                    return None;
+                }
+            }
+        }
+        if acc.pro_token.trim().is_empty() {
+            return None;
+        }
+        Some(acc)
+    }
+
+    pub fn save_lantern_account(
+        &self,
+        acc: &crate::models::LanternRadianceAccount,
+    ) -> Result<(), String> {
+        let mut protected = acc.clone();
+        match dpapi_encrypt_string(&protected.pro_token) {
+            Ok(enc) => protected.pro_token = enc,
+            Err(e) if is_dpapi_available() => {
+                return Err(format!("Failed to DPAPI-protect lantern_account token: {e}"));
+            }
+            Err(_) => {}
+        }
+        self.write_json_atomic("lantern_account.json", &protected)
+    }
+
+    pub fn clear_lantern_account(&self) -> Result<(), String> {
+        let _guard = lock_unpoison(&self.io_lock);
+        let _xproc = acquire_cross_process_lock(&self.process_lock_name);
+        let p = self.dir.join("lantern_account.json");
+        if p.exists() {
+            fs::remove_file(&p).map_err(|e| e.to_string())?;
+        }
+        let bak = self.dir.join("lantern_account.json.bak");
+        if bak.exists() {
+            let _ = fs::remove_file(&bak);
+        }
+        Ok(())
+    }
+
     pub fn load_audit_log(&self) -> Vec<AuditEvent> {
         self.read_json("audit_log.json")
     }

@@ -1,5 +1,5 @@
 use crate::core_check::detect_single_core;
-use crate::latency::{probe_psiphon_socks, probe_quic, probe_tls_sni_handshake};
+use crate::latency::{probe_psiphon_endpoint, probe_quic, probe_tls_sni_handshake};
 use crate::masque::data::{resolve_nodes, sni_for_index};
 use crate::masque::generator::build_clash_masque_proxy_yaml;
 use crate::mixed::adblock::{
@@ -41,13 +41,21 @@ pub struct VpnConnectRequest {
     pub mode: String,         // system_proxy | tun | local_only
     pub routing_mode: String, // rule | global | direct
     pub chain_enabled: bool,
+    pub chain_preset: String, // custom_2hop | pre_chain | post_chain | custom_3hop
     pub chain_front_name: Option<String>,
+    pub chain_mid_name: Option<String>,
     pub chain_exit_name: Option<String>,
     pub mixed_port: u16,
     pub allow_lan: bool,
     pub auto_failover: bool,
     #[serde(default)]
     pub exit_pin_country: Option<String>,
+    #[serde(default)]
+    pub tun_stack: Option<String>, // mixed | gvisor | system
+    #[serde(default)]
+    pub tun_mtu: Option<u16>,
+    #[serde(default)]
+    pub strict_route: Option<bool>,
 }
 
 impl Default for VpnConnectRequest {
@@ -57,12 +65,17 @@ impl Default for VpnConnectRequest {
             mode: "system_proxy".into(),
             routing_mode: "rule".into(),
             chain_enabled: false,
+            chain_preset: "custom_2hop".into(),
             chain_front_name: None,
+            chain_mid_name: None,
             chain_exit_name: None,
             mixed_port: 17890,
             allow_lan: false,
             auto_failover: true,
             exit_pin_country: None,
+            tun_stack: None,
+            tun_mtu: None,
+            strict_route: None,
         }
     }
 }
@@ -141,6 +154,18 @@ pub struct VpnStatus {
     pub adblock_active: bool,
     #[serde(default)]
     pub sni_spoof_active: bool,
+    #[serde(default)]
+    pub chain_preset: String,
+    #[serde(default)]
+    pub chain_hops: Vec<String>,
+    #[serde(default)]
+    pub tun_stack: String,
+    #[serde(default)]
+    pub tun_mtu: u16,
+    #[serde(default)]
+    pub strict_route: bool,
+    #[serde(default)]
+    pub active_connections_count: usize,
     pub error: Option<String>,
     pub error_code: Option<String>,
 }
@@ -182,6 +207,12 @@ impl Default for VpnStatus {
             exit_pin_notice: None,
             adblock_active: false,
             sni_spoof_active: false,
+            chain_preset: "custom_2hop".into(),
+            chain_hops: Vec::new(),
+            tun_stack: "mixed".into(),
+            tun_mtu: 1500,
+            strict_route: true,
+            active_connections_count: 0,
             error: None,
             error_code: None,
         }
@@ -315,6 +346,8 @@ impl VpnManager {
             rt.status.uptime_secs = 0;
             rt.status.health_grade = None;
             rt.status.traffic_history.clear();
+            rt.status.active_connections_count = 0;
+            rt.status.chain_hops.clear();
             rt.status.error = None;
             rt.status.error_code = None;
             Self::push_log(&mut rt, "VPN disconnected and runtime secrets wiped.");
@@ -489,6 +522,12 @@ impl VpnManager {
             rt.status.exit_pin_notice = built.exit_pin_notice.clone();
             rt.status.adblock_active = built.adblock_active;
             rt.status.sni_spoof_active = built.sni_spoof_active;
+            rt.status.chain_preset = built.chain_preset.clone();
+            rt.status.chain_hops = built.chain_hops.clone();
+            rt.status.tun_stack = built.tun_stack.clone();
+            rt.status.tun_mtu = built.tun_mtu;
+            rt.status.strict_route = built.strict_route;
+            rt.status.active_connections_count = 0;
             rt.status.error = None;
             rt.status.error_code = None;
             if mixed_port != requested_mixed {
@@ -819,6 +858,153 @@ impl VpnManager {
         });
         results
     }
+
+    fn controller_creds(&self) -> Result<(u16, String, u16, String, String, Arc<AtomicBool>), String> {
+        let rt = self.runtime.lock().unwrap_or_else(|p| p.into_inner());
+        if rt.status.state != "connected" || rt.status.controller_port == 0 {
+            return Err("VPN is not connected".into());
+        }
+        Ok((
+            rt.status.controller_port,
+            rt.controller_secret.clone(),
+            rt.status.mixed_port,
+            rt.status.server_name.clone().unwrap_or_else(|| AUTO_BEST_GROUP.into()),
+            rt.status.routing_mode.clone(),
+            rt.force_reprobe.clone(),
+        ))
+    }
+
+    pub async fn get_connections(&self) -> Result<Value, String> {
+        let (ctrl_port, ctrl_secret, _, _, _, _) = self.controller_creds()?;
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(3))
+            .no_proxy()
+            .build()
+            .map_err(|e| e.to_string())?;
+        let resp = client
+            .get(format!("http://127.0.0.1:{ctrl_port}/connections"))
+            .bearer_auth(&ctrl_secret)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            return Err(format!("Controller returned {}", resp.status()));
+        }
+        let mut val = resp.json::<Value>().await.map_err(|e| e.to_string())?;
+        if let Some(arr) = val.get_mut("connections").and_then(|v| v.as_array_mut()) {
+            if arr.len() > 120 {
+                arr.truncate(120);
+            }
+        }
+        Ok(val)
+    }
+
+    pub async fn close_connections(&self, id: Option<&str>) -> Result<(), String> {
+        let (ctrl_port, ctrl_secret, _, _, _, _) = self.controller_creds()?;
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(3))
+            .no_proxy()
+            .build()
+            .map_err(|e| e.to_string())?;
+        let url = match id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(cid) => format!("http://127.0.0.1:{ctrl_port}/connections/{}", url_encode_segment(cid)),
+            None => format!("http://127.0.0.1:{ctrl_port}/connections"),
+        };
+        let resp = client
+            .delete(&url)
+            .bearer_auth(&ctrl_secret)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            return Err(format!("Controller returned {}", resp.status()));
+        }
+        let mut rt = self.runtime.lock().unwrap_or_else(|p| p.into_inner());
+        if id.is_none() {
+            rt.status.active_connections_count = 0;
+            Self::push_log(&mut rt, "Closed all active VPN connections.");
+        } else {
+            Self::push_log(&mut rt, format!("Closed connection {}", id.unwrap_or("")));
+        }
+        Ok(())
+    }
+
+    pub async fn flush_fakeip_dns(&self) -> Result<(), String> {
+        let (ctrl_port, ctrl_secret, _, _, _, _) = self.controller_creds()?;
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(3))
+            .no_proxy()
+            .build()
+            .map_err(|e| e.to_string())?;
+        let resp = client
+            .post(format!("http://127.0.0.1:{ctrl_port}/cache/fakeip/flush"))
+            .bearer_auth(&ctrl_secret)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            return Err(format!("Controller returned {}", resp.status()));
+        }
+        let mut rt = self.runtime.lock().unwrap_or_else(|p| p.into_inner());
+        Self::push_log(&mut rt, "Flushed Mihomo Fake-IP DNS cache.");
+        Ok(())
+    }
+
+    pub async fn recheck_now(&self) -> Result<VpnStatus, String> {
+        let (ctrl_port, ctrl_secret, mixed_port, server_name, routing_mode, force_reprobe) =
+            self.controller_creds()?;
+        force_reprobe.store(true, Ordering::SeqCst);
+        let ctrl_base = format!("http://127.0.0.1:{ctrl_port}");
+        let ctrl_client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .no_proxy()
+            .build()
+            .map_err(|e| e.to_string())?;
+        let proxy_client = reqwest::Proxy::all(format!("http://127.0.0.1:{mixed_port}"))
+            .ok()
+            .and_then(|p| {
+                reqwest::Client::builder()
+                    .proxy(p)
+                    .timeout(Duration::from_secs(5))
+                    .build()
+                    .ok()
+            });
+
+        let delay_fut = async {
+            if routing_mode == "direct" {
+                None
+            } else {
+                probe_controller_delay(&ctrl_client, &ctrl_base, &ctrl_secret, &server_name).await
+            }
+        };
+        let resolved_fut = resolve_group_now(&ctrl_client, &ctrl_base, &ctrl_secret, &server_name);
+        let ip_fut = async {
+            if let Some(ref pc) = proxy_client {
+                fetch_exit_ip_via_proxy(pc).await
+            } else {
+                None
+            }
+        };
+        let (ping_ms, resolved_now, ip_info) = tokio::join!(delay_fut, resolved_fut, ip_fut);
+
+        {
+            let mut rt = self.runtime.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(ms) = ping_ms {
+                rt.status.ping_ms = Some(ms);
+                rt.status.health_grade = compute_health_grade(Some(ms), 0);
+            }
+            if resolved_now.is_some() {
+                rt.status.resolved_server = resolved_now;
+            }
+            if let Some((ip, loc, warp)) = ip_info {
+                rt.status.exit_ip = Some(ip);
+                rt.status.exit_country = loc;
+                rt.status.warp_status = warp;
+            }
+            Self::push_log(&mut rt, "Manual re-probe completed (ping + exit IP).");
+        }
+        Ok(self.status())
+    }
 }
 
 async fn probe_controller_delay(
@@ -829,7 +1015,7 @@ async fn probe_controller_delay(
 ) -> Option<u64> {
     let encoded_name = url_encode_segment(proxy_name);
     let url = format!(
-        "{ctrl_base}/proxies/{encoded_name}/delay?timeout=3500&url=http://www.gstatic.com/generate_204"
+        "{ctrl_base}/proxies/{encoded_name}/delay?timeout=5000&url=http://www.gstatic.com/generate_204"
     );
     let resp = client.get(&url).bearer_auth(secret).send().await.ok()?;
     if !resp.status().is_success() {
@@ -880,8 +1066,8 @@ async fn probe_server_disconnected(srv: &VpnServerOption) -> Option<u64> {
             None
         };
     }
-    if matches!(p.as_str(), "socks5" | "socks") {
-        let res = probe_psiphon_socks(&srv.host, srv.port, 2500).await;
+    if matches!(p.as_str(), "socks5" | "socks" | "http") {
+        let res = probe_psiphon_endpoint(&srv.host, srv.port, &p, 4500).await;
         return if res.ok { res.http_204_ms } else { None };
     }
     if p == "wireguard" {
@@ -1039,6 +1225,11 @@ async fn poll_vpn_telemetry(
             if let Ok(val) = resp.json::<Value>().await {
                 let up = val.get("uploadTotal").and_then(|v| v.as_u64()).unwrap_or(prev_up);
                 let down = val.get("downloadTotal").and_then(|v| v.as_u64()).unwrap_or(prev_down);
+                let conn_cnt = val
+                    .get("connections")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.len())
+                    .unwrap_or(0);
                 let up_bps = up.saturating_sub(prev_up) / 2;
                 let down_bps = down.saturating_sub(prev_down) / 2;
                 prev_up = up;
@@ -1048,6 +1239,7 @@ async fn poll_vpn_telemetry(
                 rt.status.down_total = down;
                 rt.status.up_bps = up_bps;
                 rt.status.down_bps = down_bps;
+                rt.status.active_connections_count = conn_cnt;
                 if rt.status.traffic_history.len() >= 30 {
                     rt.status.traffic_history.remove(0);
                 }
@@ -1180,6 +1372,11 @@ pub struct BuiltVpnConfig {
     pub exit_pin_notice: Option<String>,
     pub adblock_active: bool,
     pub sni_spoof_active: bool,
+    pub chain_preset: String,
+    pub chain_hops: Vec<String>,
+    pub tun_stack: String,
+    pub tun_mtu: u16,
+    pub strict_route: bool,
 }
 
 struct NodeCandidate {
@@ -1395,11 +1592,16 @@ pub fn build_vpn_clash_config_with_options(
         let flag = if cc.is_empty() { "🌀".into() } else { flag_for_country(&cc) };
         let region = region_id_for_country(&cc);
         let name = unique_name(format!("Psiphon | {flag} {}", psiphon_label(&mixed_settings.psiphon)));
+        let ps_proto = if mixed_settings.psiphon.mode.trim().eq_ignore_ascii_case("local_http") {
+            "http"
+        } else {
+            "socks5"
+        };
         if let Some(block) = outbound_to_clash_yaml(&ps_ob, &name, None) {
             let ob_c = ps_ob.clone();
             candidates.push(NodeCandidate {
                 name,
-                protocol: "socks5".into(),
+                protocol: ps_proto.into(),
                 group: "Psiphon".into(),
                 host: mixed_settings.psiphon.socks_host.clone(),
                 port: mixed_settings.psiphon.socks_port,
@@ -1443,6 +1645,13 @@ pub fn build_vpn_clash_config_with_options(
 
     let mut chain_active = false;
     let mut chain_summary = None;
+    let mut chain_hops: Vec<String> = Vec::new();
+    let chain_preset = match req.chain_preset.trim().to_ascii_lowercase().as_str() {
+        "pre_chain" => "pre_chain".to_string(),
+        "post_chain" => "post_chain".to_string(),
+        "custom_3hop" => "custom_3hop".to_string(),
+        _ => "custom_2hop".to_string(),
+    };
     let req_srv = req.server_name.as_deref().map(str::trim).unwrap_or("");
     let mut selected_server = if req_srv.eq_ignore_ascii_case("auto") || req_srv.is_empty() {
         AUTO_BEST_GROUP.to_string()
@@ -1462,51 +1671,151 @@ pub fn build_vpn_clash_config_with_options(
     };
 
     if req.chain_enabled {
-        if candidates.len() < 2 {
-            return Err((
-                "Chain VPN requires at least two distinct servers (Hop 1 Entry and Hop 2 Exit).".into(),
-                Some("CHAIN_SAME_SERVER".into()),
-            ));
-        }
-        let front = req
-            .chain_front_name
-            .as_deref()
-            .and_then(|f| candidates.iter().find(|c| c.name == f))
-            .or_else(|| candidates.first());
-        let exit = req
-            .chain_exit_name
-            .as_deref()
-            .and_then(|e| candidates.iter().find(|c| c.name == e))
-            .or_else(|| candidates.get(1));
+        if chain_preset == "custom_3hop" {
+            if candidates.len() < 3 {
+                return Err((
+                    "3-Hop Chain requires at least 3 distinct servers (Entry -> Relay -> Exit).".into(),
+                    Some("CHAIN_SAME_SERVER".into()),
+                ));
+            }
+            let front = req
+                .chain_front_name
+                .as_deref()
+                .and_then(|f| candidates.iter().find(|c| c.name == f))
+                .or_else(|| candidates.first());
+            let mid = req
+                .chain_mid_name
+                .as_deref()
+                .and_then(|m| candidates.iter().find(|c| c.name == m))
+                .or_else(|| candidates.get(1));
+            let exit = req
+                .chain_exit_name
+                .as_deref()
+                .and_then(|e| candidates.iter().find(|c| c.name == e))
+                .or_else(|| candidates.get(2));
+            let (Some(f), Some(m), Some(e)) = (front, mid, exit) else {
+                return Err((
+                    "3-Hop Chain requires valid Entry, Relay, and Exit servers.".into(),
+                    Some("CHAIN_SAME_SERVER".into()),
+                ));
+            };
+            if f.name == m.name || m.name == e.name || f.name == e.name {
+                return Err((
+                    "3-Hop Chain Hop 1 (Entry), Hop 2 (Relay), and Hop 3 (Exit) must be three distinct servers.".into(),
+                    Some("CHAIN_SAME_SERVER".into()),
+                ));
+            }
+            if is_loopback_host(&m.host) || is_loopback_host(&e.host) {
+                return Err((
+                    "Cannot chain a remote hop into a local loopback (127.0.0.1) Relay or Exit server.".into(),
+                    Some("CHAIN_LOOPBACK_EXIT".into()),
+                ));
+            }
+            let relay_name = unique_name(format!("Relay | {} -> {}", f.name, m.name));
+            let relay_block = (m.build_chained_yaml)(&relay_name, &f.name);
+            let chain_name = unique_name(format!("Chain3 | {} -> {} -> {}", f.name, m.name, e.name));
+            let chain_block = (e.build_chained_yaml)(&chain_name, &relay_name);
+            if !relay_block.trim().is_empty() && !chain_block.trim().is_empty() {
+                proxy_blocks.insert(0, relay_block);
+                proxy_blocks.insert(0, chain_block);
+                select_names.push(chain_name.clone());
+                selected_server = chain_name;
+                selected_protocol = format!("chain3:{}+{}+{}", f.protocol, m.protocol, e.protocol);
+                chain_active = true;
+                chain_summary = Some(format!("{} -> {} -> {}", f.name, m.name, e.name));
+                chain_hops = vec![f.name.clone(), m.name.clone(), e.name.clone()];
+            }
+        } else {
+            if candidates.len() < 2 {
+                return Err((
+                    "Chain VPN requires at least two distinct servers (Hop 1 Entry and Hop 2 Exit).".into(),
+                    Some("CHAIN_SAME_SERVER".into()),
+                ));
+            }
+            let (front, exit) = if chain_preset == "pre_chain" {
+                let f = req
+                    .chain_front_name
+                    .as_deref()
+                    .and_then(|n| candidates.iter().find(|c| c.name == n))
+                    .filter(|c| c.group == "MASQUE")
+                    .or_else(|| candidates.iter().find(|c| c.group == "MASQUE"))
+                    .or_else(|| candidates.first());
+                let e = req
+                    .chain_exit_name
+                    .as_deref()
+                    .and_then(|n| candidates.iter().find(|c| c.name == n))
+                    .filter(|c| f.map(|x| x.name != c.name).unwrap_or(true))
+                    .or_else(|| {
+                        candidates
+                            .iter()
+                            .find(|c| c.group != "MASQUE" && f.map(|x| x.name != c.name).unwrap_or(true))
+                    })
+                    .or_else(|| candidates.iter().find(|c| f.map(|x| x.name != c.name).unwrap_or(true)));
+                (f, e)
+            } else if chain_preset == "post_chain" {
+                let f = req
+                    .chain_front_name
+                    .as_deref()
+                    .and_then(|n| candidates.iter().find(|c| c.name == n))
+                    .filter(|c| c.group != "MASQUE")
+                    .or_else(|| candidates.iter().find(|c| c.group != "MASQUE"))
+                    .or_else(|| candidates.first());
+                let e = req
+                    .chain_exit_name
+                    .as_deref()
+                    .and_then(|n| candidates.iter().find(|c| c.name == n))
+                    .filter(|c| f.map(|x| x.name != c.name).unwrap_or(true))
+                    .or_else(|| {
+                        candidates
+                            .iter()
+                            .find(|c| c.group == "MASQUE" && f.map(|x| x.name != c.name).unwrap_or(true))
+                    })
+                    .or_else(|| candidates.iter().find(|c| f.map(|x| x.name != c.name).unwrap_or(true)));
+                (f, e)
+            } else {
+                let f = req
+                    .chain_front_name
+                    .as_deref()
+                    .and_then(|f| candidates.iter().find(|c| c.name == f))
+                    .or_else(|| candidates.first());
+                let e = req
+                    .chain_exit_name
+                    .as_deref()
+                    .and_then(|e| candidates.iter().find(|c| c.name == e))
+                    .or_else(|| candidates.get(1));
+                (f, e)
+            };
 
-        let (Some(f), Some(e)) = (front, exit) else {
-            return Err((
-                "Chain VPN requires valid Hop 1 (Entry) and Hop 2 (Exit) servers.".into(),
-                Some("CHAIN_SAME_SERVER".into()),
-            ));
-        };
-        if f.name == e.name {
-            return Err((
-                "Chain VPN Hop 1 (Entry) and Hop 2 (Exit) cannot be the same server.".into(),
-                Some("CHAIN_SAME_SERVER".into()),
-            ));
-        }
-        if is_loopback_host(&e.host) {
-            return Err((
-                "Cannot chain a remote Hop 1 into a local loopback Hop 2 (127.0.0.1). Select a remote server as Hop 2 or use Psiphon directly.".into(),
-                Some("CHAIN_LOOPBACK_EXIT".into()),
-            ));
-        }
+            let (Some(f), Some(e)) = (front, exit) else {
+                return Err((
+                    "Chain VPN requires valid Hop 1 (Entry) and Hop 2 (Exit) servers.".into(),
+                    Some("CHAIN_SAME_SERVER".into()),
+                ));
+            };
+            if f.name == e.name {
+                return Err((
+                    "Chain VPN Hop 1 (Entry) and Hop 2 (Exit) cannot be the same server.".into(),
+                    Some("CHAIN_SAME_SERVER".into()),
+                ));
+            }
+            if is_loopback_host(&e.host) {
+                return Err((
+                    "Cannot chain a remote Hop 1 into a local loopback Hop 2 (127.0.0.1). Select a remote server as Hop 2 or use Psiphon directly.".into(),
+                    Some("CHAIN_LOOPBACK_EXIT".into()),
+                ));
+            }
 
-        let chain_name = unique_name(format!("Chain | {} -> {}", f.name, e.name));
-        let chain_block = (e.build_chained_yaml)(&chain_name, &f.name);
-        if !chain_block.trim().is_empty() {
-            proxy_blocks.insert(0, chain_block);
-            select_names.push(chain_name.clone());
-            selected_server = chain_name;
-            selected_protocol = format!("chain:{}+{}", f.protocol, e.protocol);
-            chain_active = true;
-            chain_summary = Some(format!("{} -> {}", f.name, e.name));
+            let chain_name = unique_name(format!("Chain | {} -> {}", f.name, e.name));
+            let chain_block = (e.build_chained_yaml)(&chain_name, &f.name);
+            if !chain_block.trim().is_empty() {
+                proxy_blocks.insert(0, chain_block);
+                select_names.push(chain_name.clone());
+                selected_server = chain_name;
+                selected_protocol = format!("chain:{}+{}", f.protocol, e.protocol);
+                chain_active = true;
+                chain_summary = Some(format!("{} -> {}", f.name, e.name));
+                chain_hops = vec![f.name.clone(), e.name.clone()];
+            }
         }
     }
 
@@ -1644,21 +1953,39 @@ pub fn build_vpn_clash_config_with_options(
     let has_v6 = mixed_settings.masque.with_v6 || candidates.iter().any(|c| c.host.contains(':'));
     let ipv6_bool = if has_v6 { "true" } else { "false" };
 
+    let eff_tun_stack = match req
+        .tun_stack
+        .as_deref()
+        .unwrap_or(mixed_settings.tunnel.tun_stack.as_str())
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "gvisor" => "gvisor".to_string(),
+        "system" => "system".to_string(),
+        _ => "mixed".to_string(),
+    };
+    let eff_tun_mtu = req.tun_mtu.unwrap_or(1500).clamp(1280, 9000);
+    let eff_strict_route = req.strict_route.unwrap_or(true);
+
     let tun_block = if mode == "tun" {
-        r#"
+        format!(
+            r#"
 tun:
   enable: true
-  stack: mixed
+  stack: {eff_tun_stack}
+  mtu: {eff_tun_mtu}
   dns-hijack:
     - any:53
     - tcp://any:53
   auto-route: true
-  strict-route: true
+  strict-route: {eff_strict_route}
   endpoint-independent-nat: true
   auto-detect-interface: true
 "#
+        )
     } else {
-        ""
+        String::new()
     };
 
     let quoted_select = select_names
@@ -1906,5 +2233,10 @@ rules:
         exit_pin_notice,
         adblock_active: mixed_settings.ad_block,
         sni_spoof_active: mixed_settings.sni_spoof.enabled,
+        chain_preset,
+        chain_hops,
+        tun_stack: eff_tun_stack,
+        tun_mtu: eff_tun_mtu,
+        strict_route: eff_strict_route,
     })
 }

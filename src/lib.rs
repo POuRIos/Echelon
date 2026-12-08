@@ -5,6 +5,7 @@ pub mod latency;
 pub mod masque;
 pub mod mixed;
 pub mod models;
+pub mod psiphon_mgr;
 pub mod security;
 pub mod server;
 pub mod storage;

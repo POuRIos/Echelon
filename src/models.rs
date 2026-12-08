@@ -133,6 +133,18 @@ pub struct LanternPayload {
     pub stale: bool,
     #[serde(default)]
     pub error: Option<String>,
+    #[serde(default)]
+    pub sources_used: Vec<String>,
+    #[serde(default)]
+    pub source_counts: std::collections::HashMap<String, usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct LanternRadianceAccount {
+    pub device_id: String,
+    pub user_id: String,
+    pub pro_token: String,
+    pub created_at: String,
 }
 
 fn default_true() -> bool {
@@ -499,6 +511,10 @@ fn default_appearance() -> String {
     "liquid_glass".into()
 }
 
+fn default_lantern_source() -> String {
+    "all".into()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -519,6 +535,10 @@ pub struct AppSettings {
     pub sub_token: Option<String>,
     #[serde(default)]
     pub core_bin_dir: Option<String>,
+    #[serde(default = "default_lantern_source")]
+    pub lantern_source: String, // all | radiance | worker
+    #[serde(default)]
+    pub custom_lantern_url: Option<String>,
 }
 
 impl Default for AppSettings {
@@ -538,6 +558,8 @@ impl Default for AppSettings {
             masque_api_idx: 0,
             sub_token: None,
             core_bin_dir: None,
+            lantern_source: default_lantern_source(),
+            custom_lantern_url: None,
         }
     }
 }
@@ -614,16 +636,26 @@ pub struct PsiphonPortProbe {
     pub exit_ip: Option<String>,
     pub exit_loc: Option<String>,
     pub detail: String,
+    #[serde(default)]
+    pub protocol: String,
+    #[serde(default)]
+    pub process_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PsiphonDetectReport {
     pub ok: bool,
     pub active_socks: Option<PsiphonPortProbe>,
+    #[serde(default)]
+    pub active_http: Option<PsiphonPortProbe>,
     pub scanned_ports: Vec<PsiphonPortProbe>,
     pub binaries: Vec<CoreBinaryInfo>,
     pub regions: Vec<String>,
     pub recommendation: String,
+    #[serde(default)]
+    pub managed_running: bool,
+    #[serde(default)]
+    pub managed_pid: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

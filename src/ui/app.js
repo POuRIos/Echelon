@@ -88,6 +88,7 @@
     mixAbort: null,
     snapshots: [],
     subFmt: "auto",
+    lanternSource: "all",
     mixLinks: [],
     masqueLinks: [],
     identities: [],
@@ -309,9 +310,15 @@
       vpnRegEu: "🇪🇺 اروپا",
       vpnRegUs: "🇺🇸 آمریکا",
       vpnRegAsia: "🌏 آسیا",
+      vpnExitCountryLbl: "کشور خروجی (Exit Pin)",
+      vpnHopMidLbl: "Hop 2 (میانی / Relay)",
+      vpnConnsTitle: "اتصالات زنده (Active Connections Inspector)",
+      vpnConnsIdle: "برای مشاهده ترافیک زنده و اتصالات فعال، VPN را متصل کنید.",
       cancelBtn: "انصراف",
       vpnQuickAddSubmit: "افزودن و همگام‌سازی",
       vpnChainApplyBtn: "🔄 اعمال زنجیره و اتصال مجدد",
+      vpnChainSwapBtn: "⇄ جابجایی",
+      vpnChainTestBtn: "⚡ تست پینگ زنجیره",
       subMixOverview: "نمای کلی و اشتراک‌گذاری",
       subMixSni: "SNI Spoofing و ضد-DPI",
       subMixExit: "IP خروجی و ادبلاکر",
@@ -540,9 +547,15 @@
       vpnRegEu: "🇪🇺 Europe",
       vpnRegUs: "🇺🇸 Americas",
       vpnRegAsia: "🌏 Asia-Pacific",
+      vpnExitCountryLbl: "Exit Country (Exit Pin)",
+      vpnHopMidLbl: "Hop 2 (Relay)",
+      vpnConnsTitle: "Active Connections Inspector",
+      vpnConnsIdle: "Connect VPN to inspect live connections and routing chains.",
       cancelBtn: "Cancel",
       vpnQuickAddSubmit: "Add & Sync",
       vpnChainApplyBtn: "🔄 Apply Chain & Reconnect",
+      vpnChainSwapBtn: "⇄ Swap Hops",
+      vpnChainTestBtn: "⚡ Test Chain",
       subMixOverview: "Overview & Share",
       subMixSni: "SNI Spoofing & Anti-DPI",
       subMixExit: "Exit Pin & AdBlocker",
@@ -1503,7 +1516,7 @@
       psiphon: {
         enabled: $("psiphonEnabled") ? $("psiphonEnabled").checked : false,
         use_as_exit: $("psiphonUseExit") ? $("psiphonUseExit").checked : false,
-        mode: "local_socks",
+        mode: $("psiphonMode") ? $("psiphonMode").value : "auto",
         socks_host: $("psiphonHost") ? ($("psiphonHost").value.trim() || "127.0.0.1") : "127.0.0.1",
         socks_port: $("psiphonPort") ? (parseInt($("psiphonPort").value, 10) || 1080) : 1080,
         http_port: 8080,
@@ -1606,6 +1619,7 @@
     if (ms.psiphon) {
       if ($("psiphonEnabled")) $("psiphonEnabled").checked = !!ms.psiphon.enabled;
       if ($("psiphonUseExit")) $("psiphonUseExit").checked = !!ms.psiphon.use_as_exit;
+      if ($("psiphonMode") && ms.psiphon.mode) $("psiphonMode").value = ms.psiphon.mode;
       if ($("psiphonHost")) $("psiphonHost").value = ms.psiphon.socks_host || "127.0.0.1";
       if ($("psiphonPort")) $("psiphonPort").value = ms.psiphon.socks_port || 1080;
       if ($("psiphonRegion")) $("psiphonRegion").value = ms.psiphon.region || "DE";
@@ -1915,6 +1929,7 @@
         if ($("exitServer")) $("exitServer").value = entry.tag;
         if ($("exitEnabled")) $("exitEnabled").checked = true;
         switchTab("mixed");
+        setSubPane("mixedSubNav", "tab-mixed", "exit");
         generateMixed();
         toast(`📌 Pinned exit: ${entry.name || entry.tag}`);
       });
@@ -1944,22 +1959,33 @@
     renderQrSvg(state.nodeModalLink, $("nodeModalQr"));
   }
 
-  async function fetchLantern(refresh = false) {
+  async function fetchLantern(refresh = false, sourceOverride = null) {
     setStatus("busy", "Fetching Lantern…");
     $("lErrorBox").innerHTML = "";
+    const src = sourceOverride || state.lanternSource || "all";
     const q = new URLSearchParams();
     const c = $("lCountry").value.trim();
     const ct = $("lCity").value.trim();
     if (c) q.set("country", c);
     if (ct) q.set("city", ct);
+    if (src) q.set("source", src);
     if (refresh) q.set("refresh", "1");
     try {
       const data = await api("/api/lantern/fetch" + (q.toString() ? "?" + q.toString() : ""));
       state.lantern = data;
-      if (state.selectedLanternTags.size === 0 && data.entries) {
-        data.entries.forEach((e) => state.selectedLanternTags.add(e.tag));
+      const newTags = new Set((data.entries || []).map((e) => e.tag));
+      const kept = Array.from(state.selectedLanternTags).filter((t) => newTags.has(t));
+      if (kept.length === 0) {
+        newTags.forEach((t) => state.selectedLanternTags.add(t));
+      } else {
+        state.selectedLanternTags = new Set(kept);
       }
       $("kpiLanternVal").textContent = `${(data.entries || []).length} (${data.country || "IR"})`;
+      if ($("lSourceStatusBadge")) {
+        const sc = data.source_counts || {};
+        const parts = Object.entries(sc).map(([k, v]) => `${k.replace("-official", "").replace("-mirror", "")}: ${v}`);
+        $("lSourceStatusBadge").textContent = parts.length ? `${parts.join(" · ")} | Total ${(data.entries || []).length}` : `${(data.entries || []).length} servers`;
+      }
       renderLanternCards();
       populateExitSelect();
       refreshVpnStatus();
@@ -2032,9 +2058,17 @@
   async function probeExitCandidates() {
     setStatus("busy", "Probing exit servers…");
     if ($("exitProbeBtn")) $("exitProbeBtn").disabled = true;
+    if ($("exitCandidatesReloadBtn")) $("exitCandidatesReloadBtn").disabled = true;
     try {
       const res = await api("/api/exit/candidates?probe=1");
+      const wrap = $("exitCandidatesWrap");
       const box = $("exitCandidatesList");
+      if (wrap) wrap.hidden = false;
+      if ($("exitCandidatesTitle")) {
+        const list = res.entries || [];
+        const okCnt = list.filter((e) => e.ok).length;
+        $("exitCandidatesTitle").textContent = `Exit Server Candidates (${okCnt}/${list.length} reachable)`;
+      }
       if (box) {
         box.hidden = false;
         box.innerHTML = (res.entries || [])
@@ -2056,6 +2090,7 @@
       setStatus("err", "Probe failed");
     } finally {
       if ($("exitProbeBtn")) $("exitProbeBtn").disabled = false;
+      if ($("exitCandidatesReloadBtn")) $("exitCandidatesReloadBtn").disabled = false;
     }
   }
 
@@ -2082,9 +2117,16 @@
     setStatus("busy", "Testing generate_204…");
     try {
       const testUrl = $("latTestUrl") ? $("latTestUrl").value.trim() : "";
-      const psOn = $("psiphonEnabled") && $("psiphonEnabled").checked;
+      const viaMode = $("conn204Via") ? $("conn204Via").value : "direct";
       const body = { test_url: testUrl || null };
-      if (psOn && $("psiphonPort")) {
+      if (viaMode === "vpn") {
+        body.use_active_vpn = true;
+      } else if (viaMode === "psiphon" && $("psiphonPort")) {
+        body.socks_host = $("psiphonHost") ? ($("psiphonHost").value.trim() || "127.0.0.1") : "127.0.0.1";
+        body.socks_port = parseInt($("psiphonPort").value, 10) || 1080;
+        const pMode = $("psiphonMode") ? $("psiphonMode").value : "auto";
+        body.proxy_protocol = pMode === "local_http" ? "http" : "socks5";
+      } else if (viaMode === "direct" && $("psiphonEnabled") && $("psiphonEnabled").checked && !$("conn204Via")) {
         body.socks_host = $("psiphonHost") ? ($("psiphonHost").value.trim() || "127.0.0.1") : "127.0.0.1";
         body.socks_port = parseInt($("psiphonPort").value, 10) || 1080;
       }
@@ -2101,13 +2143,18 @@
   async function runIpLeakAudit() {
     setStatus("busy", "Running IP Leak Audit…");
     try {
-      const h1 = $("auditHop1Port") ? parseInt($("auditHop1Port").value, 10) : 0;
+      let h1 = $("auditHop1Port") ? parseInt($("auditHop1Port").value, 10) : 0;
+      if ((!h1 || h1 <= 0) && vpnState.status?.state === "connected" && vpnState.status?.mixed_port) {
+        h1 = vpnState.status.mixed_port;
+        if ($("auditHop1Port")) $("auditHop1Port").value = h1;
+      }
       const h2 = $("auditHop2Port") ? parseInt($("auditHop2Port").value, 10) : 0;
       const res = await api("/api/network/ip-leak-audit", {
         method: "POST",
         body: JSON.stringify({
           hop1_socks_port: h1 > 0 ? h1 : null,
           hop2_socks_port: h2 > 0 ? h2 : null,
+          use_active_vpn: vpnState.status?.state === "connected",
           settings: collectMixedSettings(),
         }),
       });
@@ -2161,26 +2208,34 @@
     }
   }
 
+  function updatePsiphonBadges(txt, cls = "badge") {
+    [$("psiphonStatusBadge"), $("vpnPsiphonBadge")].forEach((b) => {
+      if (!b) return;
+      b.textContent = txt;
+      b.className = cls;
+    });
+  }
+
   async function detectPsiphon() {
     setStatus("busy", "Detecting Psiphon…");
     try {
       const res = await api("/api/psiphon/detect");
-      const badge = $("psiphonStatusBadge");
       const rec = $("psiphonRecText");
-      if (res.active_socks) {
-        if ($("psiphonHost")) $("psiphonHost").value = res.active_socks.host;
-        if ($("psiphonPort")) $("psiphonPort").value = res.active_socks.port;
+      const hit = res.active_socks || res.active_http;
+      if (hit) {
+        if ($("psiphonHost")) $("psiphonHost").value = hit.host;
+        if ($("psiphonPort")) $("psiphonPort").value = hit.port;
+        if ($("psiphonMode")) $("psiphonMode").value = hit.protocol === "http" ? "local_http" : "local_socks";
         if ($("psiphonEnabled")) $("psiphonEnabled").checked = true;
-        if ($("auditHop2Port")) $("auditHop2Port").value = res.active_socks.port;
-        if (badge) {
-          badge.textContent = `Active :${res.active_socks.port} (${res.active_socks.http_204_ms || 0}ms)`;
-          badge.className = "badge";
-        }
-        generateMixed(false);
-        refreshVpnStatus();
-      } else if (badge) {
-        badge.textContent = (res.binaries && res.binaries.length) ? `Binary Found (${res.binaries[0].kind})` : "Not Running";
-        badge.className = "badge warn";
+        if ($("auditHop2Port")) $("auditHop2Port").value = hit.port;
+        updatePsiphonBadges(`Active :${hit.port} (${hit.protocol || "socks5"} · ${hit.http_204_ms || 0}ms)`, "badge ok");
+        await generateMixed(false);
+        await refreshVpnStatus();
+        toast(res.recommendation || `Psiphon active on :${hit.port} ✓`);
+      } else {
+        const lbl = (res.binaries && res.binaries.length) ? `Binary Found (${res.binaries[0].kind})` : "Not Running";
+        updatePsiphonBadges(lbl, "badge warn");
+        toast(res.recommendation || "No active Psiphon listener detected", true);
       }
       if (rec) {
         rec.hidden = false;
@@ -2198,29 +2253,73 @@
     try {
       const host = $("psiphonHost") ? ($("psiphonHost").value.trim() || "127.0.0.1") : "127.0.0.1";
       const port = $("psiphonPort") ? (parseInt($("psiphonPort").value, 10) || 1080) : 1080;
-      const res = await api("/api/psiphon/probe", { method: "POST", body: JSON.stringify({ host, port }) });
+      const pMode = $("psiphonMode") ? $("psiphonMode").value : "auto";
+      const protocol = pMode === "local_http" ? "http" : pMode === "local_socks" ? "socks5" : "auto";
+      const res = await api("/api/psiphon/probe", {
+        method: "POST",
+        body: JSON.stringify({ host, port, protocol, auto_enable: true }),
+      });
       const p = res.probe || {};
-      const badge = $("psiphonStatusBadge");
       const rec = $("psiphonRecText");
       if (p.ok) {
-        if (badge) {
-          badge.textContent = `204 OK · ${p.http_204_ms}ms · ${p.exit_loc || "?"}`;
-          badge.className = "badge";
-        }
+        if ($("psiphonEnabled")) $("psiphonEnabled").checked = true;
+        if ($("psiphonMode")) $("psiphonMode").value = p.protocol === "http" ? "local_http" : "local_socks";
+        if ($("auditHop2Port")) $("auditHop2Port").value = p.port || port;
+        updatePsiphonBadges(`204 OK · ${p.http_204_ms}ms · ${p.exit_loc || "?"}`, "badge ok");
         if (rec) {
           rec.hidden = false;
           rec.textContent = `Exit IP: ${p.exit_ip || "unknown"} (${p.exit_loc || "?"}) · ${p.detail}`;
         }
-        toast(`Psiphon 204 OK (${p.http_204_ms}ms)`);
+        await generateMixed(false);
+        await refreshVpnStatus();
+        toast(`Psiphon 204 OK (${p.http_204_ms}ms, ${p.protocol || "socks5"}) ✓`);
       } else {
-        if (badge) { badge.textContent = "Offline"; badge.className = "badge err"; }
-        if (rec) { rec.hidden = false; rec.textContent = p.detail || "Psiphon SOCKS5 unreachable"; }
+        updatePsiphonBadges("Offline", "badge err");
+        if (rec) { rec.hidden = false; rec.textContent = p.detail || "Psiphon unreachable"; }
         toast(p.detail || "Psiphon unreachable", true);
       }
       setStatus("ok", t("ready"));
     } catch (e) {
       toast(e.message, true);
       setStatus("err", "Psiphon probe failed");
+    }
+  }
+
+  async function startPsiphonBridge() {
+    setStatus("busy", "Starting Psiphon Bridge…");
+    try {
+      const region = $("psiphonRegion") ? $("psiphonRegion").value : "DE";
+      const port = $("psiphonPort") ? (parseInt($("psiphonPort").value, 10) || 1080) : 1080;
+      const res = await api("/api/psiphon/start", {
+        method: "POST",
+        body: JSON.stringify({ region, port }),
+      });
+      const st = res.status || {};
+      if ($("psiphonHost") && st.host) $("psiphonHost").value = st.host;
+      if ($("psiphonPort") && st.port) $("psiphonPort").value = st.port;
+      if ($("psiphonEnabled")) $("psiphonEnabled").checked = true;
+      if ($("psiphonStopBtn")) $("psiphonStopBtn").hidden = false;
+      if ($("vpnPsiphonStopBtn")) $("vpnPsiphonStopBtn").hidden = false;
+      updatePsiphonBadges(`Running :${st.port} (${st.kind || "psiphon"})`, "badge ok");
+      await generateMixed(false);
+      await refreshVpnStatus();
+      toast(st.detail || "Psiphon Bridge Started ✓");
+      setStatus("ok", t("ready"));
+    } catch (e) {
+      toast(e.message, true);
+      setStatus("err", "Psiphon start failed");
+    }
+  }
+
+  async function stopPsiphonBridge() {
+    try {
+      await api("/api/psiphon/stop", { method: "POST", body: "{}" });
+      if ($("psiphonStopBtn")) $("psiphonStopBtn").hidden = true;
+      if ($("vpnPsiphonStopBtn")) $("vpnPsiphonStopBtn").hidden = true;
+      updatePsiphonBadges("Stopped", "badge warn");
+      toast("Psiphon Bridge stopped");
+    } catch (e) {
+      toast(e.message, true);
     }
   }
 
@@ -3145,12 +3244,12 @@
     ["Open User Identities (Ctrl+3)", () => switchTab("identities")],
     ["Open UDP Protocol Builder (Ctrl+6)", () => switchTab("builder")],
     ["Run R7 System Self-Test", () => { switchTab("settings"); runR7SelfTest(); }],
-    ["Test Google & Antigravity Route Suite", () => { switchTab("mixed"); $("simSuiteBtn").click(); }],
+    ["Test Google & Antigravity Route Suite", () => { switchTab("mixed"); setSubPane("mixedSubNav", "tab-mixed", "advanced"); $("simSuiteBtn").click(); }],
     ["Scan Cloudflare White SNIs & Ports", () => { switchTab("mixed"); runSniPortScan(); }],
-    ["Deep Scan Clean Cloudflare MASQUE IPs", () => { switchTab("latency"); runMasqueScan(); }],
-    ["Run 204 Connectivity Suite", () => { switchTab("latency"); run204Suite(); }],
-    ["Run Dual-Hop IP Leak Audit", () => { switchTab("latency"); runIpLeakAudit(); }],
-    ["Auto-Detect Psiphon Bridge", () => { switchTab("mixed"); detectPsiphon(); }],
+    ["Deep Scan Clean Cloudflare MASQUE IPs", () => { switchTab("latency"); setSubPane("latencySubNav", "tab-latency", "scanner"); runMasqueScan(); }],
+    ["Run 204 Connectivity Suite", () => { switchTab("latency"); setSubPane("latencySubNav", "tab-latency", "audit"); run204Suite(); }],
+    ["Run Dual-Hop IP Leak Audit", () => { switchTab("latency"); setSubPane("latencySubNav", "tab-latency", "audit"); runIpLeakAudit(); }],
+    ["Auto-Detect Psiphon Bridge", () => { switchTab("mixed"); setSubPane("mixedSubNav", "tab-mixed", "exit"); detectPsiphon(); }],
     ["Deep ISP / Google / QUIC Check", () => { switchTab("latency"); runDeepCheck(); }],
     ["Verify Current Config with Local Core", () => { switchTab("mixed"); verifyCurrentOutputWithCore(); }],
     ["Check My IP / Cloudflare WARP Trace", () => { switchTab("latency"); runTrace(); }],
@@ -3184,17 +3283,20 @@
     $("cmdList")._filtered = filtered;
   }
 
-  // ── Built-In Native VPN Panel (AetherGlass v1.1.0) ────────────────────────
+  // ── Built-In Native VPN Panel (AetherGlass v1.2.0) ────────────────────────
   let vpnState = {
     mode: "system_proxy",
     routing_mode: "rule",
     filter: "all",
     regionFilter: "all",
+    chainPreset: "custom_2hop",
+    sortByPing: false,
     pings: {},
     status: null,
     pollTimer: 0,
     lastServerSig: "",
     chainDirty: false,
+    connections: [],
   };
 
   function fmtBytes(n) {
@@ -3246,25 +3348,131 @@
     drawSeries(1, "#60a5fa", "rgba(96, 165, 250, 0.10)");
   }
 
+  function setSubPane(navId, tabId, pane) {
+    const nav = $(navId);
+    const tab = $(tabId);
+    if (!nav || !tab) return;
+    nav.querySelectorAll("[data-subnav]").forEach((b) => b.classList.toggle("active", b.dataset.subnav === pane));
+    tab.querySelectorAll("[data-subpane]").forEach((el) => {
+      el.classList.toggle("sub-hidden", el.dataset.subpane !== pane);
+    });
+  }
+
   function initSubNav(navId, tabId, defaultPane) {
     const nav = $(navId);
     const tab = $(tabId);
     if (!nav || !tab) return;
-    const apply = (pane) => {
-      nav.querySelectorAll("[data-subnav]").forEach((b) => b.classList.toggle("active", b.dataset.subnav === pane));
-      tab.querySelectorAll("[data-subpane]").forEach((el) => {
-        el.classList.toggle("sub-hidden", el.dataset.subpane !== pane);
-      });
-    };
     nav.querySelectorAll("[data-subnav]").forEach((b) => {
-      b.addEventListener("click", () => apply(b.dataset.subnav));
+      b.addEventListener("click", () => setSubPane(navId, tabId, b.dataset.subnav));
     });
-    apply(defaultPane);
+    setSubPane(navId, tabId, defaultPane);
+  }
+
+  function updateChainVisual() {
+    const vis = $("vpnChainVisual");
+    if (!vis) return;
+    const f = $("vpnChainFront")?.value || "Hop 1";
+    const m = $("vpnChainMid")?.value || "Relay";
+    const e = $("vpnChainExit")?.value || "Exit";
+    if ($("vpnChainExitLbl")) {
+      const dict = I18N[state.lang] || I18N.fa;
+      $("vpnChainExitLbl").textContent = vpnState.chainPreset === "custom_3hop"
+        ? (state.lang === "en" ? "Hop 3 (Exit)" : "Hop 3 (خروج / Exit)")
+        : dict.vpnHop2Lbl;
+    }
+    if (vpnState.chainPreset === "custom_3hop") {
+      vis.textContent = `💻 Device ━━▶ ${f} ━━▶ ${m} ━━▶ ${e} ━━▶ 🌐 Web`;
+    } else if (vpnState.chainPreset === "pre_chain") {
+      vis.textContent = `💻 Device ━━▶ 🛡️ ${f} (Pre-Chain) ━━▶ ${e} ━━▶ 🌐 Web`;
+    } else if (vpnState.chainPreset === "post_chain") {
+      vis.textContent = `💻 Device ━━▶ ${f} ━━▶ 🔒 ${e} (Post-Chain) ━━▶ 🌐 Web`;
+    } else {
+      vis.textContent = `💻 Device ━━▶ ${f} ━━▶ ${e} ━━▶ 🌐 Web`;
+    }
+  }
+
+  function renderVpnConnections() {
+    const box = $("vpnConnectionsList");
+    if (!box) return;
+    const conns = vpnState.connections || [];
+    const q = ($("vpnConnSearch")?.value || "").trim().toLowerCase();
+    const filtered = conns.filter((c) => {
+      if (!q) return true;
+      const meta = c.metadata || {};
+      const host = `${meta.host || meta.destinationIP || ""}:${meta.destinationPort || ""}`.toLowerCase();
+      const chains = (c.chains || []).join(" ").toLowerCase();
+      const rule = String(c.rule || "").toLowerCase();
+      return host.includes(q) || chains.includes(q) || rule.includes(q);
+    });
+    if ($("vpnConnCountBadge")) $("vpnConnCountBadge").textContent = String(conns.length);
+    if (vpnState.status?.state !== "connected") {
+      box.innerHTML = `<p class="muted small">${esc(t("vpnConnsIdle"))}</p>`;
+      return;
+    }
+    if (!filtered.length) {
+      box.innerHTML = `<p class="muted small">No active connections matching filter.</p>`;
+      return;
+    }
+    box.innerHTML = filtered.slice(0, 80).map((c) => {
+      const m = c.metadata || {};
+      const host = (m.host || m.destinationIP || "—") + (m.destinationPort ? `:${m.destinationPort}` : "");
+      const net = `${m.network || "tcp"}`;
+      const rule = c.rule || "MATCH";
+      const chain = (c.chains || []).slice().reverse().join(" → ") || "DIRECT";
+      const stats = `↓${fmtBytes(c.download)} ↑${fmtBytes(c.upload)}`;
+      return `<div class="vpn-conn-row">
+        <div class="mono ltr" title="${esc(host)}"><strong>${esc(host)}</strong></div>
+        <div><span class="badge mono">${esc(net)}</span></div>
+        <div class="muted small mono">${esc(rule)}</div>
+        <div class="small mono ltr" title="${esc(chain)}">${esc(chain)}</div>
+        <div class="muted small mono ltr">${esc(stats)}</div>
+        <button class="btn sm" data-close-conn="${esc(c.id)}" type="button" title="Close">✕</button>
+      </div>`;
+    }).join("");
+    box.querySelectorAll("[data-close-conn]").forEach((b) => {
+      b.addEventListener("click", async () => {
+        try {
+          await api(`/api/vpn/connections/${encodeURIComponent(b.dataset.closeConn)}`, { method: "DELETE" });
+          await refreshVpnConnections();
+        } catch (e) { toast(e.message, true); }
+      });
+    });
+  }
+
+  async function refreshVpnConnections() {
+    if (vpnState.status?.state !== "connected") {
+      vpnState.connections = [];
+      renderVpnConnections();
+      return;
+    }
+    try {
+      const res = await api("/api/vpn/connections");
+      vpnState.connections = (res.data && Array.isArray(res.data.connections)) ? res.data.connections : [];
+      renderVpnConnections();
+    } catch (_) {}
+  }
+
+  async function recheckVpnNow() {
+    if (vpnState.status?.state !== "connected") {
+      toast("Connect VPN first to run live recheck", true);
+      return;
+    }
+    setStatus("busy", "Re-probing VPN ping & exit IP…");
+    try {
+      const res = await api("/api/vpn/recheck", { method: "POST", body: "{}" });
+      if (res.status) applyVpnStatus(res.status);
+      toast(`Live Check: ${res.status?.ping_ms || "—"}ms · Exit ${res.status?.exit_ip || "—"}`);
+      setStatus("ok", t("ready"));
+    } catch (e) {
+      toast(e.message, true);
+      setStatus("err", "Recheck failed");
+    }
   }
 
   function renderVpnServers(servers, activeName) {
     const sel = $("vpnServerSelect");
     const fSel = $("vpnChainFront");
+    const mSel = $("vpnChainMid");
     const eSel = $("vpnChainExit");
     const grid = $("vpnServerGrid");
     const q = ($("vpnServerSearch")?.value || "").trim().toLowerCase();
@@ -3287,11 +3495,11 @@
       return `${s.name}:${p?.ping_ms || ""}`;
     }).join("|") + "::" + (activeName || "");
     const activeEl = document.activeElement;
-    const userInteracting = activeEl === sel || activeEl === fSel || activeEl === eSel;
+    const userInteracting = activeEl === sel || activeEl === fSel || activeEl === mSel || activeEl === eSel;
 
     if (!userInteracting && sig !== vpnState.lastServerSig) {
       vpnState.lastServerSig = sig;
-      [sel, fSel, eSel].forEach((s, idx) => {
+      [sel, fSel, mSel, eSel].forEach((s, idx) => {
         if (!s) return;
         const prev = s.value;
         s.innerHTML = "";
@@ -3317,16 +3525,18 @@
           if (idx === 0 && activeName && srv.name === activeName) opt.selected = true;
           else if (prev && srv.name === prev) opt.selected = true;
           else if (!prev && idx === 2 && i === 1) opt.selected = true;
+          else if (!prev && idx === 3 && i === Math.min(2, list.length - 1)) opt.selected = true;
         });
         if (idx === 0 && (activeName === "⚡ Auto-Best" || activeName === "🛡️ Auto-Fallback")) {
           s.value = activeName;
         }
       });
+      updateChainVisual();
     }
 
     if (!grid) return;
     grid.innerHTML = "";
-    const filtered = list
+    let filtered = list
       .filter((srv) => vpnState.filter === "all" || srv.group === vpnState.filter)
       .filter((srv) => vpnState.regionFilter === "all" || srv.region === vpnState.regionFilter)
       .filter((srv) => !q
@@ -3335,6 +3545,13 @@
         || srv.group.toLowerCase().includes(q)
         || (srv.country_code || "").toLowerCase().includes(q)
         || (srv.host || "").toLowerCase().includes(q));
+    if (vpnState.sortByPing) {
+      filtered = [...filtered].sort((a, b) => {
+        const pa = vpnState.pings[a.name]?.ok ? (vpnState.pings[a.name]?.ping_ms || 99999) : 99999;
+        const pb = vpnState.pings[b.name]?.ok ? (vpnState.pings[b.name]?.ping_ms || 99999) : 99999;
+        return pa - pb;
+      });
+    }
 
     if (!filtered.length) {
       grid.innerHTML = `<div class="muted small">${state.lang === "en" ? "No matching servers for this filter. Use + Add Server or Sync Pool." : "سروری با این فیلتر یافت نشد. از «+ افزودن سرور» یا «همگام‌سازی» استفاده کنید."}</div>`;
@@ -3457,10 +3674,37 @@
     if ($("vpnWarpVal")) $("vpnWarpVal").textContent = `WARP: ${st.warp_status || "—"}`;
     if ($("vpnUptimeVal")) $("vpnUptimeVal").textContent = fmtUptime(st.uptime_secs);
     if ($("vpnPortBadge")) $("vpnPortBadge").textContent = `Port: ${st.mixed_port || 17890}`;
+    if ($("vpnLocalProxyAddr")) $("vpnLocalProxyAddr").textContent = `127.0.0.1:${st.mixed_port || 17890}`;
+    if ($("vpnLocalProxyBar")) {
+      $("vpnLocalProxyBar").hidden = !(st.state === "connected" || vpnState.mode === "local_only");
+    }
+    if ($("vpnTunOptsBar")) {
+      $("vpnTunOptsBar").hidden = vpnState.mode !== "tun";
+    }
+    if ($("vpnConnCountBadge") && st.active_connections_count != null) {
+      $("vpnConnCountBadge").textContent = String(st.active_connections_count);
+    }
+    if (st.state === "connected") {
+      if (st.mode) {
+        vpnState.mode = st.mode;
+        $("vpnModeSeg")?.querySelectorAll("button").forEach((x) => x.classList.toggle("active", x.dataset.vmode === st.mode));
+      }
+      if (st.routing_mode) {
+        vpnState.routing_mode = st.routing_mode;
+        $("vpnRouteSeg")?.querySelectorAll("button").forEach((x) => x.classList.toggle("active", x.dataset.vroute === st.routing_mode));
+      }
+      if ($("vpnMixedPort") && st.mixed_port && document.activeElement !== $("vpnMixedPort")) {
+        $("vpnMixedPort").value = st.mixed_port;
+      }
+      if ($("vpnChainEnabled") && typeof st.chain_enabled === "boolean") {
+        $("vpnChainEnabled").checked = st.chain_enabled;
+      }
+    }
     drawTrafficSparkline(st.traffic_history);
     if (Array.isArray(st.available_servers)) {
       renderVpnServers(st.available_servers, st.server_name || $("vpnServerSelect")?.value);
     }
+    updateChainVisual();
   }
 
   async function refreshVpnStatus() {
@@ -3542,16 +3786,23 @@
         mode: vpnState.mode,
         routing_mode: vpnState.routing_mode,
         chain_enabled: !!$("vpnChainEnabled")?.checked,
+        chain_preset: vpnState.chainPreset || "custom_2hop",
         chain_front_name: $("vpnChainFront")?.value || null,
+        chain_mid_name: vpnState.chainPreset === "custom_3hop" ? ($("vpnChainMid")?.value || null) : null,
         chain_exit_name: $("vpnChainExit")?.value || null,
         mixed_port: parseInt($("vpnMixedPort")?.value || "17890", 10) || 17890,
         allow_lan: !!$("vpnAllowLan")?.checked,
         auto_failover: $("vpnAutoFailover") ? $("vpnAutoFailover").checked : true,
+        exit_pin_country: $("vpnExitPinCountry")?.value || null,
+        tun_stack: $("vpnTunStack")?.value || "mixed",
+        tun_mtu: parseInt($("vpnTunMtu")?.value || "1500", 10) || 1500,
+        strict_route: $("vpnStrictRoute") ? $("vpnStrictRoute").checked : true,
       };
       const res = await api("/api/vpn/connect", { method: "POST", body: JSON.stringify(payload) });
       vpnState.chainDirty = false;
       if (res.status) applyVpnStatus(res.status);
       refreshVpnLogs();
+      refreshVpnConnections();
       toast("VPN Connected");
     } catch (e) {
       refreshVpnStatus();
@@ -3565,7 +3816,83 @@
     initSubNav("latencySubNav", "tab-latency", "scanner");
     if ($("vpnPowerOrb")) $("vpnPowerOrb").addEventListener("click", toggleVpnConnection);
     if ($("vpnRefreshLogsBtn")) $("vpnRefreshLogsBtn").addEventListener("click", refreshVpnLogs);
+    if ($("vpnCopyLogsBtn")) $("vpnCopyLogsBtn").addEventListener("click", () => copyText($("vpnLogsBox")?.textContent || ""));
     if ($("vpnSyncBtn")) $("vpnSyncBtn").addEventListener("click", () => syncVpnPool(true));
+    if ($("vpnPoolReloadBtn")) $("vpnPoolReloadBtn").addEventListener("click", () => syncVpnPool(true));
+    if ($("vpnRecheckPingBtn")) $("vpnRecheckPingBtn").addEventListener("click", recheckVpnNow);
+    if ($("vpnRecheckIpBtn")) $("vpnRecheckIpBtn").addEventListener("click", recheckVpnNow);
+    if ($("vpnSortPingBtn")) {
+      $("vpnSortPingBtn").addEventListener("click", () => {
+        vpnState.sortByPing = !vpnState.sortByPing;
+        $("vpnSortPingBtn").classList.toggle("primary", vpnState.sortByPing);
+        if (vpnState.status?.available_servers) {
+          renderVpnServers(vpnState.status.available_servers, $("vpnServerSelect")?.value);
+        }
+      });
+    }
+    if ($("vpnCopyHttpBtn")) $("vpnCopyHttpBtn").addEventListener("click", () => copyText(`http://127.0.0.1:${$("vpnMixedPort")?.value || 17890}`));
+    if ($("vpnCopySocksBtn")) $("vpnCopySocksBtn").addEventListener("click", () => copyText(`socks5://127.0.0.1:${$("vpnMixedPort")?.value || 17890}`));
+    if ($("vpnCopyPsEnvBtn")) {
+      $("vpnCopyPsEnvBtn").addEventListener("click", () => {
+        const p = $("vpnMixedPort")?.value || 17890;
+        copyText(`$env:HTTP_PROXY="http://127.0.0.1:${p}"; $env:HTTPS_PROXY="http://127.0.0.1:${p}"`);
+      });
+    }
+    if ($("vpnConnRefreshBtn")) $("vpnConnRefreshBtn").addEventListener("click", refreshVpnConnections);
+    if ($("vpnConnSearch")) $("vpnConnSearch").addEventListener("input", renderVpnConnections);
+    if ($("vpnFlushDnsBtn")) {
+      $("vpnFlushDnsBtn").addEventListener("click", async () => {
+        try {
+          await api("/api/vpn/flush-dns", { method: "POST", body: "{}" });
+          toast("Fake-IP DNS cache flushed ✓");
+        } catch (e) { toast(e.message, true); }
+      });
+    }
+    if ($("vpnConnCloseAllBtn")) {
+      $("vpnConnCloseAllBtn").addEventListener("click", async () => {
+        try {
+          await api("/api/vpn/connections", { method: "DELETE" });
+          await refreshVpnConnections();
+          toast("Closed all active connections ✓");
+        } catch (e) { toast(e.message, true); }
+      });
+    }
+    if ($("vpnChainPresetBar")) {
+      $("vpnChainPresetBar").querySelectorAll("[data-cpreset]").forEach((b) => {
+        b.addEventListener("click", () => {
+          vpnState.chainPreset = b.dataset.cpreset || "custom_2hop";
+          $("vpnChainPresetBar").querySelectorAll("[data-cpreset]").forEach((x) => x.classList.toggle("active", x === b));
+          if ($("vpnChainMidWrap")) $("vpnChainMidWrap").hidden = vpnState.chainPreset !== "custom_3hop";
+          if ($("vpnChainEnabled") && !$("vpnChainEnabled").checked) $("vpnChainEnabled").checked = true;
+          vpnState.chainDirty = true;
+          if ($("vpnChainApplyBtn")) $("vpnChainApplyBtn").hidden = !(vpnState.status?.state === "connected");
+          updateChainVisual();
+        });
+      });
+    }
+    if ($("vpnChainSwapBtn")) {
+      $("vpnChainSwapBtn").addEventListener("click", () => {
+        const f = $("vpnChainFront");
+        const e = $("vpnChainExit");
+        if (f && e && f.value && e.value) {
+          const tmp = f.value;
+          f.value = e.value;
+          e.value = tmp;
+          vpnState.chainDirty = true;
+          if ($("vpnChainApplyBtn")) $("vpnChainApplyBtn").hidden = !(vpnState.status?.state === "connected");
+          updateChainVisual();
+        }
+      });
+    }
+    if ($("vpnChainTestBtn")) {
+      $("vpnChainTestBtn").addEventListener("click", async () => {
+        if ($("vpnPingAllBtn")) $("vpnPingAllBtn").click();
+      });
+    }
+    if ($("vpnPsiphonDetectBtn")) $("vpnPsiphonDetectBtn").addEventListener("click", detectPsiphon);
+    if ($("vpnPsiphonProbeBtn")) $("vpnPsiphonProbeBtn").addEventListener("click", probePsiphon);
+    if ($("vpnPsiphonStartBtn")) $("vpnPsiphonStartBtn").addEventListener("click", startPsiphonBridge);
+    if ($("vpnPsiphonStopBtn")) $("vpnPsiphonStopBtn").addEventListener("click", stopPsiphonBridge);
     if ($("vpnQuickAddToggleBtn") && $("vpnQuickAddBox")) {
       $("vpnQuickAddToggleBtn").addEventListener("click", () => {
         $("vpnQuickAddBox").hidden = !$("vpnQuickAddBox").hidden;
@@ -3619,19 +3946,20 @@
         }
       });
     }
-    ["vpnChainEnabled", "vpnChainFront", "vpnChainExit"].forEach((id) => {
+    ["vpnChainEnabled", "vpnChainFront", "vpnChainMid", "vpnChainExit"].forEach((id) => {
       if ($(id)) {
         $(id).addEventListener("change", () => {
           const same = $("vpnChainEnabled")?.checked
             && $("vpnChainFront")?.value
             && $("vpnChainFront").value === $("vpnChainExit")?.value;
           if (same) {
-            toast("Hop 1 (Entry) and Hop 2 (Exit) must be different servers", true);
+            toast("Hop 1 (Entry) and Exit Hop must be different servers", true);
           }
           vpnState.chainDirty = true;
           if ($("vpnChainApplyBtn")) {
             $("vpnChainApplyBtn").hidden = !(vpnState.status?.state === "connected" && vpnState.chainDirty);
           }
+          updateChainVisual();
         });
       }
     });
@@ -3692,6 +4020,12 @@
         if ($("vpnElevateBtn")) {
           $("vpnElevateBtn").hidden = !!(vpnState.status?.is_admin) || vpnState.mode !== "tun";
         }
+        if ($("vpnTunOptsBar")) {
+          $("vpnTunOptsBar").hidden = vpnState.mode !== "tun";
+        }
+        if ($("vpnLocalProxyBar")) {
+          $("vpnLocalProxyBar").hidden = !(vpnState.mode === "local_only" || vpnState.status?.state === "connected");
+        }
       }));
     }
     if ($("vpnRouteSeg")) {
@@ -3721,6 +4055,9 @@
         if (vpnState.status?.state === "connected" || vpnState.status?.state === "connecting") {
           refreshVpnStatus();
           refreshVpnLogs();
+          if (vpnState.status?.state === "connected" && $("tab-vpn")?.classList.contains("active")) {
+            refreshVpnConnections();
+          }
         }
       }, 2000);
     }
@@ -3745,6 +4082,14 @@
     applyAppearance(state.settings.appearance || "liquid_glass");
     $("sPort").value = state.settings.port || 8787;
     $("sAutoRefresh").value = state.settings.auto_refresh_mins ?? 15;
+    if ($("sLanternSource")) {
+      $("sLanternSource").value = state.settings.lantern_source || "all";
+      state.lanternSource = state.settings.lantern_source || "all";
+      if ($("lSourceBar")) {
+        $("lSourceBar").querySelectorAll("[data-lsource]").forEach((x) => x.classList.toggle("active", x.dataset.lsource === state.lanternSource));
+      }
+    }
+    if ($("sCustomLanternUrl")) $("sCustomLanternUrl").value = state.settings.custom_lantern_url || "";
     if ($("sSubToken")) $("sSubToken").value = state.settings.sub_token || "";
     if ($("sCoreBinDir")) $("sCoreBinDir").value = state.settings.core_bin_dir || "";
     $("sLanShare").checked = !!state.settings.lan_share;
@@ -3868,7 +4213,8 @@
     }
     ["mixIncMasque", "mixIncLantern", "mixIncCustom", "mixAdBlock", "mixBlockQuic", "mixChainMode", "mixRoutingMode", "mixFormat",
       "exitEnabled", "exitServer", "exitCountry", "exitViaMasque", "exitStrict", "exitSvcGoogle", "exitSvcAntigravity", "exitSvcGemini", "exitSvcYoutube", "exitCustomDomains",
-      "psiphonEnabled", "psiphonUseExit", "psiphonHost", "psiphonPort", "psiphonRegion",
+      "psiphonEnabled", "psiphonUseExit", "psiphonMode", "psiphonHost", "psiphonPort", "psiphonRegion",
+      "spoofEnabled", "spoofSni", "spoofReplaceSni", "spoofTlsFrag", "spoofRecFrag", "spoofPadding", "spoofUtls", "spoofFragLen", "spoofFragInt", "spoofAllowInsecure", "spoofApplyMasque", "spoofApplyProxies",
       "abMode", "abSilentDrop", "abAntiBypass", "abDnsNoError", "abWhitelist", "abBlacklist", "abCustomLists",
       "tunEnabled", "tunStack", "clashPort", "singboxPort", "allowLan", "dnsStrategy", "clashDash", "urlTestInt", "strictExitDns"
     ].forEach((id) => {
@@ -4341,20 +4687,27 @@
       toast("Cleared pinned IPs");
     });
 
+    let masqueMixTimer = 0;
+    const queueMixedFromMasque = () => {
+      clearTimeout(masqueMixTimer);
+      masqueMixTimer = setTimeout(() => { generateMixed(false); }, 350);
+    };
     ["mPrivKey", "mPubKey", "mIpv4", "mIpv6", "mNodeName", "mMtu", "mKeepAlive"].forEach((id) => {
-      $(id).addEventListener("input", () => generateMasque().catch(() => {}));
+      $(id).addEventListener("input", () => { generateMasque().catch(() => {}); queueMixedFromMasque(); });
     });
     ["mMode", "mCount", "mRegion", "mEndpoint", "mPort", "mSni", "mDns", "mWithV6", "mFragment", "mL4", "mGeoSource", "mHdMode", "mMahsaFmt", "mNoise"].forEach((id) => {
       $(id).addEventListener("change", () => {
         if (id === "mSni" && $("mCustomSni")) $("mCustomSni").value = "";
         generateMasque().catch(() => {});
         updateTopology();
+        queueMixedFromMasque();
       });
     });
     if ($("mCustomSni")) {
       $("mCustomSni").addEventListener("input", () => {
         generateMasque().catch(() => {});
         updateTopology();
+        queueMixedFromMasque();
       });
     }
     if ($("mixWhiteSniChips")) {
@@ -4396,7 +4749,11 @@
           body: JSON.stringify({ mode: $("mMode") ? $("mMode").value : "h2" }),
         });
         lastSniScan = res;
-        if ($("sniPortScanCard")) $("sniPortScanCard").hidden = false;
+        setSubPane("mixedSubNav", "tab-mixed", "sni");
+        if ($("sniPortScanCard")) {
+          $("sniPortScanCard").hidden = false;
+          $("sniPortScanCard").scrollIntoView({ behavior: "smooth", block: "nearest" });
+        }
         if ($("sniPortScanSummary")) $("sniPortScanSummary").textContent = res.summary || "";
         if ($("sniScanPortsGrid")) {
           $("sniScanPortsGrid").innerHTML = (res.ports || []).map((p) => {
@@ -4458,6 +4815,7 @@
       }
     }
     if ($("scanSniPortsBtn")) $("scanSniPortsBtn").addEventListener("click", runSniPortScan);
+    if ($("rescanSniPortsBtn")) $("rescanSniPortsBtn").addEventListener("click", runSniPortScan);
     if ($("latScanSniPortsBtn")) $("latScanSniPortsBtn").addEventListener("click", () => { switchTab("mixed"); runSniPortScan(); });
     if ($("closeSniScanBtn")) $("closeSniScanBtn").addEventListener("click", () => { if ($("sniPortScanCard")) $("sniPortScanCard").hidden = true; });
     if ($("applyBestWhiteBtn")) {
@@ -4466,7 +4824,9 @@
         if (lastSniScan.best_port && $("mPort")) $("mPort").value = String(lastSniScan.best_port);
         if (lastSniScan.best_sni && $("mSni")) {
           if ($("mCustomSni")) $("mCustomSni").value = "";
-          $("mSni").value = lastSniScan.best_sni;
+          const hasOpt = Array.from($("mSni").options).some((o) => o.value === lastSniScan.best_sni);
+          if (hasOpt) $("mSni").value = lastSniScan.best_sni;
+          else if ($("mCustomSni")) $("mCustomSni").value = lastSniScan.best_sni;
         }
         generateMixed(true);
         toast(`Applied best white combo: :${lastSniScan.best_port} + ${lastSniScan.best_sni} ✓`);
@@ -4479,6 +4839,33 @@
     // Lantern Live
     $("lFetchBtn").addEventListener("click", () => fetchLantern(false));
     $("lRefreshBtn").addEventListener("click", () => fetchLantern(true));
+    if ($("lSourceBar")) {
+      $("lSourceBar").querySelectorAll("[data-lsource]").forEach((b) => {
+        b.addEventListener("click", () => {
+          state.lanternSource = b.dataset.lsource || "all";
+          $("lSourceBar").querySelectorAll("[data-lsource]").forEach((x) => x.classList.toggle("active", x === b));
+          fetchLantern(true, state.lanternSource);
+        });
+      });
+    }
+    if ($("lRenewAccountBtn")) {
+      $("lRenewAccountBtn").addEventListener("click", async () => {
+        try {
+          const r = await api("/api/lantern/renew-account", { method: "POST", body: "{}" });
+          toast(`Renewed Lantern identity (userId=${r.user_id || "?"}) ✓`);
+          await fetchLantern(true, state.lanternSource);
+        } catch (e) { toast(e.message, true); }
+      });
+    }
+    if ($("lPingLanternBtn")) {
+      $("lPingLanternBtn").addEventListener("click", () => {
+        switchTab("latency");
+        setSubPane("latencySubNav", "tab-latency", "scanner");
+        state.latFilter = "lantern";
+        $("latFilterBar")?.querySelectorAll("[data-lfilter]").forEach((x) => x.classList.toggle("active", x.dataset.lfilter === "lantern"));
+        runLatency();
+      });
+    }
     $("lSelectAllBtn").addEventListener("click", () => {
       if (state.lantern && state.lantern.entries) {
         state.lantern.entries.forEach((e) => state.selectedLanternTags.add(e.tag));
@@ -4512,15 +4899,31 @@
 
     // Latency, Scanner, Trace, 204 Suite, Psiphon & IP-Leak Audit
     $("runLatencyBtn").addEventListener("click", runLatency);
-    if ($("run204SuiteBtn")) $("run204SuiteBtn").addEventListener("click", run204Suite);
+    if ($("latReloadPingBtn")) $("latReloadPingBtn").addEventListener("click", runLatency);
+    if ($("latReloadScanBtn")) $("latReloadScanBtn").addEventListener("click", runMasqueScan);
+    if ($("run204SuiteBtn")) $("run204SuiteBtn").addEventListener("click", () => { setSubPane("latencySubNav", "tab-latency", "audit"); run204Suite(); });
     if ($("conn204RunBtn")) $("conn204RunBtn").addEventListener("click", run204Suite);
-    if ($("runIpLeakAuditBtn")) $("runIpLeakAuditBtn").addEventListener("click", runIpLeakAudit);
+    if ($("conn204ReloadBtn")) $("conn204ReloadBtn").addEventListener("click", run204Suite);
+    if ($("runIpLeakAuditBtn")) $("runIpLeakAuditBtn").addEventListener("click", () => { setSubPane("latencySubNav", "tab-latency", "audit"); runIpLeakAudit(); });
     if ($("auditRunCardBtn")) $("auditRunCardBtn").addEventListener("click", runIpLeakAudit);
+    if ($("auditReloadBtn")) $("auditReloadBtn").addEventListener("click", runIpLeakAudit);
+    if ($("auditUseVpnBtn")) {
+      $("auditUseVpnBtn").addEventListener("click", () => {
+        const p = vpnState.status?.mixed_port || 17890;
+        if ($("auditHop1Port")) $("auditHop1Port").value = p;
+        toast(`Set Hop 1 to AetherGlass VPN port :${p}`);
+      });
+    }
     if ($("psiphonDetectBtn")) $("psiphonDetectBtn").addEventListener("click", detectPsiphon);
     if ($("psiphonProbeBtn")) $("psiphonProbeBtn").addEventListener("click", probePsiphon);
+    if ($("psiphonStartBtn")) $("psiphonStartBtn").addEventListener("click", startPsiphonBridge);
+    if ($("psiphonStopBtn")) $("psiphonStopBtn").addEventListener("click", stopPsiphonBridge);
+    if ($("exitCandidatesReloadBtn")) $("exitCandidatesReloadBtn").addEventListener("click", probeExitCandidates);
     $("runScanBtn").addEventListener("click", runMasqueScan);
-    $("runTraceBtn").addEventListener("click", runTrace);
-    if ($("runDeepCheckBtn")) $("runDeepCheckBtn").addEventListener("click", runDeepCheck);
+    $("runTraceBtn").addEventListener("click", () => { setSubPane("latencySubNav", "tab-latency", "audit"); runTrace(); });
+    if ($("traceReloadBtn")) $("traceReloadBtn").addEventListener("click", runTrace);
+    if ($("runDeepCheckBtn")) $("runDeepCheckBtn").addEventListener("click", () => { setSubPane("latencySubNav", "tab-latency", "audit"); runDeepCheck(); });
+    if ($("deepCheckReloadBtn")) $("deepCheckReloadBtn").addEventListener("click", runDeepCheck);
     if ($("autoOptimizeBtn")) $("autoOptimizeBtn").addEventListener("click", runAutoOptimize);
     if ($("exportLatCsvBtn")) $("exportLatCsvBtn").addEventListener("click", exportLatCsv);
     if ($("mixCoreVerifyBtn")) $("mixCoreVerifyBtn").addEventListener("click", verifyCurrentOutputWithCore);
@@ -4593,6 +4996,8 @@
         lang: $("sLang").value,
         port: parseInt($("sPort").value, 10) || 8787,
         auto_refresh_mins: parseInt($("sAutoRefresh").value, 10) || 0,
+        lantern_source: $("sLanternSource") ? $("sLanternSource").value : "all",
+        custom_lantern_url: $("sCustomLanternUrl") ? ($("sCustomLanternUrl").value.trim() || null) : null,
         sub_token: $("sSubToken") ? ($("sSubToken").value.trim() || null) : null,
         core_bin_dir: $("sCoreBinDir") ? ($("sCoreBinDir").value.trim() || null) : null,
         lan_share: $("sLanShare").checked,
@@ -4609,6 +5014,7 @@
     });
 
     $("openDataDirBtn").addEventListener("click", () => api("/api/native/open-data-dir", { method: "POST", body: "{}" }));
+    if ($("sRefreshDiagBtn")) $("sRefreshDiagBtn").addEventListener("click", () => loadDiagnostics().then(() => toast("Diagnostics refreshed ✓")));
     $("clearAuditBtn").addEventListener("click", async () => {
       await api("/api/audit/clear", { method: "POST", body: "{}" });
       await loadDiagnostics();

@@ -407,6 +407,117 @@ pub async fn socks5_http_get(
     }
 }
 
+/// Pure-Rust HTTP Proxy (`GET http://...`) prober.
+/// Returns `(status_code, body, real_delay_ms)`.
+pub async fn http_proxy_get(
+    proxy_host: &str,
+    proxy_port: u16,
+    target_host: &str,
+    target_port: u16,
+    path: &str,
+    timeout_ms: u64,
+) -> Result<(u16, String, u64), String> {
+    let proxy_addr = format_sock_addr(proxy_host.trim(), proxy_port);
+    let fut = async move {
+        let mut stream = TcpStream::connect(&proxy_addr)
+            .await
+            .map_err(|e| format!("HTTP proxy connect failed ({proxy_addr}): {e}"))?;
+
+        if target_host.contains('\r')
+            || target_host.contains('\n')
+            || path.contains('\r')
+            || path.contains('\n')
+        {
+            return Err("Invalid CR/LF in HTTP target".into());
+        }
+        let req_path = if path.starts_with('/') {
+            path.to_string()
+        } else {
+            format!("/{path}")
+        };
+        let host_hdr = if target_host.contains(':') && !target_host.starts_with('[') {
+            if target_port == 80 {
+                format!("[{target_host}]")
+            } else {
+                format!("[{target_host}]:{target_port}")
+            }
+        } else if target_port == 80 {
+            target_host.to_string()
+        } else {
+            format!("{target_host}:{target_port}")
+        };
+        let full_url = format!("http://{host_hdr}{req_path}");
+        let http_req = format!(
+            "GET {full_url} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: AetherGlass/1.2.0\r\nAccept: */*\r\nProxy-Connection: close\r\nConnection: close\r\n\r\n"
+        );
+        let t0 = Instant::now();
+        stream
+            .write_all(http_req.as_bytes())
+            .await
+            .map_err(|e| format!("HTTP proxy write failed: {e}"))?;
+
+        let mut buf = Vec::with_capacity(4096);
+        let mut chunk = [0u8; 2048];
+        loop {
+            let n = stream
+                .read(&mut chunk)
+                .await
+                .map_err(|e| format!("HTTP proxy read failed: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            let take = n.min(16 * 1024 - buf.len());
+            buf.extend_from_slice(&chunk[..take]);
+            if buf.len() >= 16 * 1024 {
+                break;
+            }
+            if let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head_str = String::from_utf8_lossy(&buf[..hdr_end]);
+                let status_code = head_str
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .and_then(|s| s.parse::<u16>().ok());
+                if matches!(status_code, Some(204 | 304)) {
+                    break;
+                }
+                let content_len = head_str.lines().find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    if k.trim().eq_ignore_ascii_case("content-length") {
+                        v.trim().parse::<usize>().ok()
+                    } else {
+                        None
+                    }
+                });
+                if let Some(cl) = content_len {
+                    let body_len = buf.len().saturating_sub(hdr_end + 4);
+                    if body_len >= cl {
+                        break;
+                    }
+                }
+            }
+        }
+        let elapsed_ms = t0.elapsed().as_millis().max(1) as u64;
+        let text = String::from_utf8_lossy(&buf).into_owned();
+        let status_line = text.lines().next().unwrap_or("");
+        let status = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .ok_or_else(|| format!("Malformed HTTP proxy response: {status_line}"))?;
+        let body = text
+            .split_once("\r\n\r\n")
+            .map(|(_, b)| b.to_string())
+            .unwrap_or_default();
+        Ok((status, body, elapsed_ms))
+    };
+
+    match tokio::time::timeout(Duration::from_millis(timeout_ms), fut).await {
+        Ok(res) => res,
+        Err(_) => Err(format!("HTTP proxy timeout ({timeout_ms}ms)")),
+    }
+}
+
 pub async fn probe_http_204_direct(url: &str, timeout_ms: u64) -> Result<(u16, u64), String> {
     let client = shared_http_client()?;
     let t0 = Instant::now();
@@ -423,12 +534,23 @@ pub async fn run_connectivity_suite(
     custom_url: Option<&str>,
     socks_proxy: Option<(&str, u16)>,
 ) -> Vec<ConnectivityProbeResult> {
+    run_connectivity_suite_with_proto(
+        custom_url,
+        socks_proxy.map(|(h, p)| (h, p, "socks5")),
+    )
+    .await
+}
+
+pub async fn run_connectivity_suite_with_proto(
+    custom_url: Option<&str>,
+    proxy: Option<(&str, u16, &str)>,
+) -> Vec<ConnectivityProbeResult> {
     let mut list: Vec<(String, String)> = DEFAULT_CONNECTIVITY_URLS
         .iter()
         .map(|(n, u)| {
-            if socks_proxy.is_some() && *u == "https://www.gstatic.com/generate_204" {
+            if proxy.is_some() && *u == "https://www.gstatic.com/generate_204" {
                 (
-                    "Google Static 204 (HTTP via SOCKS5)".to_string(),
+                    "Google Static 204 (HTTP via Proxy)".to_string(),
                     "http://www.gstatic.com/generate_204".to_string(),
                 )
             } else {
@@ -442,16 +564,22 @@ pub async fn run_connectivity_suite(
         }
     }
 
-    let socks_owned = socks_proxy.map(|(h, p)| (h.to_string(), p));
+    let proxy_owned = proxy.map(|(h, p, pr)| (h.to_string(), p, pr.to_ascii_lowercase()));
     let mut handles = Vec::with_capacity(list.len());
     for (name, url) in list {
-        let sp = socks_owned.clone();
+        let sp = proxy_owned.clone();
         handles.push(tokio::spawn(async move {
-            if let Some((sh, sp_port)) = sp {
-                let via = format!("socks5://{sh}:{sp_port}");
+            if let Some((sh, sp_port, proto)) = sp {
+                let is_http = proto == "http";
+                let via = format!("{}://{sh}:{sp_port}", if is_http { "http" } else { "socks5" });
                 match parse_http_url_parts(&url) {
                     Ok((false, host, port, path)) => {
-                        match socks5_http_get(&sh, sp_port, &host, port, &path, 4500).await {
+                        let res = if is_http {
+                            http_proxy_get(&sh, sp_port, &host, port, &path, 5000).await
+                        } else {
+                            socks5_http_get(&sh, sp_port, &host, port, &path, 5000).await
+                        };
+                        match res {
                             Ok((code, body, ms)) => {
                                 let low = body.to_ascii_lowercase();
                                 let ok = code == 204
@@ -465,7 +593,10 @@ pub async fn run_connectivity_suite(
                                     status_code: Some(code),
                                     latency_ms: Some(ms),
                                     via,
-                                    detail: format!("SOCKS5 Real-Delay HTTP {code} ({ms}ms)"),
+                                    detail: format!(
+                                        "{} Real-Delay HTTP {code} ({ms}ms)",
+                                        if is_http { "HTTP" } else { "SOCKS5" }
+                                    ),
                                 }
                             }
                             Err(e) => ConnectivityProbeResult {
@@ -486,7 +617,7 @@ pub async fn run_connectivity_suite(
                         status_code: None,
                         latency_ms: None,
                         via,
-                        detail: "Skipped: HTTPS URL cannot be probed over raw HTTP-over-SOCKS5; use http:// URL".into(),
+                        detail: "Skipped: HTTPS URL requires plain http:// for raw proxy 204 probe".into(),
                     },
                     Err(e) => ConnectivityProbeResult {
                         name,
@@ -556,93 +687,60 @@ pub async fn run_latency_probes(targets: Vec<LatencyTarget>) -> Vec<LatencyResul
 
 pub async fn run_precision_latency_probes(
     targets: Vec<LatencyTarget>,
-    test_url: &str,
+    _test_url: &str,
 ) -> Vec<LatencyResult> {
-    let (test_host, test_port, test_path) = match parse_http_url_parts(test_url) {
-        Ok((_, h, p, path)) => (h, p, path),
-        Err(_) => (
-            "connectivitycheck.gstatic.com".to_string(),
-            80,
-            "/generate_204".to_string(),
-        ),
-    };
-
     let sem = Arc::new(Semaphore::new(16));
     let mut handles = Vec::with_capacity(targets.len());
 
     for target in targets {
         let permit = sem.clone();
-        let t_host = test_host.clone();
-        let t_path = test_path.clone();
         handles.push(tokio::spawn(async move {
             let _guard = permit.acquire().await.ok();
 
             if target.transport == "socks5"
                 || target.protocol.eq_ignore_ascii_case("socks5")
+                || target.protocol.eq_ignore_ascii_case("http")
                 || target.source == "psiphon"
             {
-                let mut samples = Vec::new();
-                let mut last_status = None;
-                let mut last_err = None;
-                let max_attempts = 3u8;
-                let mut made_attempts = 0u8;
-                for i in 0..max_attempts {
-                    made_attempts += 1;
-                    match socks5_http_get(
-                        &target.host,
-                        target.port,
-                        &t_host,
-                        if test_port == 443 { 80 } else { test_port },
-                        &t_path,
-                        3500,
-                    )
-                    .await
-                    {
-                        Ok((code, _, ms)) => {
-                            last_status = Some(code);
-                            if code == 204 || code == 200 {
-                                samples.push(ms);
-                            } else {
-                                last_err = Some(format!("HTTP {code}"));
-                            }
-                        }
-                        Err(e) => {
-                            last_err = Some(e);
-                            if i == 0 {
-                                break;
-                            }
-                        }
-                    }
-                    if i + 1 < max_attempts {
-                        tokio::time::sleep(Duration::from_millis(45)).await;
-                    }
-                }
-                if !samples.is_empty() {
-                    let denom = (made_attempts as usize).max(1);
-                    let loss_pct = ((denom.saturating_sub(samples.len()) * 100) / denom) as u8;
-                    let (min_ms, avg, p95_ms, jitter) = summarize_samples(&samples);
-                    let grade = compute_quality_grade(true, Some(avg), Some(jitter), loss_pct);
+                let pref = if target.protocol.eq_ignore_ascii_case("http") {
+                    "http"
+                } else {
+                    "socks5"
+                };
+                let probe = probe_psiphon_endpoint(&target.host, target.port, pref, 4500).await;
+                if probe.ok {
+                    let ms = probe.http_204_ms.unwrap_or(1);
+                    let grade = compute_quality_grade(true, Some(ms), Some(0), 0);
+                    let method = if probe.protocol == "http" {
+                        "http_proxy_204"
+                    } else {
+                        "socks5_204"
+                    };
                     LatencyResult {
                         id: target.id,
                         name: target.name,
                         host: target.host,
                         port: target.port,
                         source: target.source,
-                        protocol: target.protocol,
+                        protocol: if probe.protocol.is_empty() {
+                            target.protocol
+                        } else {
+                            probe.protocol
+                        },
                         transport: target.transport,
-                        latency_ms: Some(avg),
+                        latency_ms: Some(ms),
                         ok: true,
                         error: None,
-                        min_ms: Some(min_ms),
-                        jitter_ms: Some(jitter),
-                        attempts: made_attempts,
-                        p95_ms: Some(p95_ms),
-                        loss_pct,
-                        http_status: last_status,
-                        real_delay_ms: Some(avg),
-                        probe_method: "socks5_204".into(),
+                        min_ms: Some(ms),
+                        jitter_ms: Some(0),
+                        attempts: 1,
+                        p95_ms: Some(ms),
+                        loss_pct: 0,
+                        http_status: probe.http_status,
+                        real_delay_ms: Some(ms),
+                        probe_method: method.into(),
                         grade,
-                        exit_ip: None,
+                        exit_ip: probe.exit_ip,
                     }
                 } else {
                     LatencyResult {
@@ -655,15 +753,15 @@ pub async fn run_precision_latency_probes(
                         transport: target.transport,
                         latency_ms: None,
                         ok: false,
-                        error: last_err.or_else(|| Some("SOCKS5 204 failed".into())),
+                        error: Some(probe.detail),
                         min_ms: None,
                         jitter_ms: None,
                         attempts: 1,
                         p95_ms: None,
                         loss_pct: 100,
-                        http_status: last_status,
+                        http_status: probe.http_status,
                         real_delay_ms: None,
-                        probe_method: "socks5_204".into(),
+                        probe_method: "psiphon_204".into(),
                         grade: "F".into(),
                         exit_ip: None,
                     }
@@ -1049,44 +1147,276 @@ pub async fn socks5_fetch_trace(
     }
 }
 
-pub async fn probe_psiphon_socks(host: &str, port: u16, timeout_ms: u64) -> PsiphonPortProbe {
-    match socks5_http_get(host, port, "connectivitycheck.gstatic.com", 80, "/generate_204", timeout_ms).await {
-        Ok((code, _, ms)) => {
-            let ok = code == 204 || code == 200;
-            let (exit_ip, exit_loc) = if ok {
-                if let Ok(mut kv) = socks5_fetch_trace(host, port, timeout_ms).await {
-                    (kv.remove("ip"), kv.remove("loc"))
-                } else {
-                    (None, None)
+pub async fn http_proxy_fetch_trace(
+    host: &str,
+    port: u16,
+    timeout_ms: u64,
+) -> Result<HashMap<String, String>, String> {
+    let mut first_err: Option<String> = None;
+
+    for cf_host in ["cp.cloudflare.com", "www.cloudflare.com"] {
+        match http_proxy_get(host, port, cf_host, 80, "/cdn-cgi/trace", timeout_ms).await {
+            Ok((200, body, _)) => {
+                let kv = parse_trace_kv(&body);
+                if kv.get("ip").is_some_and(|s| !s.is_empty()) {
+                    return Ok(kv);
                 }
-            } else {
-                (None, None)
-            };
-            PsiphonPortProbe {
-                host: host.to_string(),
-                port,
-                ok,
-                http_204_ms: Some(ms),
-                http_status: Some(code),
-                exit_ip,
-                exit_loc,
-                detail: if ok {
-                    format!("SOCKS5 generate_204 OK ({code}, {ms}ms)")
-                } else {
-                    format!("Unexpected HTTP {code}")
-                },
+                first_err.get_or_insert_with(|| format!("{cf_host} trace missing ip="));
+            }
+            Ok((code, _, _)) => {
+                first_err.get_or_insert_with(|| format!("{cf_host} trace HTTP {code}"));
+            }
+            Err(e) => {
+                first_err.get_or_insert(e);
             }
         }
-        Err(e) => PsiphonPortProbe {
-            host: host.to_string(),
-            port,
-            ok: false,
-            http_204_ms: None,
-            http_status: None,
-            exit_ip: None,
-            exit_loc: None,
-            detail: e,
+    }
+
+    match http_proxy_get(
+        host,
+        port,
+        "ip-api.com",
+        80,
+        "/line/?fields=query,countryCode",
+        timeout_ms,
+    )
+    .await
+    {
+        Ok((200, body, _)) => {
+            let mut lines = body.lines().map(str::trim).filter(|l| !l.is_empty());
+            if let Some(ip_str) = lines.next() {
+                if ip_str.parse::<std::net::IpAddr>().is_ok() {
+                    let mut kv = HashMap::new();
+                    kv.insert("ip".to_string(), ip_str.to_string());
+                    if let Some(cc) = lines.next() {
+                        if cc.len() == 2 && cc.chars().all(|c| c.is_ascii_alphabetic()) {
+                            kv.insert("loc".to_string(), cc.to_ascii_uppercase());
+                        }
+                    }
+                    return Ok(kv);
+                }
+            }
+            Err(first_err.unwrap_or_else(|| "ip-api.com returned invalid IP".into()))
+        }
+        Ok((code, _, _)) => Err(first_err.unwrap_or_else(|| format!("ip-api.com HTTP {code}"))),
+        Err(e) => Err(first_err.unwrap_or(e)),
+    }
+}
+
+async fn try_proxy_204_multi(
+    host: &str,
+    port: u16,
+    proto: &str,
+    timeout_ms: u64,
+) -> Result<(u16, u64), String> {
+    const PROBE_204_TARGETS: &[(&str, &str)] = &[
+        ("connectivitycheck.gstatic.com", "/generate_204"),
+        ("cp.cloudflare.com", "/generate_204"),
+        ("www.gstatic.com", "/generate_204"),
+    ];
+    let mut last_err = String::from("No 204 endpoint succeeded");
+    for &(t_host, t_path) in PROBE_204_TARGETS {
+        let res = if proto == "http" {
+            http_proxy_get(host, port, t_host, 80, t_path, timeout_ms).await
+        } else {
+            socks5_http_get(host, port, t_host, 80, t_path, timeout_ms).await
+        };
+        match res {
+            Ok((code, _, ms)) if code == 204 || code == 200 => return Ok((code, ms)),
+            Ok((code, _, _)) => last_err = format!("Unexpected HTTP {code} from {t_host}"),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
+/// Dual-protocol (SOCKS5 + HTTP CONNECT/GET) Psiphon endpoint prober with fast TCP pre-check and 3x 204 fallback.
+pub async fn probe_psiphon_endpoint(
+    host: &str,
+    port: u16,
+    preferred_proto: &str,
+    timeout_ms: u64,
+) -> PsiphonPortProbe {
+    let eff_timeout = timeout_ms.max(4000);
+    let addr = format_sock_addr(host.trim(), port);
+    match tokio::time::timeout(Duration::from_millis(1200), TcpStream::connect(&addr)).await {
+        Ok(Ok(stream)) => drop(stream),
+        Ok(Err(e)) => {
+            return PsiphonPortProbe {
+                host: host.to_string(),
+                port,
+                ok: false,
+                http_204_ms: None,
+                http_status: None,
+                exit_ip: None,
+                exit_loc: None,
+                detail: format!("Port {addr} closed: {e}"),
+                protocol: preferred_proto.to_string(),
+                process_name: None,
+            };
+        }
+        Err(_) => {
+            return PsiphonPortProbe {
+                host: host.to_string(),
+                port,
+                ok: false,
+                http_204_ms: None,
+                http_status: None,
+                exit_ip: None,
+                exit_loc: None,
+                detail: format!("TCP connect timeout ({addr})"),
+                protocol: preferred_proto.to_string(),
+                process_name: None,
+            };
+        }
+    }
+
+    let order = if preferred_proto.eq_ignore_ascii_case("http") {
+        ["http", "socks5"]
+    } else {
+        ["socks5", "http"]
+    };
+
+    let mut last_err = String::new();
+    for proto in order {
+        match try_proxy_204_multi(host, port, proto, eff_timeout).await {
+            Ok((code, ms)) => {
+                let trace_res = if proto == "http" {
+                    http_proxy_fetch_trace(host, port, eff_timeout).await
+                } else {
+                    socks5_fetch_trace(host, port, eff_timeout).await
+                };
+                let (exit_ip, exit_loc) = match trace_res {
+                    Ok(mut kv) => (kv.remove("ip"), kv.remove("loc")),
+                    Err(_) => (None, None),
+                };
+                let lbl = if proto == "http" { "HTTP" } else { "SOCKS5" };
+                return PsiphonPortProbe {
+                    host: host.to_string(),
+                    port,
+                    ok: true,
+                    http_204_ms: Some(ms),
+                    http_status: Some(code),
+                    exit_ip,
+                    exit_loc,
+                    detail: format!("{lbl} generate_204 OK ({code}, {ms}ms)"),
+                    protocol: proto.to_string(),
+                    process_name: None,
+                };
+            }
+            Err(e) => {
+                last_err = e;
+            }
+        }
+    }
+
+    PsiphonPortProbe {
+        host: host.to_string(),
+        port,
+        ok: false,
+        http_204_ms: None,
+        http_status: None,
+        exit_ip: None,
+        exit_loc: None,
+        detail: if last_err.is_empty() {
+            "Psiphon proxy unreachable (tried SOCKS5 & HTTP)".into()
+        } else {
+            last_err
         },
+        protocol: preferred_proto.to_string(),
+        process_name: None,
+    }
+}
+
+pub async fn probe_psiphon_socks(host: &str, port: u16, timeout_ms: u64) -> PsiphonPortProbe {
+    probe_psiphon_endpoint(host, port, "socks5", timeout_ms).await
+}
+
+/// Discover dynamically bound local ports of running Psiphon / warp-plus processes on Windows.
+pub async fn discover_windows_psiphon_ports() -> Vec<(u16, String)> {
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+    #[cfg(windows)]
+    {
+        let mut out: Vec<(u16, String)> = Vec::new();
+        let mut seen_ports: HashSet<u16> = HashSet::new();
+        let mut pid_to_name: HashMap<u32, String> = HashMap::new();
+
+        // 1. Find PIDs of running Psiphon / warp-plus processes
+        let mut tl_cmd = Command::new("tasklist");
+        tl_cmd.args(["/FO", "CSV", "/NH"]).creation_flags(0x0800_0000);
+        if let Ok(Ok(tl_out)) = tokio::time::timeout(Duration::from_secs(3), tl_cmd.output()).await {
+            let txt = String::from_utf8_lossy(&tl_out.stdout);
+            for line in txt.lines() {
+                let cols: Vec<&str> = line.split(',').map(|c| c.trim().trim_matches('"')).collect();
+                if cols.len() >= 2 {
+                    let img = cols[0].to_ascii_lowercase();
+                    if matches!(
+                        img.as_str(),
+                        "psiphon3.exe" | "psiphon-tunnel-core.exe" | "warp-plus.exe" | "psiphon.exe"
+                    ) {
+                        if let Ok(pid) = cols[1].parse::<u32>() {
+                            pid_to_name.insert(pid, cols[0].to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Match LISTENING TCP ports in netstat -ano -p tcp to those PIDs
+        if !pid_to_name.is_empty() {
+            let mut ns_cmd = Command::new("netstat");
+            ns_cmd.args(["-ano", "-p", "tcp"]).creation_flags(0x0800_0000);
+            if let Ok(Ok(ns_out)) = tokio::time::timeout(Duration::from_secs(3), ns_cmd.output()).await {
+                let txt = String::from_utf8_lossy(&ns_out.stdout);
+                for line in txt.lines() {
+                    let parts: Vec<&str> = line.split_whitespace().collect();
+                    if parts.len() >= 5 && parts[3].eq_ignore_ascii_case("LISTENING") {
+                        if let Ok(pid) = parts[4].parse::<u32>() {
+                            if let Some(pname) = pid_to_name.get(&pid) {
+                                if let Some((_, port_str)) = parts[1].rsplit_once(':') {
+                                    if let Ok(port) = port_str.parse::<u16>() {
+                                        if port > 0 && seen_ports.insert(port) {
+                                            out.push((port, pname.clone()));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Check HKCU\Software\Psiphon3 & Internet Settings ProxyServer
+        let mut reg_cmd = Command::new("reg");
+        reg_cmd
+            .args(["query", r"HKCU\Software\Psiphon3"])
+            .creation_flags(0x0800_0000);
+        if let Ok(Ok(reg_out)) = tokio::time::timeout(Duration::from_secs(2), reg_cmd.output()).await {
+            let txt = String::from_utf8_lossy(&reg_out.stdout);
+            for line in txt.lines() {
+                let low = line.to_ascii_lowercase();
+                if low.contains("socksport") || low.contains("httpport") || low.contains("local") {
+                    if let Some(tok) = line.split_whitespace().last() {
+                        let parsed = if let Some(hex) = tok.strip_prefix("0x") {
+                            u16::from_str_radix(hex, 16).ok()
+                        } else {
+                            tok.parse::<u16>().ok()
+                        };
+                        if let Some(p) = parsed.filter(|&p| p > 0) {
+                            if seen_ports.insert(p) {
+                                out.push((p, "Psiphon3 (Registry)".into()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        out
     }
 }
 
@@ -1100,10 +1430,32 @@ pub async fn detect_psiphon_status(
     } else {
         configured_host.trim().to_string()
     };
+
+    let discovered = discover_windows_psiphon_ports().await;
+    let mut proc_by_port: HashMap<u16, String> = HashMap::new();
     let mut ports = Vec::new();
     let mut seen = HashSet::new();
-    for p in [configured_port, 1080, 1081, 1010, 8086, 10808, 10809] {
-        if p > 0 && seen.insert(p) {
+
+    for (p, pname) in discovered {
+        if p > 0 && p != 8787 && seen.insert(p) {
+            proc_by_port.insert(p, pname);
+            ports.push(p);
+        }
+    }
+    for p in [
+        configured_port,
+        1080,
+        1081,
+        1010,
+        8080,
+        8086,
+        10808,
+        10809,
+        2080,
+        7890,
+        12334,
+    ] {
+        if p > 0 && p != 8787 && seen.insert(p) {
             ports.push(p);
         }
     }
@@ -1111,7 +1463,12 @@ pub async fn detect_psiphon_status(
     let mut handles = Vec::with_capacity(ports.len());
     for p in ports {
         let h = host.clone();
-        handles.push(tokio::spawn(async move { probe_psiphon_socks(&h, p, 1800).await }));
+        let pname = proc_by_port.get(&p).cloned();
+        handles.push(tokio::spawn(async move {
+            let mut res = probe_psiphon_endpoint(&h, p, "socks5", 4500).await;
+            res.process_name = pname;
+            res
+        }));
     }
     let binaries = detect_psiphon_binaries(custom_core_dir).await;
     let mut scanned_ports = Vec::new();
@@ -1120,11 +1477,25 @@ pub async fn detect_psiphon_status(
             scanned_ports.push(res);
         }
     }
-    let active_socks = scanned_ports.iter().find(|p| p.ok).cloned();
-    let ok = active_socks.is_some();
+    let active_socks = scanned_ports
+        .iter()
+        .find(|p| p.ok && p.protocol != "http")
+        .or_else(|| scanned_ports.iter().find(|p| p.ok))
+        .cloned();
+    let active_http = scanned_ports
+        .iter()
+        .find(|p| p.ok && p.protocol == "http")
+        .cloned();
+    let ok = active_socks.is_some() || active_http.is_some();
     let recommendation = if let Some(ref active) = active_socks {
+        let proto_lbl = if active.protocol == "http" { "HTTP" } else { "SOCKS5" };
+        let proc_lbl = active
+            .process_name
+            .as_deref()
+            .map(|n| format!(" [{n}]"))
+            .unwrap_or_default();
         format!(
-            "Active local SOCKS5/Psiphon bridge detected at {}:{} ({}ms{}).",
+            "Active local {proto_lbl} Psiphon bridge detected at {}:{}{proc_lbl} ({}ms{}).",
             active.host,
             active.port,
             active.http_204_ms.unwrap_or(0),
@@ -1136,20 +1507,23 @@ pub async fn detect_psiphon_status(
         )
     } else if !binaries.is_empty() {
         format!(
-            "Found {} binary ({}) — start Psiphon / warp-plus --cfon to expose a local SOCKS5 port, then click Probe.",
+            "Found {} binary ({}) — click 'Start Psiphon Bridge' or launch Psiphon 3 to expose a local port, then click Auto-Detect.",
             binaries[0].kind, binaries[0].path
         )
     } else {
-        "No active Psiphon SOCKS5 listener detected on 1080/1081/1010/8086. Start Psiphon 3 or psiphon-tunnel-core or enter your SOCKS5 host/port manually.".into()
+        "No active Psiphon listener detected. Launch Psiphon 3 / warp-plus --cfon (or place psiphon3.exe / warp-plus.exe in your Core Binaries folder) and click Auto-Detect.".into()
     };
 
     PsiphonDetectReport {
         ok,
         active_socks,
+        active_http,
         scanned_ports,
         binaries,
         regions: PSIPHON_REGIONS.iter().map(|s| (*s).to_string()).collect(),
         recommendation,
+        managed_running: false,
+        managed_pid: None,
     }
 }
 

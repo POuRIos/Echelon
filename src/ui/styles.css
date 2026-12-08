@@ -763,7 +763,7 @@ html[data-theme="light"] .val-details.ok-banner { color: #15803d; }
 .status-line { margin-top: 8px; font-size: 12.5px; color: var(--muted); }
 
 /* Lantern & Server Cards */
-.server-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(305px, 1fr)); gap: 11px; }
+.server-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 11px; }
 .srv-card {
   position: relative;
   background: var(--card);
@@ -771,15 +771,18 @@ html[data-theme="light"] .val-details.ok-banner { color: #15803d; }
   border-radius: 15px;
   padding: 12px 14px;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
+  gap: 8px 10px;
+  overflow: hidden;
+  min-width: 0;
   transition: transform .18s ease, border-color .18s ease;
 }
 .srv-card:hover { transform: translateY(-1.5px); border-color: var(--line-strong); }
-.srv-flag { font-size: 22px; }
-.srv-info { flex: 1; min-width: 0; }
+.srv-flag { font-size: 22px; flex-shrink: 0; }
+.srv-info { flex: 1 1 140px; min-width: 0; }
 .srv-name { font-weight: 700; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.srv-meta { font: 11px var(--mono); color: var(--muted); }
+.srv-meta { font: 11px var(--mono); color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .proto-tag {
   font: 700 10px var(--mono);
   padding: 2px 7px;
@@ -1599,6 +1602,78 @@ html[data-theme="light"] .vpn-srv-chip.active { color: var(--accent2); }
   border: 1px solid var(--line);
 }
 .grade-s { background: rgba(16, 185, 129, .22); color: #34d399; border-color: rgba(16, 185, 129, .48); }
+
+.kpi-reload-btn {
+  margin-inline-start: auto;
+  border: 1px solid var(--line);
+  background: var(--lg-input);
+  color: var(--muted);
+  border-radius: 8px;
+  padding: 2px 7px;
+  font-size: 12px;
+  cursor: pointer;
+  transition: transform .16s, border-color .16s, color .16s;
+}
+.kpi-reload-btn:hover {
+  color: var(--text);
+  border-color: var(--accent);
+  transform: rotate(30deg);
+}
+
+.vpn-tun-bar, .vpn-local-bar, .psiphon-quick-bar {
+  margin-top: 8px;
+  padding: 8px 11px;
+  border-radius: 12px;
+  background: var(--lg-input);
+  border: 1px solid var(--line);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.vpn-chain-visual {
+  margin-top: 8px;
+  padding: 8px 12px;
+  border-radius: 11px;
+  background: rgba(59, 130, 246, .08);
+  border: 1px dashed rgba(96, 165, 250, .42);
+  font-size: 12px;
+  color: var(--text);
+  overflow-x: auto;
+  white-space: nowrap;
+}
+
+.vpn-conn-table {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 280px;
+  overflow-y: auto;
+}
+
+.vpn-conn-row {
+  display: grid;
+  grid-template-columns: minmax(160px, 1.4fr) 72px minmax(110px, 1fr) minmax(130px, 1fr) 110px auto;
+  gap: 8px;
+  align-items: center;
+  padding: 7px 10px;
+  border-radius: 10px;
+  background: var(--lg-input);
+  border: 1px solid var(--line);
+  font-size: 12px;
+}
+
+.vpn-conn-row > div {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (max-width: 960px) {
+  .vpn-conn-row { grid-template-columns: 1fr auto; }
+}
 
 @media (prefers-reduced-motion: reduce) {
   .lg-backdrop, .topo-flow-line { animation: none !important; }

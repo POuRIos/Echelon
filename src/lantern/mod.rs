@@ -1,15 +1,23 @@
-use crate::models::{CustomNode, LanternEntry, LanternPayload};
+use crate::mixed::exit_pin::{flag_for_country, infer_country_from_text};
+use crate::models::{CustomNode, LanternEntry, LanternPayload, LanternRadianceAccount};
 use crate::sync_util::{read_unpoison, write_unpoison};
 use base64::{engine::general_purpose, Engine as _};
 use chrono::Utc;
+use rand::Rng;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 pub const LANTERN_ORIGIN: &str = "https://lantern.darkpx.workers.dev";
+pub const LANTERN_PRO_API: &str = "https://api.getiantem.org";
+pub const LANTERN_RADIANCE_ENDPOINTS: &[&str] = &[
+    "https://df.iantem.io/api/v1/config-new",
+    "https://df.getiantem.org/api/v1/config-new",
+    "https://df.dcdn.getiantem.org/api/v1/config-new",
+];
 const LANTERN_CACHE_TTL_SECS: u64 = 600;
 const MAX_SUB_BYTES: usize = 5 * 1024 * 1024;
 
@@ -99,6 +107,8 @@ pub struct LanternClient {
     http: reqwest::Client,
     cache: RwLock<HashMap<String, (LanternPayload, Instant)>>,
     fetch_lock: tokio::sync::Mutex<()>,
+    radiance_account: RwLock<Option<LanternRadianceAccount>>,
+    custom_worker_url: RwLock<Option<String>>,
 }
 
 impl LanternClient {
@@ -106,14 +116,42 @@ impl LanternClient {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(25))
             .redirect(reqwest::redirect::Policy::limited(5))
-            .user_agent(concat!("MasqueLanternStudio/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("AetherGlass/", env!("CARGO_PKG_VERSION")))
             .build()
             .expect("reqwest client");
         Self {
             http,
             cache: RwLock::new(HashMap::new()),
             fetch_lock: tokio::sync::Mutex::new(()),
+            radiance_account: RwLock::new(None),
+            custom_worker_url: RwLock::new(None),
         }
+    }
+
+    pub fn seed_radiance_account(&self, acc: Option<LanternRadianceAccount>) {
+        *write_unpoison(&self.radiance_account) = acc;
+    }
+
+    pub fn get_radiance_account(&self) -> Option<LanternRadianceAccount> {
+        read_unpoison(&self.radiance_account).clone()
+    }
+
+    pub fn clear_radiance_account(&self) {
+        *write_unpoison(&self.radiance_account) = None;
+        write_unpoison(&self.cache).clear();
+    }
+
+    pub fn set_custom_worker_url(&self, url: Option<String>) {
+        let clean = url
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| s.starts_with("https://") || s.starts_with("http://"));
+        *write_unpoison(&self.custom_worker_url) = clean;
+    }
+
+    fn effective_worker_origin(&self) -> String {
+        read_unpoison(&self.custom_worker_url)
+            .clone()
+            .unwrap_or_else(|| LANTERN_ORIGIN.to_string())
     }
 
     pub fn cached_default(&self) -> Option<LanternPayload> {
@@ -193,10 +231,35 @@ impl LanternClient {
         city: Option<&str>,
         refresh: bool,
     ) -> Result<LanternPayload, String> {
-        let cache_key = match (country, city) {
-            (Some(c), Some(ct)) if !c.is_empty() && !ct.is_empty() => format!("{c}:{ct}"),
-            (Some(c), _) if !c.is_empty() => c.to_string(),
-            _ => "default".to_string(),
+        self.fetch_with_source(country, city, refresh, "all").await
+    }
+
+    pub async fn fetch_with_source(
+        &self,
+        country: Option<&str>,
+        city: Option<&str>,
+        refresh: bool,
+        source: &str,
+    ) -> Result<LanternPayload, String> {
+        let norm_src = match source.trim().to_ascii_lowercase().as_str() {
+            "radiance" | "official" => "radiance",
+            "worker" | "mirror" => "worker",
+            _ => "all",
+        };
+        let c_clean = country.map(str::trim).filter(|s| !s.is_empty());
+        let ct_clean = city.map(str::trim).filter(|s| !s.is_empty());
+        let cache_key = if norm_src == "all" {
+            match (c_clean, ct_clean) {
+                (Some(c), Some(ct)) => format!("{c}:{ct}"),
+                (Some(c), None) => c.to_string(),
+                _ => "default".to_string(),
+            }
+        } else {
+            format!(
+                "{norm_src}:{}:{}",
+                c_clean.unwrap_or(""),
+                ct_clean.unwrap_or("")
+            )
         };
 
         if !refresh {
@@ -222,23 +285,52 @@ impl LanternClient {
             }
         }
 
-        let mut url = format!("{LANTERN_ORIGIN}/config");
+        let origin = self.effective_worker_origin();
+        let mut worker_url = format!("{origin}/config");
         let mut params = Vec::new();
-        if let Some(c) = country.filter(|s| !s.trim().is_empty()) {
-            params.push(format!("country={}", urlencoding::encode(c.trim())));
+        if let Some(c) = c_clean {
+            params.push(format!("country={}", urlencoding::encode(c)));
         }
-        if let Some(ct) = city.filter(|s| !s.trim().is_empty()) {
-            params.push(format!("city={}", urlencoding::encode(ct.trim())));
+        if let Some(ct) = ct_clean {
+            params.push(format!("city={}", urlencoding::encode(ct)));
         }
         if refresh {
             params.push("refresh=1".into());
         }
         if !params.is_empty() {
-            url.push('?');
-            url.push_str(&params.join("&"));
+            worker_url.push('?');
+            worker_url.push_str(&params.join("&"));
         }
 
-        match self.fetch_remote(&url).await {
+        let res = match norm_src {
+            "radiance" => self.fetch_radiance_direct(c_clean, ct_clean).await,
+            "worker" => self.fetch_remote(&worker_url).await,
+            _ => {
+                let (rad_res, wrk_res) = tokio::join!(
+                    self.fetch_radiance_direct(c_clean, ct_clean),
+                    self.fetch_remote(&worker_url)
+                );
+                let mut payloads = Vec::new();
+                let mut errs = Vec::new();
+                match rad_res {
+                    Ok(p) if !p.entries.is_empty() => payloads.push(p),
+                    Ok(_) => errs.push("Official Radiance returned 0 entries".to_string()),
+                    Err(e) => errs.push(format!("Official Radiance: {e}")),
+                }
+                match wrk_res {
+                    Ok(p) if !p.entries.is_empty() => payloads.push(p),
+                    Ok(_) => errs.push("Worker mirror returned 0 entries".to_string()),
+                    Err(e) => errs.push(format!("Worker mirror: {e}")),
+                }
+                if payloads.is_empty() {
+                    Err(errs.join(" | "))
+                } else {
+                    Ok(merge_lantern_payloads(payloads))
+                }
+            }
+        };
+
+        match res {
             Ok(payload) => {
                 write_unpoison(&self.cache).insert(cache_key, (payload.clone(), Instant::now()));
                 Ok(payload)
@@ -252,6 +344,155 @@ impl LanternClient {
                 Err(err)
             }
         }
+    }
+
+    pub async fn renew_radiance_account(&self) -> Result<LanternRadianceAccount, String> {
+        self.clear_radiance_account();
+        self.ensure_radiance_account().await
+    }
+
+    async fn ensure_radiance_account(&self) -> Result<LanternRadianceAccount, String> {
+        if let Some(acc) = read_unpoison(&self.radiance_account).clone() {
+            if !acc.device_id.is_empty() && !acc.user_id.is_empty() && !acc.pro_token.is_empty() {
+                return Ok(acc);
+            }
+        }
+        let device_id = Uuid::new_v4().to_string();
+        let url = format!("{LANTERN_PRO_API}/user-create");
+        let resp = self
+            .http
+            .post(&url)
+            .header("X-Lantern-Device-Id", &device_id)
+            .header("X-Lantern-Platform", "windows")
+            .header("X-Lantern-App", "lantern")
+            .header("X-Lantern-Version", "9.0.0")
+            .header("X-Lantern-App-Version", "9.0.0")
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .send()
+            .await
+            .map_err(|e| format!("Lantern user-create failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("Lantern user-create HTTP {}", resp.status().as_u16()));
+        }
+        let raw: Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("Invalid JSON from Lantern user-create: {e}"))?;
+        let user_id = raw
+            .get("userId")
+            .and_then(|v| {
+                v.as_u64()
+                    .map(|n| n.to_string())
+                    .or_else(|| v.as_i64().map(|n| n.to_string()))
+                    .or_else(|| v.as_str().map(str::to_string))
+            })
+            .filter(|s| !s.is_empty())
+            .ok_or("Lantern user-create missing userId")?;
+        let pro_token = raw
+            .get("token")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("Lantern user-create missing token")?
+            .to_string();
+        let acc = LanternRadianceAccount {
+            device_id,
+            user_id,
+            pro_token,
+            created_at: Utc::now().to_rfc3339(),
+        };
+        *write_unpoison(&self.radiance_account) = Some(acc.clone());
+        Ok(acc)
+    }
+
+    async fn fetch_radiance_direct(
+        &self,
+        country: Option<&str>,
+        city: Option<&str>,
+    ) -> Result<LanternPayload, String> {
+        let acc = self.ensure_radiance_account().await?;
+        let mut body = json!({
+            "device_id": acc.device_id,
+            "singbox_version": "1.12.0",
+            "platform": "windows",
+            "app_name": "lantern",
+            "user_id": acc.user_id,
+            "pro_token": acc.pro_token,
+            "backend": "sing-box",
+            "locale": "en-US",
+            "protocols": ["vless", "shadowsocks", "hysteria2", "tuic", "trojan", "vmess"],
+            "capabilities": ["non_selectable_outbounds"]
+        });
+        let cc_opt = country
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty());
+        if let Some(ref cc) = cc_opt {
+            let mut loc = serde_json::Map::new();
+            loc.insert("country_code".into(), json!(cc));
+            loc.insert("country".into(), json!(cc));
+            if let Some(ct) = city.map(str::trim).filter(|s| !s.is_empty()) {
+                loc.insert("city".into(), json!(ct));
+            }
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert("preferred_location".into(), Value::Object(loc));
+            }
+        }
+        let body_bytes = serde_json::to_vec(&body).unwrap_or_default();
+        let rand_pad: String = {
+            let mut rng = rand::thread_rng();
+            let len = rng.gen_range(16..=48);
+            (0..len)
+                .map(|_| (b'a' + rng.gen_range(0..26)) as char)
+                .collect()
+        };
+
+        let mut last_err = String::from("No Radiance endpoint responded");
+        for ep in LANTERN_RADIANCE_ENDPOINTS {
+            let mut req = self
+                .http
+                .post(*ep)
+                .header("Content-Type", "application/json")
+                .header("Cache-Control", "no-cache")
+                .header("X-Lantern-Device-Id", &acc.device_id)
+                .header("X-Lantern-User-Id", &acc.user_id)
+                .header("X-Lantern-Pro-Token", &acc.pro_token)
+                .header("X-Lantern-Platform", "windows")
+                .header("X-Lantern-App", "lantern")
+                .header("X-Lantern-Version", "9.0.0")
+                .header("X-Lantern-App-Version", "9.0.0")
+                .header("X-Lantern-Rand", &rand_pad)
+                .body(body_bytes.clone());
+            if let Some(ref cc) = cc_opt {
+                req = req.header("X-Lantern-Client-Country", cc);
+            }
+            match req.send().await {
+                Ok(resp) => {
+                    let status = resp.status();
+                    if !status.is_success() {
+                        last_err = format!("{ep} -> HTTP {}", status.as_u16());
+                        continue;
+                    }
+                    match resp.json::<Value>().await {
+                        Ok(raw) => match parse_radiance_config_response(&raw) {
+                            Ok(p) if !p.entries.is_empty() => return Ok(p),
+                            Ok(_) => {
+                                last_err = format!("{ep} -> 0 proxy outbounds");
+                            }
+                            Err(e) => {
+                                last_err = format!("{ep} -> {e}");
+                            }
+                        },
+                        Err(e) => {
+                            last_err = format!("{ep} -> invalid JSON: {e}");
+                        }
+                    }
+                }
+                Err(e) => {
+                    last_err = format!("{ep} -> {e}");
+                }
+            }
+        }
+        Err(last_err)
     }
 
     pub async fn fetch_external_subscription(&self, url: &str) -> Result<Vec<CustomNode>, String> {
@@ -787,13 +1028,22 @@ pub fn parse_lantern_config_json(raw: &Value) -> Result<LanternPayload, String> 
         }
     }
 
+    let mut sources_used = Vec::new();
+    let mut source_counts = HashMap::new();
+    let src_name = raw
+        .get("source")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("worker-mirror")
+        .to_string();
+    if !entries.is_empty() {
+        sources_used.push(src_name.clone());
+        source_counts.insert(src_name.clone(), entries.len());
+    }
+
     Ok(LanternPayload {
         ok: true,
-        source: raw
-            .get("source")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string(),
+        source: src_name,
         fetched_at: raw
             .get("fetched_at")
             .and_then(|v| v.as_str())
@@ -816,7 +1066,226 @@ pub fn parse_lantern_config_json(raw: &Value) -> Result<LanternPayload, String> 
             .map(|s| s.to_string()),
         stale: false,
         error: None,
+        sources_used,
+        source_counts,
     })
+}
+
+/// Parse an official Lantern Radiance `/api/v1/config-new` `ConfigResponse` JSON into `LanternPayload`.
+pub fn parse_radiance_config_response(raw: &Value) -> Result<LanternPayload, String> {
+    let outbounds = raw
+        .get("options")
+        .and_then(|o| o.get("outbounds"))
+        .and_then(|a| a.as_array())
+        .ok_or_else(|| "Radiance config missing options.outbounds".to_string())?;
+
+    let non_selectable: HashSet<String> = raw
+        .get("non_selectable_outbounds")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let locations = raw.get("outbound_locations").and_then(|v| v.as_object());
+    let mut entries = Vec::new();
+    let mut outbounds_raw = Vec::new();
+
+    for ob in outbounds {
+        let tag = ob
+            .get("tag")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if tag.is_empty() || non_selectable.contains(&tag) {
+            continue;
+        }
+        let typ = ob
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if matches!(
+            typ.as_str(),
+            "" | "direct" | "block" | "dns" | "selector" | "urltest" | "samizdat" | "proxyless" | "unbounded" | "water"
+        ) {
+            continue;
+        }
+        let host = ob
+            .get("server")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let port_u64 = ob.get("server_port").and_then(|v| v.as_u64()).unwrap_or(0);
+        if host.is_empty() || port_u64 == 0 {
+            continue;
+        }
+
+        let loc_obj = locations.and_then(|m| m.get(&tag));
+        let mut cc = loc_obj
+            .and_then(|l| l.get("country_code"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_uppercase();
+        let country_name = loc_obj
+            .and_then(|l| l.get("country"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let city = loc_obj
+            .and_then(|l| l.get("city"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let mut flag = if cc.is_empty() {
+            "🌐".to_string()
+        } else {
+            flag_for_country(&cc)
+        };
+        if cc.is_empty() {
+            if let Some((inf_cc, inf_flag, _)) =
+                infer_country_from_text(&format!("{tag} {country_name} {city} {host}"))
+            {
+                cc = inf_cc;
+                flag = inf_flag;
+            }
+        }
+        let display_name = match (!country_name.is_empty(), !city.is_empty()) {
+            (true, true) => format!("{flag} {country_name} · {city}"),
+            (true, false) => format!("{flag} {country_name}"),
+            (false, true) => format!("{flag} {city}"),
+            (false, false) => format!("{flag} {tag}"),
+        };
+        let link = build_share_link_from_outbound(ob, &display_name).unwrap_or_default();
+        outbounds_raw.push(ob.clone());
+        entries.push(LanternEntry {
+            tag,
+            kind: "radiance".into(),
+            protocol: typ,
+            host,
+            port: port_u64.to_string(),
+            country_code: cc,
+            country_name,
+            flag,
+            city,
+            name: display_name,
+            link,
+            raw_outbound: Some(ob.clone()),
+        });
+    }
+
+    let links: Vec<String> = entries
+        .iter()
+        .filter(|e| !e.link.trim().is_empty())
+        .map(|e| e.link.clone())
+        .collect();
+    let mut source_counts = HashMap::new();
+    source_counts.insert("radiance-official".to_string(), entries.len());
+
+    Ok(LanternPayload {
+        ok: !entries.is_empty(),
+        source: "radiance-official".into(),
+        fetched_at: Utc::now().to_rfc3339(),
+        country: raw
+            .get("country")
+            .and_then(|v| v.as_str())
+            .unwrap_or("US")
+            .to_string(),
+        entries,
+        links,
+        outbounds_raw,
+        singbox_raw: Some(raw.clone()),
+        account_level: Some("radiance-free".into()),
+        stale: false,
+        error: None,
+        sources_used: vec!["radiance-official".into()],
+        source_counts,
+    })
+}
+
+/// Merge and deduplicate multiple `LanternPayload` sources (e.g., Official Radiance + Worker Mirror).
+pub fn merge_lantern_payloads(payloads: Vec<LanternPayload>) -> LanternPayload {
+    let mut out = LanternPayload {
+        ok: false,
+        source: "merged".into(),
+        fetched_at: Utc::now().to_rfc3339(),
+        country: payloads
+            .first()
+            .map(|p| p.country.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "IR".into()),
+        ..Default::default()
+    };
+    let mut idx_by_key: HashMap<(String, String, String), usize> = HashMap::new();
+
+    for p in payloads {
+        if p.entries.is_empty() {
+            continue;
+        }
+        let src_lbl = if p.source.trim().is_empty() {
+            "worker-mirror".to_string()
+        } else {
+            p.source.clone()
+        };
+        if !out.sources_used.contains(&src_lbl) {
+            out.sources_used.push(src_lbl.clone());
+        }
+        *out.source_counts.entry(src_lbl).or_insert(0) += p.entries.len();
+        if out.singbox_raw.is_none() && p.singbox_raw.is_some() {
+            out.singbox_raw = p.singbox_raw.clone();
+        }
+        if out.account_level.is_none() && p.account_level.is_some() {
+            out.account_level = p.account_level.clone();
+        }
+
+        for e in p.entries {
+            if e.protocol.eq_ignore_ascii_case("samizdat") {
+                continue;
+            }
+            let key = (
+                e.host.trim().to_string(),
+                e.port.trim().to_string(),
+                e.protocol.trim().to_ascii_lowercase(),
+            );
+            if let Some(&pos) = idx_by_key.get(&key) {
+                let cur = &out.entries[pos];
+                let replace = (cur.raw_outbound.is_none() && e.raw_outbound.is_some())
+                    || (cur.country_code.trim().is_empty() && !e.country_code.trim().is_empty())
+                    || (cur.link.trim().is_empty() && !e.link.trim().is_empty());
+                if replace {
+                    out.entries[pos] = e;
+                }
+            } else {
+                idx_by_key.insert(key, out.entries.len());
+                if let Some(ref ob) = e.raw_outbound {
+                    out.outbounds_raw.push(ob.clone());
+                }
+                out.entries.push(e);
+            }
+        }
+    }
+
+    out.ok = !out.entries.is_empty();
+    out.links = out
+        .entries
+        .iter()
+        .filter(|e| !e.link.trim().is_empty())
+        .map(|e| e.link.clone())
+        .collect();
+    if out.sources_used.len() == 1 {
+        out.source = out.sources_used[0].clone();
+    } else if !out.sources_used.is_empty() {
+        out.source = out.sources_used.join("+");
+    }
+    out
 }
 
 pub fn is_udp_protocol(p: &str) -> bool {
