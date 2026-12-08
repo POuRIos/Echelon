@@ -1,38 +1,29 @@
-# MasqueLantern Studio v1.0.0 — International Flagship Release
+# AetherGlass v1.0.0 — Flagship International Release
 
-**Release Date:** 2026-12-07  
+**Release Date:** 2026-12-08  
 **Tag:** `v1.0.0`
 
 ## Highlights
 
-### 1. Built-In Native VPN Client (`#tab-vpn`)
-- **Direct Multi-Protocol Execution:** Connect directly inside MasqueLantern Studio using any available **MASQUE**, **Lantern**, **VLESS**, **VMess**, **Trojan**, **Shadowsocks**, **Hysteria2**, **TUIC**, or **Psiphon** server.
-- **Three Windows Tunnel Modes:**
-  - **System Proxy Mode** with automatic HKCU Internet Settings snapshot and guaranteed restoration on disconnect/exit.
-  - **Full-System TUN Mode** powered by `wintun.dll` with automatic admin detection and one-click UAC elevation (`Relaunch as Admin`).
-  - **Local Port Only Mode** (`mixed-port` SOCKS5 + HTTP).
-- **Chain VPN (Double-Hop):** Visually select `Hop 1 (Entry / Front)` and `Hop 2 (Exit)` to tunnel traffic over `dialer-proxy` in one click.
-- **Live Telemetry & Control:** 176px 3D Glass Power Orb, real-time upload/download throughput, total bandwidth, `generate_204` ping, exit IP + country + Cloudflare WARP trace, uptime counter, live `Rule / Global / Direct` routing switch, and live Mihomo core logs.
+### 1. Rebrand to **AetherGlass** & Refractive Emblem
+- Rebranded across the native Windows shell, tray, PE `VERSIONINFO` (`ProductName=AetherGlass`), HTTP `/health`, subscription headers, and Liquid Glass UI.
+- Upgraded 1024×1024 Skia squircle emblem with diagonal refractive prism ray and micro-specular bevels (`assets/logo-1024.png`, `assets/icon.ico`, `/logo.png`, `/favicon.ico`).
 
-### 2. SNI Spoofing & Anti-DPI Engine
-- Added `SniSpoofSettings` across **Clash/Mihomo**, **sing-box / Hiddify**, and **Xray** (`xray_pc` & `xray_mobile`):
-  - Force-replace or preserve SNI (`spoof_sni` / `replace_sni`)
-  - **uTLS Browser Fingerprint** (`chrome`, `firefox`, `safari`, `edge`, `ios`, `android`, `random`)
-  - **TLS ClientHello Fragmentation** & **TLS Record Fragmentation** with customizable length/interval
-  - **Anti-DPI Random UDP Noise Padding**
-  - Automatic Xray `sni-fragment` freedom outbound + `dialerProxy` wiring (preserving existing Chain VPN `dialerProxy`).
+### 2. Maximum Security Hardening
+- **Bearer-Authenticated Mihomo Controller:** Ephemeral 32-byte (64-hex) random secret generated per VPN session, verified via `Authorization: Bearer`, zeroized in memory, and `vpn_runtime/config.yaml` wiped on disconnect.
+- **Crash-Resilient Proxy Guard:** Atomic `proxy_guard.json` persists the pre-VPN HKCU Windows System Proxy snapshot + Mihomo PID and automatically recovers orphaned sessions on startup.
+- **Anti-CSRF & Hardened Headers:** Mutating endpoints enforce `Sec-Fetch-Site` (`same-origin`/`none`) and exact-port loopback `Origin` checks, plus `Permissions-Policy`, `Cross-Origin-Resource-Policy: same-origin`, and `Cross-Origin-Opener-Policy: same-origin`.
+- **Zero-Leak VPN DNS:** Encrypted DoH/DoT nameservers (`1.1.1.1`, `dns.google`, `tls://1.1.1.1:853`), `sniffer` enabled, and `strict-route: true` in TUN mode.
 
-### 3. Apple macOS 26 Tahoe Liquid Glass 2.0 UI
-- Organic luminous wallpaper stage (`#lgWallpaper`) tailored for **Dark**, **AMOLED**, and **Light** themes.
-- Real Chromium SVG `<feDisplacementMap>` convex-bezel optical refraction (`#lg-panel-refract` & `#lg-pill-refract`).
-- Invisible-when-idle cursor droplet that springs smoothly around hovered controls with harmonic physics and multi-stop Fresnel specular rims.
+### 3. Self-Healing Built-In VPN Engine (`#tab-vpn`)
+- Added **Auto-Best** (`url-test`) and **Auto-Fallback** (`fallback`) Mihomo groups.
+- Added post-connect `generate_204` verification and an automatic **Self-Healing Watchdog** that detects stalled connections and fails over to the fastest healthy server.
+- Added `POST /api/vpn/ping-all` live server benchmarking, rolling 30-sample traffic sparkline canvas, and live health grades (`A+`–`Degraded`).
 
-### 4. Custom Flagship Brand Identity & Embedded Windows PE Icon
-- Custom 1024×1024 macOS-style squircle emblem rendered via Skia, bundled as:
-  - Embedded Windows PE `.exe` icon & version metadata (`assets/app.rc` + `build.rs`)
-  - Native 64×64 taskbar, titlebar, and system tray icon
-  - Served dynamically at `/logo.png` and `/favicon.ico`
+### 4. Multi-Stage Clean IP Discovery Engine
+- Stratified sampling of **64 / 96 / 128 / 256** Cloudflare candidates across `162.159.192..199.0/24`, `188.114.96..99.0/24`, and IPv6.
+- **Stage 1:** Real TLS `ServerHello` (H2) or RFC 9000 QUIC (H3) handshake filtering.
+- **Stage 2:** 4-sample jitter, P95 latency, packet-loss, and `0–100` Clean Score (`S`/`A+`/`A`/`B`/`C`/`F`) qualification.
 
-### 5. Verification
-- All Rust unit & integration test suites pass with **0 compiler warnings**.
-- Headless Microsoft Edge visual verification and live Mihomo `local_only` VPN connect/disconnect tested cleanly.
+### 5. Clean Sub-Navigation Menus & Liquid Glass 3.0
+- Added clean sub-navigation bars in **Studio** (`#mixedSubNav`) and **Clean IP Lab** (`#latencySubNav`), 100% FA/EN bilingual parity, and chromatic SVG optical refraction (`#lg-pill-refract`) for Apple macOS 26 Tahoe Liquid Glass 3.0.

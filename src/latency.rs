@@ -82,7 +82,7 @@ fn shared_http_client() -> Result<&'static reqwest::Client, String> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
-        .user_agent(concat!("MasqueLanternStudio/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("AetherGlass/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| e.to_string())?;
     let _ = SHARED_HTTP_CLIENT.set(client);
@@ -337,7 +337,7 @@ pub async fn socks5_http_get(
             format!("{target_host}:{target_port}")
         };
         let http_req = format!(
-            "GET {req_path} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: MasqueLanternStudio/8.0.0\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+            "GET {req_path} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: AetherGlass/1.0.0\r\nAccept: */*\r\nConnection: close\r\n\r\n"
         );
         let t0 = Instant::now();
         stream
@@ -2513,5 +2513,200 @@ pub async fn scan_cloudflare_sni_and_ports(endpoint: Option<&str>, mode: &str) -
             port_list.len(),
             PROBE_SNIS.len()
         ),
+    })
+}
+
+pub fn compute_clean_ip_score(avg_ms: u64, jitter_ms: u64, loss_pct: u8) -> u8 {
+    let latency_penalty = (avg_ms / 12).min(45) as i32;
+    let jitter_penalty = (jitter_ms / 4).min(25) as i32;
+    let loss_penalty = (loss_pct as i32) * 2;
+    (100 - latency_penalty - jitter_penalty - loss_penalty).clamp(0, 100) as u8
+}
+
+pub fn clean_ip_grade(score: u8) -> &'static str {
+    match score {
+        90..=100 => "S",
+        80..=89 => "A+",
+        70..=79 => "A",
+        55..=69 => "B",
+        40..=54 => "C",
+        _ => "F",
+    }
+}
+
+pub async fn scan_clean_cloudflare_ips(
+    targets: Vec<LatencyTarget>,
+    mode: &str,
+    sni: &str,
+) -> Value {
+    let t0 = Instant::now();
+    let scanned_total = targets.len();
+    let use_h3 = mode.eq_ignore_ascii_case("h3");
+    let clean_sni = if sni.trim().is_empty() {
+        "consumer-masque.cloudflareclient.com"
+    } else {
+        sni.trim()
+    };
+
+    // Stage 1: Real protocol handshake filter (TLS ServerHello for H2, QUIC VN for H3)
+    let sem1 = Arc::new(Semaphore::new(32));
+    let mut stage1_handles = Vec::with_capacity(targets.len());
+    for target in targets {
+        let permit = sem1.clone();
+        let sni_c = clean_sni.to_string();
+        stage1_handles.push(tokio::spawn(async move {
+            let _guard = permit.acquire().await.ok();
+            if use_h3 {
+                match probe_quic(&target.host, target.port, 2000).await {
+                    Ok(ms) => (target, true, Some(ms), None),
+                    Err(e) => (target, false, None, Some(e)),
+                }
+            } else {
+                let res = probe_tls_sni_handshake(&target.host, target.port, &sni_c, 2400).await;
+                let ok = res["ok"].as_bool().unwrap_or(false);
+                let ms = res["rtt_ms"].as_u64();
+                let err = if ok {
+                    None
+                } else {
+                    Some(res["status"].as_str().unwrap_or("Handshake failed").to_string())
+                };
+                (target, ok, ms, err)
+            }
+        }));
+    }
+
+    let mut stage1_ok: Vec<(LatencyTarget, u64)> = Vec::new();
+    let mut stage1_fail: Vec<(LatencyTarget, String)> = Vec::new();
+    for h in stage1_handles {
+        if let Ok((t, ok, ms, err)) = h.await {
+            if ok {
+                stage1_ok.push((t, ms.unwrap_or(999)));
+            } else {
+                stage1_fail.push((t, err.unwrap_or_else(|| "Timeout".into())));
+            }
+        }
+    }
+
+    stage1_ok.sort_by_key(|(_, ms)| *ms);
+    let stage1_passed = stage1_ok.len();
+    let top_survivors: Vec<(LatencyTarget, u64)> = stage1_ok.into_iter().take(24).collect();
+
+    // Stage 2: 3 additional stability samples on top 24 survivors (4 total samples)
+    let sem2 = Arc::new(Semaphore::new(12));
+    let mut stage2_handles = Vec::with_capacity(top_survivors.len());
+    for (target, first_ms) in top_survivors {
+        let permit = sem2.clone();
+        let sni_c = clean_sni.to_string();
+        stage2_handles.push(tokio::spawn(async move {
+            let _guard = permit.acquire().await.ok();
+            let mut samples = vec![first_ms];
+            let mut fails = 0u8;
+            for _ in 0..3 {
+                let sample = if use_h3 {
+                    probe_quic(&target.host, target.port, 2000).await.ok()
+                } else {
+                    let res = probe_tls_sni_handshake(&target.host, target.port, &sni_c, 2200).await;
+                    if res["ok"].as_bool().unwrap_or(false) {
+                        res["rtt_ms"].as_u64()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(ms) = sample {
+                    samples.push(ms);
+                } else {
+                    fails += 1;
+                }
+            }
+            let (min_ms, avg_ms, p95_ms, jitter_ms) = summarize_samples(&samples);
+            let loss_pct = ((fails as u16 * 100) / 4) as u8;
+            let score = compute_clean_ip_score(avg_ms, jitter_ms, loss_pct);
+            let grade = clean_ip_grade(score);
+            json!({
+                "id": target.id,
+                "name": target.name,
+                "host": target.host,
+                "port": target.port,
+                "source": target.source,
+                "protocol": target.protocol,
+                "transport": target.transport,
+                "latency_ms": avg_ms,
+                "ok": true,
+                "error": Value::Null,
+                "min_ms": min_ms,
+                "jitter_ms": jitter_ms,
+                "attempts": 4,
+                "p95_ms": p95_ms,
+                "loss_pct": loss_pct,
+                "clean_score": score,
+                "grade": grade,
+            })
+        }));
+    }
+
+    let mut clean_results = Vec::new();
+    for h in stage2_handles {
+        if let Ok(v) = h.await {
+            clean_results.push(v);
+        }
+    }
+    clean_results.sort_by(|a, b| {
+        let sa = a["clean_score"].as_u64().unwrap_or(0);
+        let sb = b["clean_score"].as_u64().unwrap_or(0);
+        sb.cmp(&sa).then_with(|| {
+            a["latency_ms"]
+                .as_u64()
+                .unwrap_or(99999)
+                .cmp(&b["latency_ms"].as_u64().unwrap_or(99999))
+        })
+    });
+
+    let clean_found = clean_results.len();
+    let best_ip = clean_results
+        .first()
+        .and_then(|v| v["host"].as_str())
+        .map(str::to_string);
+    let best_port = clean_results
+        .first()
+        .and_then(|v| v["port"].as_u64());
+    let best_score = clean_results
+        .first()
+        .and_then(|v| v["clean_score"].as_u64());
+
+    // Append up to 12 failed probes so the UI can show diagnostic errors when ISP blocks all
+    for (t, err) in stage1_fail.into_iter().take(12) {
+        clean_results.push(json!({
+            "id": t.id,
+            "name": t.name,
+            "host": t.host,
+            "port": t.port,
+            "source": t.source,
+            "protocol": t.protocol,
+            "transport": t.transport,
+            "latency_ms": Value::Null,
+            "ok": false,
+            "error": err,
+            "min_ms": Value::Null,
+            "jitter_ms": Value::Null,
+            "attempts": 1,
+            "p95_ms": Value::Null,
+            "loss_pct": 100,
+            "clean_score": 0,
+            "grade": "F",
+        }));
+    }
+
+    json!({
+        "ok": true,
+        "mode": mode,
+        "sni": clean_sni,
+        "scanned_total": scanned_total,
+        "stage1_passed": stage1_passed,
+        "clean_found": clean_found,
+        "duration_ms": t0.elapsed().as_millis() as u64,
+        "best_ip": best_ip,
+        "best_port": best_port,
+        "best_score": best_score,
+        "results": clean_results,
     })
 }

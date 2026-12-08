@@ -34,7 +34,7 @@ impl MasqueClient {
     pub fn new() -> Self {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
-            .user_agent(concat!("MasqueLanternStudio/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("AetherGlass/", env!("CARGO_PKG_VERSION")))
             .build()
             .expect("reqwest client");
         Self {

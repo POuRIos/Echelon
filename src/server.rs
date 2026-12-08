@@ -6,13 +6,14 @@ use crate::lantern::{
 use crate::latency::{
     detect_psiphon_status, probe_outbounds_with_xray_core, probe_psiphon_socks,
     run_connectivity_suite, run_deep_network_check, run_ip_leak_audit, run_latency_probes,
-    run_network_trace, run_precision_latency_probes, scan_cloudflare_sni_and_ports,
+    run_network_trace, run_precision_latency_probes, scan_clean_cloudflare_ips,
+    scan_cloudflare_sni_and_ports,
 };
 use crate::masque::data::{
-    generate_masque_scan_candidates, is_verified_white_sni, pem_body, resolve_nodes,
-    single_endpoints, sni_catalog, AUTO_IRAN_WHITE_SNI, AUTO_OFFICIAL_SNI, AUTO_WHITELIST_SNI,
-    CF_CDN_WHITE_HTTP_PORTS, CF_CDN_WHITE_HTTPS_PORTS, DNSES, H2_VERIFIED_PORTS, MASQUE_APIS,
-    PORTS, SNIS, WHITE_HTTPS_PORTS,
+    generate_deep_clean_ip_candidates, generate_masque_scan_candidates, is_verified_white_sni,
+    pem_body, resolve_nodes, single_endpoints, sni_catalog, AUTO_IRAN_WHITE_SNI,
+    AUTO_OFFICIAL_SNI, AUTO_WHITELIST_SNI, CF_CDN_WHITE_HTTP_PORTS, CF_CDN_WHITE_HTTPS_PORTS,
+    DNSES, H2_VERIFIED_PORTS, MASQUE_APIS, PORTS, SNIS, WHITE_HTTPS_PORTS,
 };
 use crate::masque::generator::{collect_masque_server_items, generate_masque_config};
 use crate::masque::{export_usque_json, parse_key_json, MasqueClient};
@@ -33,8 +34,8 @@ use crate::validator::validate_output;
 use crate::vpn::{build_vpn_clash_config, VpnConnectRequest, VpnManager};
 use crate::win_native::{
     dpapi_decrypt_string, dpapi_encrypt_string, get_lan_ipv4, is_autostart_enabled,
-    is_dpapi_available, is_dpapi_ciphertext, open_folder_in_explorer, relaunch_as_admin,
-    set_autostart,
+    is_dpapi_available, is_dpapi_ciphertext, open_folder_in_explorer, recover_orphaned_proxy_guard,
+    relaunch_as_admin, set_autostart,
 };
 use axum::{
     body::Body,
@@ -97,6 +98,7 @@ impl AppState {
         focus_tx: Option<Arc<dyn Fn() + Send + Sync>>,
         theme_tx: Option<Arc<dyn Fn(bool) + Send + Sync>>,
     ) -> Arc<Self> {
+        let _ = recover_orphaned_proxy_guard(storage.data_dir());
         let mut settings = storage.load_settings();
         settings.autostart = is_autostart_enabled();
         let vault = storage.load_vault();
@@ -231,11 +233,48 @@ async fn security_guard_middleware(
         }
     }
 
+    let is_mutating = matches!(
+        *req.method(),
+        Method::POST | Method::PUT | Method::DELETE | Method::PATCH
+    );
+    if is_mutating {
+        if let Some(sfs) = req.headers().get("Sec-Fetch-Site").and_then(|v| v.to_str().ok()) {
+            let s = sfs.trim().to_ascii_lowercase();
+            if s != "same-origin" && s != "none" {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({ "ok": false, "error": "Cross-site mutating request blocked" })),
+                )
+                    .into_response();
+            }
+        }
+        if let Some(origin) = req.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+            let port = state.runtime_port.load(Ordering::Relaxed);
+            let o = origin.trim().to_ascii_lowercase();
+            let ok_origin = o == format!("http://127.0.0.1:{port}")
+                || o == format!("http://localhost:{port}")
+                || o == format!("http://[::1]:{port}");
+            if !ok_origin {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({ "ok": false, "error": "Untrusted Origin on mutating request" })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
     let mut resp = next.run(req).await;
     let headers = resp.headers_mut();
     headers.insert("X-Content-Type-Options", HeaderValue::from_static("nosniff"));
     headers.insert("X-Frame-Options", HeaderValue::from_static("DENY"));
     headers.insert("Referrer-Policy", HeaderValue::from_static("no-referrer"));
+    headers.insert(
+        "Permissions-Policy",
+        HeaderValue::from_static("geolocation=(), microphone=(), camera=(), payment=()"),
+    );
+    headers.insert("Cross-Origin-Resource-Policy", HeaderValue::from_static("same-origin"));
+    headers.insert("Cross-Origin-Opener-Policy", HeaderValue::from_static("same-origin"));
     if path == "/" {
         headers.insert(
             "Content-Security-Policy",
@@ -324,6 +363,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/vpn/select", post(post_vpn_select))
         .route("/api/vpn/elevate", post(post_vpn_elevate))
         .route("/api/vpn/logs", get(get_vpn_logs))
+        .route("/api/vpn/ping-all", post(post_vpn_ping_all))
         .route("/api/core/verify", post(post_core_verify))
         .route("/api/core/live-test", post(post_core_live_test))
         .route("/api/custom", get(get_custom).post(post_custom))
@@ -408,7 +448,7 @@ async fn get_health(
         if !addr.ip().is_loopback() {
             return Json(json!({
                 "ok": true,
-                "app": "MasqueLantern Studio",
+                "app": "AetherGlass",
                 "version": env!("CARGO_PKG_VERSION"),
                 "time": Utc::now().to_rfc3339()
             }));
@@ -438,7 +478,7 @@ async fn get_health(
 
     Json(json!({
         "ok": true,
-        "app": "MasqueLantern Studio",
+        "app": "AetherGlass",
         "version": env!("CARGO_PKG_VERSION"),
         "uptime_secs": state.started_at.elapsed().as_secs(),
         "has_masque_key": key.is_some(),
@@ -903,7 +943,7 @@ async fn get_sub(
                 out.text,
                 &format!("masque-lantern-mixed.{}", out.ext),
                 ct,
-                "MasqueLantern Mixed",
+                "AetherGlass Mixed",
                 Some(out.validation.node_count),
                 false,
             )
@@ -1894,6 +1934,9 @@ async fn post_internal_focus(State(state): State<Arc<AppState>>) -> Json<Value> 
 struct ScanReq {
     include_v6: Option<bool>,
     mode: Option<String>,
+    count: Option<usize>,
+    sni: Option<String>,
+    white_ports_only: Option<bool>,
 }
 
 async fn post_masque_scan(
@@ -1903,16 +1946,28 @@ async fn post_masque_scan(
     let t0 = Instant::now();
     let include_v6 = req.include_v6.unwrap_or(false);
     let mode = req.mode.unwrap_or_else(|| "h2".into());
-    let targets = generate_masque_scan_candidates(include_v6, &mode);
-    let results = run_latency_probes(targets).await;
+    let count = req.count.unwrap_or(96).clamp(16, 256);
+    let white_ports_only = req.white_ports_only.unwrap_or(true);
+    let sni = req
+        .sni
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with("auto:"))
+        .unwrap_or("consumer-masque.cloudflareclient.com")
+        .to_string();
+
+    let targets = generate_deep_clean_ip_candidates(count, include_v6, &mode, white_ports_only);
+    let _ = generate_masque_scan_candidates;
+    let report = scan_clean_cloudflare_ips(targets, &mode, &sni).await;
+    let clean_found = report["clean_found"].as_u64().unwrap_or(0);
     state.storage.append_audit(
         "info",
         "masque_scan",
-        format!("Scanned {} Cloudflare MASQUE IPs", results.len()),
+        format!("Scanned {count} Cloudflare IPs ({mode}) -> {clean_found} clean survivors"),
         Some(t0.elapsed().as_millis() as u64),
         None,
     );
-    Json(json!({ "ok": true, "results": results }))
+    Json(report)
 }
 
 #[derive(Deserialize, Default)]
@@ -2714,7 +2769,7 @@ async fn get_download_mixed(
         out.text,
         &format!("masque-lantern-mixed.{}", out.ext),
         ct,
-        "MasqueLantern Mixed",
+        "AetherGlass Mixed",
         Some(out.validation.node_count),
         true,
     )
@@ -3226,7 +3281,7 @@ async fn serve_user_identity_sub(
         body,
         &format!("{}-{}.{ext}", identity.slug, eff_fmt),
         ct,
-        &format!("MasqueLantern - {}", identity.name),
+        &format!("AetherGlass - {}", identity.name),
         Some(srv_count),
         as_attachment,
     )
@@ -3738,4 +3793,31 @@ async fn post_vpn_elevate(State(state): State<Arc<AppState>>) -> (StatusCode, Js
 
 async fn get_vpn_logs(State(state): State<Arc<AppState>>) -> Json<Value> {
     Json(json!({ "ok": true, "logs": state.vpn.logs() }))
+}
+
+async fn post_vpn_ping_all(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let st = state.vpn.status();
+    let candidates = if !st.available_servers.is_empty() {
+        st.available_servers
+    } else {
+        let key = state.active_key();
+        let lantern = state.lantern_client.cached_default().unwrap_or_default();
+        let custom = lock_unpoison(&state.custom_nodes).clone();
+        let mixed = lock_unpoison(&state.last_mixed_settings).clone();
+        build_vpn_clash_config(
+            key.as_ref(),
+            &lantern,
+            &custom,
+            &mixed,
+            &VpnConnectRequest::default(),
+            &st.mode,
+            &st.routing_mode,
+            st.mixed_port,
+            19090,
+        )
+        .map(|b| b.servers)
+        .unwrap_or_default()
+    };
+    let results = state.vpn.ping_all_servers(candidates).await;
+    Json(json!({ "ok": true, "results": results }))
 }

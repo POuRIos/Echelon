@@ -1,4 +1,5 @@
 use crate::models::WindowGeometry;
+use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 
@@ -535,11 +536,67 @@ pub fn atomic_replace_file(src: &std::path::Path, dst: &std::path::Path) -> Resu
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SystemProxySnapshot {
     pub proxy_enable: u32,
     pub proxy_server: String,
     pub proxy_override: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProxyGuardRecord {
+    pub pid: u32,
+    pub snapshot: SystemProxySnapshot,
+}
+
+fn proxy_guard_path(data_dir: &std::path::Path) -> std::path::PathBuf {
+    data_dir.join("vpn_runtime").join("proxy_guard.json")
+}
+
+pub fn save_proxy_guard(
+    data_dir: &std::path::Path,
+    snapshot: &SystemProxySnapshot,
+    pid: u32,
+) -> Result<(), String> {
+    let path = proxy_guard_path(data_dir);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let rec = ProxyGuardRecord {
+        pid,
+        snapshot: snapshot.clone(),
+    };
+    let bytes = serde_json::to_vec_pretty(&rec).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
+    atomic_replace_file(&tmp, &path)
+}
+
+pub fn clear_proxy_guard(data_dir: &std::path::Path) {
+    let _ = std::fs::remove_file(proxy_guard_path(data_dir));
+}
+
+pub fn recover_orphaned_proxy_guard(data_dir: &std::path::Path) -> bool {
+    let path = proxy_guard_path(data_dir);
+    if !path.is_file() {
+        return false;
+    }
+    if let Ok(raw) = std::fs::read_to_string(&path) {
+        if let Ok(rec) = serde_json::from_str::<ProxyGuardRecord>(&raw) {
+            #[cfg(windows)]
+            if rec.pid > 0 {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                let _ = std::process::Command::new("taskkill")
+                    .args(["/F", "/PID", &rec.pid.to_string()])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output();
+            }
+            let _ = restore_windows_system_proxy(&rec.snapshot);
+        }
+    }
+    let _ = std::fs::remove_file(&path);
+    true
 }
 
 #[cfg(windows)]

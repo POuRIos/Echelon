@@ -24,15 +24,15 @@
   --mono: ui-monospace, "Cascadia Code", "JetBrains Mono", Consolas, Menlo, monospace;
   --sans: "Vazirmatn", "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
 
-  /* Liquid Glass 2.0 surfaces (Dark — Crystalline macOS 26 Tahoe) */
-  --lg-surface: rgba(18, 28, 52, .38);
-  --lg-surface-2: rgba(24, 38, 68, .48);
-  --lg-rail: rgba(12, 19, 36, .42);
-  --lg-input: rgba(8, 14, 28, .54);
-  --lg-rim-top: rgba(255, 255, 255, .34);
-  --lg-rim-bot: rgba(96, 165, 250, .24);
-  --lg-shadow: rgba(2, 6, 23, .62);
-  --lg-spec: rgba(255, 255, 255, .18);
+  /* Liquid Glass 3.0 surfaces (Dark — macOS 26 Tahoe Crystalline Optics) */
+  --lg-surface: rgba(14, 24, 48, .34);
+  --lg-surface-2: rgba(22, 36, 68, .44);
+  --lg-rail: rgba(10, 17, 34, .38);
+  --lg-input: rgba(6, 12, 24, .50);
+  --lg-rim-top: rgba(255, 255, 255, .44);
+  --lg-rim-bot: rgba(125, 211, 252, .28);
+  --lg-shadow: rgba(2, 6, 23, .66);
+  --lg-spec: rgba(255, 255, 255, .20);
   color-scheme: dark;
 }
 
@@ -67,7 +67,7 @@ html[data-theme="light"] {
   --line: rgba(15, 23, 42, .09);
   --line-strong: rgba(15, 23, 42, .16);
   --fg: #0f172a;
-  --muted: #4b5c74;
+  --muted: #3b4b63;
   --accent: #2563eb;
   --accent2: #1d4ed8;
   --accent-glow: rgba(37, 99, 235, .22);
@@ -646,6 +646,9 @@ select option { background: var(--bg2); color: var(--fg); }
 
 .seg-tabs {
   display: inline-flex;
+  align-self: flex-start;
+  width: fit-content;
+  max-width: 100%;
   gap: 4px;
   padding: 4px;
   border-radius: 12px;
@@ -1157,19 +1160,19 @@ html[data-appearance="liquid_glass"] .preset-bar {
 
 html[data-appearance="liquid_glass"] .nav-rail {
   background:
-    linear-gradient(155deg, rgba(255, 255, 255, .14) 0%, rgba(255, 255, 255, .02) 48%, rgba(96, 165, 250, .08) 100%),
+    linear-gradient(155deg, rgba(255, 255, 255, .18) 0%, rgba(255, 255, 255, .03) 42%, rgba(96, 165, 250, .10) 100%),
     var(--lg-rail);
-  backdrop-filter: blur(34px) saturate(230%) brightness(1.06);
-  -webkit-backdrop-filter: blur(34px) saturate(230%) brightness(1.06);
-  border-color: rgba(255, 255, 255, .22);
+  backdrop-filter: blur(36px) saturate(240%) brightness(1.07);
+  -webkit-backdrop-filter: blur(36px) saturate(240%) brightness(1.07);
+  border-color: rgba(255, 255, 255, .26);
   box-shadow:
     inset 0 1.5px 0 var(--lg-rim-top),
     inset 0 -1px 0 var(--lg-rim-bot),
-    inset 1px 0 0 rgba(255, 255, 255, .10),
-    0 24px 54px -18px var(--lg-shadow);
+    inset 1px 0 0 rgba(255, 255, 255, .14),
+    0 26px 58px -18px var(--lg-shadow);
 }
 html[data-theme="light"][data-appearance="liquid_glass"] .nav-rail {
-  border-color: rgba(255, 255, 255, .78);
+  border-color: rgba(255, 255, 255, .86);
 }
 
 html[data-appearance="liquid_glass"] .card,
@@ -1181,17 +1184,17 @@ html[data-appearance="liquid_glass"] .srv-card,
 html[data-appearance="liquid_glass"] .modal-box,
 html[data-appearance="liquid_glass"] .toast {
   background:
-    radial-gradient(360px circle at var(--gx, -400px) var(--gy, -400px), var(--lg-spec), transparent 65%),
-    linear-gradient(145deg, rgba(255, 255, 255, .10) 0%, rgba(255, 255, 255, .01) 45%, rgba(56, 189, 248, .05) 100%),
+    radial-gradient(380px circle at var(--gx, -400px) var(--gy, -400px), var(--lg-spec), transparent 65%),
+    linear-gradient(142deg, rgba(255, 255, 255, .14) 0%, rgba(255, 255, 255, .02) 44%, rgba(56, 189, 248, .08) 100%),
     var(--lg-surface);
-  backdrop-filter: blur(28px) saturate(220%) brightness(1.05);
-  -webkit-backdrop-filter: blur(28px) saturate(220%) brightness(1.05);
-  border-color: rgba(255, 255, 255, .20);
+  backdrop-filter: blur(34px) saturate(235%) brightness(1.06);
+  -webkit-backdrop-filter: blur(34px) saturate(235%) brightness(1.06);
+  border-color: rgba(255, 255, 255, .24);
   box-shadow:
     inset 0 1.5px 0 var(--lg-rim-top),
     inset 0 -1px 0 var(--lg-rim-bot),
-    inset 1px 0 0 rgba(255, 255, 255, .08),
-    0 20px 48px -18px var(--lg-shadow);
+    inset 1px 0 0 rgba(255, 255, 255, .12),
+    0 22px 52px -18px var(--lg-shadow);
 }
 html[data-theme="light"][data-appearance="liquid_glass"] .card,
 html[data-theme="light"][data-appearance="liquid_glass"] .kpi-card,
@@ -1396,8 +1399,8 @@ html[data-theme="light"] .tele-pill.ok { color: #15803d; }
 }
 .vpn-orb {
   position: relative;
-  width: 176px;
-  height: 176px;
+  width: 184px;
+  height: 184px;
   border-radius: 50%;
   border: 1px solid rgba(255, 255, 255, .28);
   background: radial-gradient(circle at 32% 24%, rgba(56, 189, 248, .28), rgba(15, 23, 42, .85) 72%);
@@ -1530,6 +1533,50 @@ html[data-theme="light"] .vpn-srv-chip.active { color: var(--accent2); }
 @media (max-width: 900px) {
   .vpn-hero-card { grid-template-columns: 1fr; }
 }
+
+/* ── AetherGlass v1.0.0 Sub-Nav, Traffic Sparkline & Mini Status ────────── */
+.sub-nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: 16px;
+  background: var(--lg-surface);
+  border: 1px solid var(--line);
+  backdrop-filter: blur(22px) saturate(190%);
+  -webkit-backdrop-filter: blur(22px) saturate(190%);
+}
+[data-subpane].sub-hidden { display: none !important; }
+.rail-vpn-mini {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+  font-weight: 700;
+  padding: 6px 11px;
+  border-radius: 11px;
+  background: var(--lg-input);
+  border: 1px solid var(--line);
+  color: var(--muted);
+}
+.vpn-spark-wrap {
+  padding: 8px 12px;
+  border-radius: 14px;
+  background: var(--lg-input);
+  border: 1px solid var(--line);
+}
+.vpn-traffic-canvas {
+  width: 100%;
+  height: 58px;
+  display: block;
+}
+.vpn-logs-details {
+  border-radius: 12px;
+  padding: 8px 12px;
+  background: var(--lg-input);
+  border: 1px solid var(--line);
+}
+.grade-s { background: rgba(16, 185, 129, .22); color: #34d399; border-color: rgba(16, 185, 129, .48); }
 
 @media (prefers-reduced-motion: reduce) {
   .lg-backdrop, .topo-flow-line { animation: none !important; }

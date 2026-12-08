@@ -1215,7 +1215,7 @@ pub fn generate_mixed_config(
                 .join("\n");
 
             let stamp = format!(
-                "# MasqueLantern Studio v{} Mixed — {}",
+                "# AetherGlass v{} Mixed — {}",
                 env!("CARGO_PKG_VERSION"),
                 Local::now().format("%Y/%m/%d %H:%M:%S")
             );
@@ -2283,7 +2283,7 @@ pub fn generate_mixed_config(
                 let listen_ip = if settings.tunnel.allow_lan { "0.0.0.0" } else { "127.0.0.1" };
                 let mut doc_map = serde_json::Map::new();
                 doc_map.insert(
-                    "_MasqueLanternStudio".into(),
+                    "_AetherGlass".into(),
                     json!([
                         "Mixed Xray Config (MASQUE + Lantern VLESS/VMess/SS/Trojan)",
                         if skipped_non_xray > 0 {

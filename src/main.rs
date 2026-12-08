@@ -201,7 +201,7 @@ fn main() {
     let tray_icon_img = TrayIcon::from_rgba(icon_rgba, icon_w, icon_h).ok();
 
     let mut wb = WindowBuilder::new()
-        .with_title("MasqueLantern Studio v1.0.0")
+        .with_title("AetherGlass v1.0.0")
         .with_inner_size(LogicalSize::new(1240.0, 820.0))
         .with_min_inner_size(LogicalSize::new(840.0, 580.0))
         .with_visible(!cli.minimized && !initial_settings.start_minimized);
@@ -233,7 +233,7 @@ fn main() {
 
     // Native Windows System Tray
     let tray_menu = Menu::new();
-    let item_open = MenuItem::with_id("open", "Open MasqueLantern Studio v1.0.0", true, None);
+    let item_open = MenuItem::with_id("open", "Open AetherGlass v1.0.0", true, None);
     let item_disconnect_vpn = MenuItem::with_id("disconnect_vpn", "Disconnect Built-In VPN", true, None);
     let item_refresh = MenuItem::with_id("refresh_lantern", "Refresh Lantern Servers Now", true, None);
     let item_copy_clash = MenuItem::with_id("copy_clash", "Copy Mixed Clash Sub URL", true, None);
@@ -255,7 +255,7 @@ fn main() {
     let _tray = tray_icon_img.and_then(|icon| {
         TrayIconBuilder::new()
             .with_menu(Box::new(tray_menu))
-            .with_tooltip("MasqueLantern Studio v1.0.0")
+            .with_tooltip("AetherGlass v1.0.0")
             .with_icon(icon)
             .build()
             .ok()

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-Generate MasqueLantern Studio v1.0.0 flagship brand assets:
-  - assets/logo-1024.png  (1024x1024 macOS-style squircle emblem)
+Generate AetherGlass v1.0.0 flagship brand assets:
+  - assets/logo-1024.png  (1024x1024 macOS-style squircle refractive prism emblem)
   - assets/logo.png       (256x256 web/UI emblem)
   - assets/icon.ico       (multi-size Windows icon: 16..256)
   - assets/icon_64.rgba   (64x64 raw RGBA bytes embedded in Rust binary)
@@ -236,6 +236,20 @@ def render_logo(size: int = 1024) -> skia.Image:
         ),
     )
 
+    # Micro-specular crystal bevels & luminous prism facet edge
+    bevel_edge = skia.Path()
+    bevel_edge.moveTo(*top_pt)
+    bevel_edge.lineTo(*bot_pt)
+    canvas.drawPath(
+        bevel_edge,
+        skia.Paint(
+            AntiAlias=True,
+            Style=skia.Paint.kStroke_Style,
+            StrokeWidth=s * 0.006,
+            Color=skia.ColorSetARGB(210, 255, 255, 255),
+        ),
+    )
+
     # Central energy beam & inner specular core
     core = skia.Path()
     core.moveTo(cx, s * 0.395)
@@ -245,8 +259,26 @@ def render_logo(size: int = 1024) -> skia.Image:
     core.close()
     canvas.drawPath(
         core,
-        skia.Paint(AntiAlias=True, Color=skia.ColorSetARGB(235, 255, 251, 235)),
+        skia.Paint(AntiAlias=True, Color=skia.ColorSetARGB(245, 255, 251, 235)),
     )
+
+    # Diagonal refractive prism light ray across shield
+    ray = skia.Path()
+    ray.moveTo(s * 0.14, s * 0.18)
+    ray.lineTo(s * 0.44, s * 0.14)
+    ray.lineTo(s * 0.78, s * 0.86)
+    ray.lineTo(s * 0.48, s * 0.88)
+    ray.close()
+    ray_shader = skia.GradientShader.MakeLinear(
+        points=[(s * 0.2, s * 0.15), (s * 0.72, s * 0.85)],
+        colors=[
+            skia.ColorSetARGB(52, 255, 255, 255),
+            skia.ColorSetARGB(12, 125, 211, 252),
+            skia.ColorSetARGB(0, 255, 255, 255),
+        ],
+        positions=[0.0, 0.5, 1.0],
+    )
+    canvas.drawPath(ray, skia.Paint(AntiAlias=True, Shader=ray_shader))
 
     # Top glass specular arc across squircle
     top_arc = skia.Path()

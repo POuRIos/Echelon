@@ -185,6 +185,7 @@ fn test_v1_vpn_clash_config_chain_and_tun() {
         chain_exit_name: Some("Custom | Germany-VLESS".into()),
         mixed_port: 17895,
         allow_lan: false,
+        auto_failover: true,
     };
 
     let built = build_vpn_clash_config(

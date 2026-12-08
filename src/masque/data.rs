@@ -763,3 +763,115 @@ pub fn generate_masque_scan_candidates(include_v6: bool, mode: &str) -> Vec<Late
 
     targets
 }
+
+pub fn generate_deep_clean_ip_candidates(
+    count: usize,
+    include_v6: bool,
+    mode: &str,
+    white_ports_only: bool,
+) -> Vec<LatencyTarget> {
+    let target_count = count.clamp(16, 256);
+    let mut rng = rand::thread_rng();
+    let mut targets = Vec::with_capacity(target_count);
+    let mut seen = std::collections::HashSet::new();
+    let transport = if mode == "h3" { "udp" } else { "tcp" };
+
+    let port_pool: &[&str] = if white_ports_only {
+        &["443", "8443", "4443", "8095"]
+    } else {
+        PORTS
+    };
+
+    for (host, label) in [
+        ("162.159.199.2", "Official Fast"),
+        ("162.159.198.2", "Official Primary"),
+        ("162.159.197.2", "ZeroTrust"),
+        ("162.159.192.2", "WARP Core 192"),
+        ("162.159.193.2", "WARP Core 193"),
+        ("162.159.195.2", "WARP Core 195"),
+        ("masque1.bestcf.eu.cc", "Backup 1"),
+        ("masque2.bestcf.eu.cc", "Backup 2"),
+    ] {
+        for &port_str in ["443", "8443", "4443"].iter() {
+            if targets.len() >= target_count {
+                break;
+            }
+            let port: u16 = port_str.parse().unwrap_or(443);
+            let key = format!("{host}:{port}");
+            if seen.insert(key.clone()) {
+                targets.push(LatencyTarget {
+                    id: format!("scan:{key}"),
+                    name: format!("MASQUE · {label}"),
+                    host: host.into(),
+                    port,
+                    source: "masque-scan".into(),
+                    protocol: format!("masque-{mode}"),
+                    transport: transport.into(),
+                });
+            }
+        }
+    }
+
+    if include_v6 {
+        for host in [
+            "2606:4700:103::2",
+            "2606:4700:104::2",
+            "2606:4700:d0::a29f:c001",
+            "2606:4700:d1::a29f:c101",
+            "de.v6.free.bestcf.eu.cc",
+            "fi.v6.free.bestcf.eu.cc",
+        ] {
+            if targets.len() >= target_count {
+                break;
+            }
+            let key = format!("{host}:443");
+            if seen.insert(key.clone()) {
+                targets.push(LatencyTarget {
+                    id: format!("scan:{key}"),
+                    name: format!("MASQUE · IPv6 {host}"),
+                    host: host.into(),
+                    port: 443,
+                    source: "masque-scan".into(),
+                    protocol: format!("masque-{mode}"),
+                    transport: transport.into(),
+                });
+            }
+        }
+    }
+
+    const CF_PREFIXES: &[&str] = &[
+        "162.159.192",
+        "162.159.193",
+        "162.159.195",
+        "162.159.197",
+        "162.159.198",
+        "162.159.199",
+        "188.114.96",
+        "188.114.97",
+        "188.114.98",
+        "188.114.99",
+    ];
+    let mut attempts = 0usize;
+    while targets.len() < target_count && attempts < target_count * 12 {
+        let prefix = CF_PREFIXES[(targets.len() + attempts) % CF_PREFIXES.len()];
+        let fourth = rng.gen_range(1..=254);
+        let port_str = port_pool[rng.gen_range(0..port_pool.len())];
+        let port: u16 = port_str.parse().unwrap_or(443);
+        let host = format!("{prefix}.{fourth}");
+        let key = format!("{host}:{port}");
+        if seen.insert(key.clone()) {
+            targets.push(LatencyTarget {
+                id: format!("scan:{key}"),
+                name: format!("CF Anycast · {host}"),
+                host,
+                port,
+                source: "masque-scan".into(),
+                protocol: format!("masque-{mode}"),
+                transport: transport.into(),
+            });
+        }
+        attempts += 1;
+    }
+
+    targets
+}
