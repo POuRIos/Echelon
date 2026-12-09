@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>AetherGlass v1.3.0</title>
+<title>AetherGlass v1.4.0</title>
 <link rel="icon" href="/favicon.ico">
 <link rel="stylesheet" href="/styles.css">
 </head>
@@ -49,7 +49,7 @@
         <img src="/logo.png" alt="AetherGlass" class="brand-logo-img">
       </div>
       <div class="brand-text">
-        <div class="brand-title">AetherGlass <span class="ver-pill">v1.3.0</span></div>
+        <div class="brand-title">AetherGlass <span class="ver-pill">v1.4.0</span></div>
         <div class="brand-sub" data-i18n="appSub">کلاینت VPN و استودیو ضدتحریم</div>
       </div>
       <button class="icon-btn sidebar-collapse-btn" id="sidebarToggleBtn" type="button" title="Collapse / Expand Sidebar">⇄</button>
@@ -143,7 +143,7 @@
     <header class="mobile-topbar" id="mobileTopbar">
       <div class="row" style="gap:8px;min-width:0">
         <button class="icon-btn" id="mobileMenuBtn" type="button" aria-label="Open Navigation Menu">☰</button>
-        <span class="mobile-brand-lbl">AetherGlass <span class="ver-pill">v1.3.0</span></span>
+        <span class="mobile-brand-lbl">AetherGlass <span class="ver-pill">v1.4.0</span></span>
         <span class="mobile-tab-lbl muted small" id="mobileTabLbl">VPN</span>
       </div>
       <div class="row" style="gap:6px">
@@ -320,6 +320,7 @@
             <button class="chip-btn" data-vsfilter="Lantern" type="button">Lantern</button>
             <button class="chip-btn" data-vsfilter="Regional" type="button">Regional</button>
             <button class="chip-btn" data-vsfilter="Custom" type="button">Custom</button>
+            <button class="chip-btn" data-vsfilter="SubChain" type="button">SubChain</button>
             <button class="chip-btn" data-vsfilter="Psiphon" type="button">Psiphon</button>
           </div>
           <div class="preset-bar" id="vpnRegionFilterBar" style="margin-bottom:8px">
@@ -437,6 +438,67 @@
         </div>
         <div id="vpnConnectionsList" class="vpn-conn-table" style="margin-top:8px">
           <p class="muted small" data-i18n="vpnConnsIdle">برای مشاهده ترافیک زنده و اتصالات فعال، VPN را متصل کنید.</p>
+        </div>
+      </div>
+
+      <!-- PattNG MASQUE/H2 Anti-Filtering & FreeSocks Pre-Chain Card -->
+      <div class="card pattng-card" id="vpnPattngCard" style="margin-top:14px">
+        <div class="card-head-row">
+          <div class="row" style="gap:8px;flex-wrap:wrap">
+            <h2 data-i18n="vpnPattngTitle">دور زدن فیلترینگ MASQUE/H2 + زنجیره FreeSocks (PattNG)</h2>
+            <span class="badge mono" id="vpnIpv6Badge">IPv6: Checking…</span>
+          </div>
+          <div class="row" style="gap:6px;flex-wrap:wrap">
+            <button class="btn sm" id="vpnIpv6CheckBtn" type="button" data-i18n="vpnIpv6ChkBtn">↻ تست IPv6</button>
+            <button class="btn sm primary" id="vpnApplyBypassBtn" type="button" data-i18n="vpnApplyBypassBtn">⚡ اعمال chatgpt.com + Firefox</button>
+          </div>
+        </div>
+        <p class="muted small" data-i18n="vpnPattngHint" style="margin-top:4px">در نت‌های بدون IPv6 یا با فیلترینگ جدید، تغییر SNI به دامنه‌های متصل (مانند chatgpt.com / openai.com) روی MASQUE H2 + اثرانگشت Firefox اتصال را برقرار می‌کند. برای رفع تحریم AI، ساب FreeSocks را با Entry = AUTO:MASQUE-H2 اضافه کنید.</p>
+
+        <div class="pattng-sni-strip" id="vpnPattngSniBar" aria-label="PattNG Whitelisted SNIs"></div>
+
+        <div class="sub-chain-box" id="vpnChainedSubForm" style="margin-top:12px">
+          <div class="card-head-row" style="margin-bottom:8px">
+            <strong class="small">🔗 <span data-i18n="subChainBoxTitle">مدیریت ساب‌های فیلترشده و زنجیره ورودی (FreeSocks / Entry Proxy)</span></strong>
+            <div class="row" style="gap:6px">
+              <button class="btn sm" id="subPresetFreesocksBtn" type="button" data-i18n="subFreesocksPreset">✨ قالب FreeSocks (MASQUE-H2 Entry)</button>
+            </div>
+          </div>
+          <div class="grid3">
+            <div class="field">
+              <label for="subNameInput" data-i18n="subNameLbl">نام ساب</label>
+              <input id="subNameInput" class="ltr" placeholder="FreeSocks Iran-WS">
+            </div>
+            <div class="field span2">
+              <label for="subUrlInput" data-i18n="subUrlLbl">لینک ساب اصلی</label>
+              <input id="subUrlInput" class="mono ltr" placeholder="https://freesocks.org/sub/... or mirror URL">
+            </div>
+            <div class="field">
+              <label for="subEntryProxySel" data-i18n="subEntryLbl">پروکسی ورود (Entry / Previous)</label>
+              <select id="subEntryProxySel" class="ltr">
+                <option value="AUTO:MASQUE-H2" selected>AUTO:MASQUE-H2 (PattNG Recommended)</option>
+                <option value="direct">Direct (No Entry Chain)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="subPrefSniSel" data-i18n="subSniLbl">SNI پیش‌فرض Entry</label>
+              <select id="subPrefSniSel" class="ltr">
+                <option value="chatgpt.com" selected>chatgpt.com</option>
+                <option value="openai.com">openai.com</option>
+                <option value="ws.chatgpt.com">ws.chatgpt.com</option>
+                <option value="grok.com">grok.com</option>
+                <option value="chess.com">chess.com</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="subMirrorsInput" data-i18n="subMirrorsLbl">لینک‌های Mirror (با کاما)</label>
+              <input id="subMirrorsInput" class="mono ltr" placeholder="https://mirror1..., https://mirror2...">
+            </div>
+          </div>
+          <div class="row" style="justify-content:flex-end;margin-top:8px">
+            <button class="btn sm primary" id="subSaveBtn" type="button" data-i18n="subAddBtn">➕ ذخیره و آپدیت ساب</button>
+          </div>
+          <div id="vpnChainedSubList" class="custom-list" style="margin-top:10px"></div>
         </div>
       </div>
     </section>
@@ -1104,6 +1166,7 @@
           <div class="field"><label for="mPort">Port</label><select id="mPort" class="ltr"></select></div>
           <div class="field"><label for="mSni">SNI Masking (Whitelisted)</label><select id="mSni" class="ltr"></select></div>
           <div class="field"><label for="mCustomSni">Custom White SNI (Optional)</label><input id="mCustomSni" class="mono ltr" placeholder="e.g. varzesh3.com or digikala.com"></div>
+          <div class="field span2"><label>PattNG Quick Bypass SNIs</label><div id="mPattngSniQuick" class="pattng-sni-strip"></div></div>
           <div class="field"><label for="mDns">DNS</label><select id="mDns" class="ltr"></select></div>
           <div class="field"><label for="mNodeName">Node Name (Shadowrocket)</label><input id="mNodeName" class="ltr" value="WARP-MASQUE"></div>
         </div>
@@ -1141,6 +1204,13 @@
           </select></div>
           <div class="field"><label for="mMtu">MTU</label><input id="mMtu" class="mono ltr" value="1280"></div>
           <div class="field"><label for="mKeepAlive">Keep Alive (s)</label><input id="mKeepAlive" class="mono ltr" value="5"></div>
+          <div class="field"><label for="mFingerprint">TLS Fingerprint (uTLS)</label><select id="mFingerprint" class="ltr">
+            <option value="firefox" selected>firefox (PattNG Bypass)</option>
+            <option value="chrome">chrome</option>
+            <option value="safari">safari</option>
+            <option value="randomized">randomized</option>
+            <option value="">none</option>
+          </select></div>
         </div>
       </div>
 
@@ -1149,6 +1219,7 @@
           <h2 data-i18n="masqueOutput">خروجی MASQUE</h2>
           <div class="row">
             <span class="badge" id="mOutPill">Ready</span>
+            <button class="btn sm" id="mCopyAetherBtn" type="button" data-i18n="copyAether">کپی aether://</button>
             <button class="btn sm" id="mCopyOutBtn" type="button" data-i18n="copy">کپی</button>
             <button class="btn sm primary" id="mQuickDlBtn" type="button">⬇️ <span data-i18n="quickDl">دانلود فایل</span></button>
             <button class="btn sm" id="mSaveOutBtn" type="button" data-i18n="saveAs">ذخیره فایل…</button>
@@ -1440,11 +1511,12 @@
 
         <div class="card">
           <h2 data-i18n="customNodesTitle">نودهای شخصی و ایمپورت ساب (VLESS / VMess / SS / Hysteria2 / Trojan)</h2>
-          <div class="copy-row" style="margin-bottom:8px">
-            <input type="text" id="extSubUrlInput" class="mono ltr" placeholder="https://example.com/sub (Base64 or raw links)">
+          <div class="copy-row" style="margin-bottom:8px;flex-wrap:wrap">
+            <input type="text" id="extSubUrlInput" class="mono ltr" placeholder="https://example.com/sub (Base64 or raw links)" style="flex:1;min-width:200px">
+            <label class="chk sm" title="Fetch via active VPN tunnel"><input type="checkbox" id="extSubViaVpnChk"><span data-i18n="viaVpn">از طریق VPN فعال</span></label>
             <button class="btn sm" id="importExtSubBtn" type="button" data-i18n="importSub">ایمپورت ساب</button>
           </div>
-          <textarea id="customLinksInput" class="mono ltr" rows="3" placeholder="vless://...&#10;vmess://...&#10;ss://...&#10;hysteria://...&#10;hysteria2://..."></textarea>
+          <textarea id="customLinksInput" class="mono ltr" rows="3" placeholder="aether://?protocol=masque&transport=h2&sni=openai.com&fingerprint=firefox#MyMasque&#10;vless://...&#10;vmess://...&#10;ss://...&#10;hysteria2://..."></textarea>
           <div class="row" style="margin-top:8px">
             <button class="btn sm primary" id="addCustomBtn" type="button" data-i18n="addNodes">افزودن نودها</button>
           </div>

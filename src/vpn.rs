@@ -1453,7 +1453,8 @@ pub fn build_vpn_clash_config_with_options(
     };
 
     // 1. MASQUE nodes (respect full count 1..=10 & pinned_endpoints)
-    if let Some(k) = key.filter(|k| !crate::win_native::is_dpapi_ciphertext(&k.private_key)) {
+    let valid_masque_key = key.filter(|k| !crate::win_native::is_dpapi_ciphertext(&k.private_key));
+    if let Some(k) = valid_masque_key {
         let nodes = resolve_nodes(&mixed_settings.masque);
         let total = nodes.len().max(1);
         let mode_lbl = if mixed_settings.masque.l4 {
@@ -1496,25 +1497,109 @@ pub fn build_vpn_clash_config_with_options(
         }
     }
 
-    // 2. Custom nodes (all enabled, including http/https/vless/vmess/trojan/ss/hy2/hy/tuic/wg/socks5)
+    // 2. Custom nodes (all enabled, including aether:// MASQUE, SubChain entry_proxy, http/https/vless/vmess/trojan/ss/hy2/hy/tuic/wg/socks5)
     for c in custom_nodes.iter().filter(|n| n.enabled) {
         if let Some(ob) = &c.parsed_outbound {
-            let is_regional = c.id.starts_with("reg-") || c.name.starts_with("Regional |");
             let clean_lbl = crate::lantern::strip_at_handle(&c.name);
             let lbl = if clean_lbl.is_empty() { c.name.as_str() } else { clean_lbl.as_str() };
+
+            // Case A: aether:// MASQUE URI node
+            if ob.get("type").and_then(|t| t.as_str()) == Some("aether_masque") {
+                if let Some(k) = valid_masque_key {
+                    let mut ms_a = mixed_settings.masque.clone();
+                    let tr = ob.get("transport").and_then(|v| v.as_str()).unwrap_or("h2");
+                    ms_a.mode = if tr.eq_ignore_ascii_case("h3") { "h3".into() } else { "h2".into() };
+                    ms_a.l4 = false;
+                    let eff_sni = ob
+                        .get("sni")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("chatgpt.com")
+                        .to_string();
+                    ms_a.sni = eff_sni.clone();
+                    if let Some(fp) = ob.get("fingerprint").and_then(|v| v.as_str()) {
+                        ms_a.fingerprint = fp.to_string();
+                    }
+                    if let Some(ipm) = ob.get("ip_mode").and_then(|v| v.as_str()) {
+                        ms_a.with_v6 = !ipm.eq_ignore_ascii_case("v4");
+                    }
+                    let node_a = crate::masque::data::MasqueNode {
+                        server: c.host.clone(),
+                        port: c.port.to_string(),
+                        prefix: "Aether".into(),
+                        suffix: eff_sni.clone(),
+                    };
+                    let name = unique_name(format!("Aether | {lbl}"));
+                    let k_c = k.clone();
+                    let ms_c = ms_a.clone();
+                    let node_c = node_a.clone();
+                    let sni_c = eff_sni.clone();
+                    let yaml_plain = build_clash_masque_proxy_yaml(&k_c, &ms_c, &node_c, &name, &sni_c, None);
+                    candidates.push(NodeCandidate {
+                        name,
+                        protocol: "masque".into(),
+                        group: "MASQUE".into(),
+                        host: c.host.clone(),
+                        port: c.port,
+                        country_code: String::new(),
+                        flag: "🛡️".into(),
+                        region: "global".into(),
+                        sni: eff_sni,
+                        yaml_without_dialer: yaml_plain,
+                        build_chained_yaml: Box::new(move |cname, dialer| {
+                            build_clash_masque_proxy_yaml(&k_c, &ms_c, &node_c, cname, &sni_c, Some(dialer))
+                        }),
+                    });
+                }
+                continue;
+            }
+
+            // Case B: Standard custom / Regional / SubChain node
+            let resolved_dialer: Option<String> = c
+                .entry_proxy
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("direct"))
+                .and_then(|ep| {
+                    if is_loopback_host(&c.host) {
+                        return None;
+                    }
+                    if ep.eq_ignore_ascii_case("AUTO:MASQUE-H2") || ep.eq_ignore_ascii_case("AUTO:MASQUE") {
+                        candidates
+                            .iter()
+                            .find(|cand| cand.group == "MASQUE")
+                            .map(|cand| cand.name.clone())
+                    } else {
+                        candidates
+                            .iter()
+                            .find(|cand| cand.name == ep)
+                            .map(|cand| cand.name.clone())
+                    }
+                });
+
+            let is_regional = c.id.starts_with("reg-") || c.name.starts_with("Regional |");
+            let is_subchain = resolved_dialer.is_some();
             let name = if is_regional {
                 unique_name(lbl.to_string())
+            } else if is_subchain {
+                unique_name(format!("SubChain | {lbl}"))
             } else {
                 unique_name(format!("Custom | {lbl}"))
             };
-            if let Some(block) = outbound_to_clash_yaml(ob, &name, None) {
+            if let Some(block) = outbound_to_clash_yaml(ob, &name, resolved_dialer.as_deref()) {
                 let (cc, flag, region) = infer_country_from_text(&format!("{} {}", c.name, c.host))
                     .unwrap_or_else(|| (String::new(), "🌐".into(), "global".into()));
                 let ob_c = ob.clone();
                 candidates.push(NodeCandidate {
                     name,
                     protocol: c.protocol.clone(),
-                    group: if is_regional { "Regional".into() } else { "Custom".into() },
+                    group: if is_regional {
+                        "Regional".into()
+                    } else if is_subchain {
+                        "SubChain".into()
+                    } else {
+                        "Custom".into()
+                    },
                     host: c.host.clone(),
                     port: c.port,
                     country_code: cc,

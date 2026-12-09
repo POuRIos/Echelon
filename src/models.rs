@@ -56,6 +56,12 @@ pub struct MasqueSettings {
     pub keep_alive: String,  // "5"
     pub pinned_endpoints: Vec<PinnedEndpoint>,
     pub random_seed: u64,
+    #[serde(default = "default_masque_fp")]
+    pub fingerprint: String, // firefox | chrome | safari | randomized | none
+}
+
+fn default_masque_fp() -> String {
+    "firefox".into()
 }
 
 impl Default for MasqueSettings {
@@ -82,6 +88,7 @@ impl Default for MasqueSettings {
             keep_alive: "5".into(),
             pinned_endpoints: Vec::new(),
             random_seed: 0,
+            fingerprint: default_masque_fp(),
         }
     }
 }
@@ -151,6 +158,14 @@ fn default_true() -> bool {
     true
 }
 
+fn default_entry_masque() -> String {
+    "AUTO:MASQUE-H2".into()
+}
+
+fn default_bypass_sni() -> String {
+    "chatgpt.com".into()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CustomNode {
     pub id: String,
@@ -164,6 +179,35 @@ pub struct CustomNode {
     pub added_at: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default)]
+    pub sub_id: Option<String>,
+    #[serde(default)]
+    pub entry_proxy: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChainedSubscription {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    #[serde(default)]
+    pub mirror_urls: Vec<String>,
+    #[serde(default = "default_entry_masque")]
+    pub entry_proxy: String, // "AUTO:MASQUE-H2" | "direct" | exact server name
+    #[serde(default = "default_bypass_sni")]
+    pub preferred_sni: String,
+    #[serde(default = "default_true")]
+    pub fetch_via_proxy: bool,
+    #[serde(default)]
+    pub preset: String, // "freesocks" | "custom"
+    #[serde(default)]
+    pub last_updated: String,
+    #[serde(default)]
+    pub last_url_used: String,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub node_count: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -474,6 +474,14 @@ impl AppStorage {
         self.write_json_atomic("regional_nodes.json", &nodes)
     }
 
+    pub fn load_subscriptions(&self) -> Vec<crate::models::ChainedSubscription> {
+        self.read_json("subscriptions.json")
+    }
+
+    pub fn save_subscriptions(&self, subs: &[crate::models::ChainedSubscription]) -> Result<(), String> {
+        self.write_json_atomic("subscriptions.json", &subs)
+    }
+
     pub fn load_audit_log(&self) -> Vec<AuditEvent> {
         self.read_json("audit_log.json")
     }

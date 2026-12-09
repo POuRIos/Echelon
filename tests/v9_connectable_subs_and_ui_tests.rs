@@ -354,6 +354,8 @@ async fn test_v9_smart_ua_routing_headers_and_ui_assets() {
                 parsed_outbound: e.raw_outbound,
                 added_at: "2026-12-06T00:00:00Z".into(),
                 enabled: true,
+                sub_id: None,
+                entry_proxy: None,
             });
         }
     }

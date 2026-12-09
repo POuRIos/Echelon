@@ -146,6 +146,8 @@ fn test_v1_vpn_clash_config_chain_and_tun() {
         })),
         added_at: "2026-12-07T00:00:00Z".into(),
         enabled: true,
+        sub_id: None,
+        entry_proxy: None,
     }];
     let lantern = LanternPayload {
         entries: vec![LanternEntry {

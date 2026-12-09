@@ -1793,3 +1793,61 @@ html[data-theme="light"] .vpn-srv-chip.active { color: var(--accent2); }
   html[data-appearance="liquid_glass"] .lg-magnified,
   html[data-appearance="liquid_glass"] .lg-pressed { transform: none !important; }
 }
+
+/* v1.4.0 PattNG Anti-Filtering & FreeSocks Pre-Chain Studio */
+.pattng-sni-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.pattng-sni-chip {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  padding: 4px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--lg-input);
+  color: var(--text);
+  cursor: pointer;
+  transition: transform 0.14s ease, border-color 0.14s ease, background 0.14s ease;
+}
+
+.pattng-sni-chip:hover {
+  border-color: var(--accent);
+  transform: translateY(-1px);
+}
+
+.pattng-sni-chip.active {
+  background: rgba(56, 189, 248, 0.22);
+  border-color: rgba(56, 189, 248, 0.72);
+  color: #e0f2fe;
+}
+
+.sub-chain-box {
+  padding: 12px;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--line);
+}
+
+.sub-chain-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 11px;
+  border-radius: 11px;
+  background: var(--lg-input);
+  border: 1px solid var(--line);
+}
+
+.sub-chain-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 180px;
+  flex: 1;
+}

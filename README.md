@@ -1,4 +1,4 @@
-# AetherGlass v1.3.0
+# AetherGlass v1.4.0
 
 <p align="center">
   <img src="assets/logo.png" alt="AetherGlass Logo" width="140" />
@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-1.3.0-blue.svg" alt="Version 1.3.0" />
+  <img src="https://img.shields.io/badge/Version-1.4.0-blue.svg" alt="Version 1.4.0" />
   <img src="https://img.shields.io/badge/Platform-Windows%2011%20%2F%2010%20x64-0078D6.svg" alt="Windows x64" />
   <img src="https://img.shields.io/badge/Built%20With-Rust%20%2B%20WebView2-orange.svg" alt="Rust + WebView2" />
   <img src="https://img.shields.io/badge/UI-Liquid%20Glass%203.0-22d3ee.svg" alt="Liquid Glass 3.0" />
@@ -31,6 +31,7 @@
    - **Real Multi-Source Regional Server Discovery & GeoIP Verification (`src/region_discovery.rs`):** Live parallel discovery across `SoliSpirit`, `rzashakeri`, `silentshsh`, `barry-far`, `Proxifly`, `Geonode`, and `ProxyScrape` for Arab Gulf/MENA (`AE`, `QA`, `OM`, `SA`, `BH`, `KW`, `JO`, `TR`), Europe, Americas, and Asia-Pacific — verified with live `generate_204`/QUIC/TCP probes and `ip-api.com/batch` GeoIP confirmation, synced directly into the VPN Cockpit (`Regional` group) and Mixed Exit Pin (`matched_exact`).
    - **Windows Per-Monitor DPI v2 & Fluid Responsive UI (`assets/app.manifest`):** Embedded `PerMonitorV2` Win32 manifest + runtime `SetProcessDpiAwarenessContext` + DPI-aware work-area sizing, 3-tier responsive layout (`wide` / `compact` collapsible icon rail / `narrow` mobile drawer + `.mobile-topbar`), `ResizeObserver` sparklines, and Settings UI Scale (`Auto DPI`, `90%`–`125%`).
    - **Complete Clean Exit (`X` / `Exit`):** Clicking the window `X` (`WM_CLOSE`), Tray `Quit`, or the UI Power Exit button (`POST /api/app/exit`) disconnects VPN/Psiphon cleanly, flushes state, removes the tray icon, and terminates the process completely (`exitCode=0`, `0` background processes).
+   - **PattNG MASQUE/H2 Anti-Filtering & FreeSocks Pre-Chain (`#vpnPattngCard`):** 30 verified PattNG bypass SNIs (`chatgpt.com`, `openai.com`, `ws.chatgpt.com`, `grok.com`, `chess.com`, `cloudflareinsights.com`, etc.) with `auto:pattng_bypass` rotation, `client-fingerprint: firefox` (uTLS), full `aether://` URI import & export, live IPv6 availability detection (`GET /api/network/ipv6-check`), and a **FreeSocks / SubChain** manager (`AUTO:MASQUE-H2` `dialer-proxy` chaining, mirror URL fallback, and automatic ephemeral `local_only` MASQUE-H2 tunnel fetch for filtered subscriptions).
    - **Official Open-Source Lantern Radiance Multi-Source Feed** — Direct native `getlantern/radiance` device provisioning & `config-new` fetching with DPAPI-encrypted `pro_token`, 1-click account rotation, and deduplicated merging with Edge Worker mirrors.
 2. **Multi-Stage Clean IP Discovery Engine** — Stratified sampling across 10 Cloudflare MASQUE/Anycast `/24` ranges (`162.159.*` & `188.114.*`) + IPv6:
    - **Stage 1 (32 concurrent workers):** Real TLS `ServerHello` (H2) or RFC 9000 QUIC (H3) handshake filter — eliminates TCP-only DPI false positives.

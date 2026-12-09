@@ -338,6 +338,20 @@
       scanCleanLbl: "IPهای تمیز نهایی",
       scanBestLbl: "بهترین IP و امتیاز",
       latEmptyHint: "روی «اسکن عمیق Clean IP» یا «اجرای تست پینگ دقیق» کلیک کنید.",
+      vpnPattngTitle: "دور زدن فیلترینگ MASQUE/H2 + زنجیره FreeSocks (PattNG)",
+      vpnIpv6ChkBtn: "↻ تست IPv6",
+      vpnApplyBypassBtn: "⚡ اعمال chatgpt.com + Firefox",
+      vpnPattngHint: "در نت‌های بدون IPv6 یا با فیلترینگ جدید، تغییر SNI به دامنه‌های متصل (مانند chatgpt.com / openai.com) روی MASQUE H2 + اثرانگشت Firefox اتصال را برقرار می‌کند. برای رفع تحریم AI، ساب FreeSocks را با Entry = AUTO:MASQUE-H2 اضافه کنید.",
+      subChainBoxTitle: "مدیریت ساب‌های فیلترشده و زنجیره ورودی (FreeSocks / Entry Proxy)",
+      subFreesocksPreset: "✨ قالب FreeSocks (MASQUE-H2 Entry)",
+      subNameLbl: "نام ساب",
+      subUrlLbl: "لینک ساب اصلی",
+      subEntryLbl: "پروکسی ورود (Entry / Previous)",
+      subSniLbl: "SNI پیش‌فرض Entry",
+      subMirrorsLbl: "لینک‌های Mirror (با کاما)",
+      subAddBtn: "➕ ذخیره و آپدیت ساب",
+      copyAether: "کپی aether://",
+      viaVpn: "از طریق VPN فعال",
     },
     en: {
       appSub: "Mixed Proxy Studio",
@@ -581,6 +595,20 @@
       scanCleanLbl: "Verified Clean IPs",
       scanBestLbl: "Best IP & Clean Score",
       latEmptyHint: "Click \"Deep Clean IP Scan\" or \"Run Latency Test\" to benchmark servers.",
+      vpnPattngTitle: "MASQUE/H2 Anti-Filtering & FreeSocks Pre-Chain (PattNG)",
+      vpnIpv6ChkBtn: "↻ Test IPv6",
+      vpnApplyBypassBtn: "⚡ Apply chatgpt.com + Firefox",
+      vpnPattngHint: "On networks without IPv6 or under MASQUE filtering, switching SNI to whitelisted domains (chatgpt.com / openai.com) over MASQUE H2 + Firefox uTLS restores connectivity. For AI access, add FreeSocks with Entry = AUTO:MASQUE-H2.",
+      subChainBoxTitle: "Filtered Subscriptions & Entry Proxy Chain (FreeSocks)",
+      subFreesocksPreset: "✨ FreeSocks Template (MASQUE-H2 Entry)",
+      subNameLbl: "Sub Name",
+      subUrlLbl: "Primary Sub URL",
+      subEntryLbl: "Entry / Previous Proxy",
+      subSniLbl: "Preferred Entry SNI",
+      subMirrorsLbl: "Mirror URLs (comma-separated)",
+      subAddBtn: "➕ Save & Update Sub",
+      copyAether: "Copy aether://",
+      viaVpn: "Via Active VPN",
     },
   };
 
@@ -589,10 +617,12 @@
       ["pc", "v2rayN | Throne | OneXray", "One JSON config with all selected nodes for v2rayN / Throne / OneXray."],
       ["hiddify", "Hiddify", "sing-box JSON with MASQUE outbounds for Hiddify v5.5.5+."],
       ["clash", "Clash / Mihomo", "Full Mihomo YAML with DNS, MRS rules, and proxy groups."],
+      ["aether", "Aether / PattNG", "PattNG / MahsaNG aether:// MASQUE-H2 share links."],
     ],
     android: [
       ["phone", "v2rayNG | Happ", "JSON array of full configs with DNS and routing for v2rayNG / Happ."],
       ["mahsa", "MahsaNG", "MahsaNG masque:// links or JSON configs."],
+      ["aether", "Aether / PattNG", "PattNG / MahsaNG aether:// MASQUE-H2 share links."],
       ["hiddify", "Hiddify", "sing-box JSON for Hiddify Android."],
       ["clash", "Clash | WhiteVPN", "Full Mihomo YAML for Clash Meta / FlClash."],
     ],
@@ -1540,6 +1570,7 @@
       noise: $("mNoise").value,
       mtu: $("mMtu").value.trim() || "1280",
       keep_alive: $("mKeepAlive").value.trim() || "5",
+      fingerprint: $("mFingerprint") ? $("mFingerprint").value : "firefox",
       pinned_endpoints: state.pinnedEndpoints,
       random_seed: state.randomSeed,
     };
@@ -1732,6 +1763,7 @@
       if ($("mWithV6")) $("mWithV6").checked = ms.masque.with_v6 !== false;
       if ($("mFragment")) $("mFragment").checked = !!ms.masque.fragment;
       if ($("mL4")) $("mL4").checked = !!ms.masque.l4;
+      if ($("mFingerprint") && ms.masque.fingerprint !== undefined) $("mFingerprint").value = ms.masque.fingerprint;
       state.pinnedEndpoints = ms.masque.pinned_endpoints || [];
       renderPinnedStatus();
     }
@@ -1845,6 +1877,7 @@
     });
     state.masqueOut = res.output;
     state.masqueLinks = res.server_links || [];
+    state.aetherLinks = res.aether_links || [];
     $("mPreview").textContent = res.output.text;
     $("mOutPill").textContent = `${res.output.summary} · ${res.output.validation.valid ? "Valid ✓" : "Errors"}`;
     $("mOutPill").className = "badge" + (res.output.validation.valid ? "" : " err");
@@ -3119,16 +3152,45 @@
       $("mSni").innerHTML =
         `<optgroup label="Auto-Rotate Whitelist">
           <option value="auto:whitelist">✨ Auto-Rotate | Whitelist Mix (Official + Iran + Global)</option>
+          <option value="auto:pattng_bypass">🔥 Auto-Rotate | PattNG Bypass SNIs (chatgpt / openai / grok / chess)</option>
           <option value="auto:iran_white">🇮🇷 Auto-Rotate | Iran Whitelisted (Varzesh3 / Digikala / Shaparak)</option>
           <option value="auto:official">🛡️ Auto-Rotate | Official Cloudflare MASQUE</option>
         </optgroup>` +
         grp("official", "Official Cloudflare MASQUE & Infrastructure") +
+        grp("pattng_bypass", "PattNG Anti-Filtering Bypass (MASQUE H2)") +
         grp("iran_white", "Iran Whitelisted / Unfiltered Domains") +
         grp("global_white", "Global Whitelisted Tech & CDN") +
         `<optgroup label="Legacy"><option value="tgju.org">tgju.org (Legacy)</option></optgroup>`;
       $("mSni").value = "consumer-masque.cloudflareclient.com";
     } else {
       $("mSni").innerHTML = (meta.snis || []).map(([v, l]) => `<option value="${esc(v)}">${esc(l)}</option>`).join("");
+    }
+    const pattngList = Array.isArray(meta.pattng_bypass_snis) && meta.pattng_bypass_snis.length
+      ? meta.pattng_bypass_snis
+      : ["chatgpt.com", "openai.com", "ws.chatgpt.com", "grok.com", "chess.com", "cloudflareinsights.com", "github.com", "elsevier.com"];
+    if ($("vpnPattngSniBar")) {
+      $("vpnPattngSniBar").innerHTML = pattngList.map((sni) =>
+        `<button type="button" class="pattng-sni-chip" data-psni="${esc(sni)}" title="Click to copy & apply SNI">${esc(sni)}</button>`
+      ).join("");
+      $("vpnPattngSniBar").querySelectorAll("[data-psni]").forEach((btn) => {
+        btn.addEventListener("click", () => applyPattngPreset(btn.dataset.psni, "firefox"));
+      });
+    }
+    if ($("mPattngSniQuick")) {
+      const quickList = ["auto:pattng_bypass", ...pattngList.slice(0, 10)];
+      $("mPattngSniQuick").innerHTML = quickList.map((sni) =>
+        `<button type="button" class="pattng-sni-chip" data-msni="${esc(sni)}">${esc(sni === "auto:pattng_bypass" ? "🔥 auto:pattng_bypass" : sni)}</button>`
+      ).join("");
+      $("mPattngSniQuick").querySelectorAll("[data-msni]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          if ($("mCustomSni")) $("mCustomSni").value = "";
+          if ($("mSni")) $("mSni").value = btn.dataset.msni;
+          if ($("mMode")) $("mMode").value = "h2";
+          if ($("mFingerprint")) $("mFingerprint").value = "firefox";
+          generateMasque().catch(() => {});
+          toast(`Selected ${btn.dataset.msni} + H2 + Firefox ✓`);
+        });
+      });
     }
     $("mDns").innerHTML = (meta.dnses || []).map(([v, l]) => `<option value="${esc(v)}">${esc(l)}</option>`).join("");
 
@@ -3612,7 +3674,7 @@
 
     // Update source filter chip counts
     if ($("vpnSrvFilterBar")) {
-      const counts = { all: list.length, MASQUE: 0, Lantern: 0, Regional: 0, Custom: 0, Psiphon: 0 };
+      const counts = { all: list.length, MASQUE: 0, Lantern: 0, Regional: 0, Custom: 0, SubChain: 0, Psiphon: 0 };
       list.forEach((s) => { if (counts[s.group] !== undefined) counts[s.group]++; });
       $("vpnSrvFilterBar").querySelectorAll("button").forEach((b) => {
         const grp = b.dataset.vsfilter || "all";
@@ -3664,6 +3726,20 @@
         }
       });
       updateChainVisual();
+    }
+
+    const subEpSel = $("subEntryProxySel");
+    if (subEpSel && document.activeElement !== subEpSel) {
+      const prevEp = subEpSel.value || "AUTO:MASQUE-H2";
+      subEpSel.innerHTML =
+        `<option value="AUTO:MASQUE-H2">AUTO:MASQUE-H2 (PattNG Recommended)</option>` +
+        `<option value="direct">Direct (No Entry Chain)</option>` +
+        list
+          .filter((s) => ["MASQUE", "Custom", "Lantern"].includes(s.group))
+          .map((s) => `<option value="${esc(s.name)}">[${esc(s.group)}] ${esc(s.name)}</option>`)
+          .join("");
+      const hasPrev = Array.from(subEpSel.options).some((o) => o.value === prevEp);
+      subEpSel.value = hasPrev ? prevEp : "AUTO:MASQUE-H2";
     }
 
     if (!grid) return;
@@ -4198,6 +4274,24 @@
         } catch (e) { toast(e.message, true); }
       });
     }
+    if ($("vpnIpv6CheckBtn")) $("vpnIpv6CheckBtn").addEventListener("click", refreshIpv6Status);
+    if ($("vpnApplyBypassBtn")) $("vpnApplyBypassBtn").addEventListener("click", () => applyPattngPreset("chatgpt.com", "firefox"));
+    if ($("subPresetFreesocksBtn")) {
+      $("subPresetFreesocksBtn").addEventListener("click", () => {
+        if ($("subNameInput")) $("subNameInput").value = "FreeSocks Iran-WS";
+        if ($("subUrlInput")) {
+          $("subUrlInput").value = "";
+          $("subUrlInput").placeholder = "https://freesocks.org/sub/... (paste your FreeSocks sub URL)";
+          $("subUrlInput").focus();
+        }
+        if ($("subEntryProxySel")) $("subEntryProxySel").value = "AUTO:MASQUE-H2";
+        if ($("subPrefSniSel")) $("subPrefSniSel").value = "chatgpt.com";
+        toast("FreeSocks template filled — paste your sub URL & save ✓");
+      });
+    }
+    if ($("subSaveBtn")) $("subSaveBtn").addEventListener("click", saveAndUpdateChainedSub);
+    refreshIpv6Status();
+    loadChainedSubs();
     refreshVpnStatus();
     if (!vpnState.pollTimer) {
       vpnState.pollTimer = setInterval(() => {
@@ -4210,6 +4304,140 @@
         }
       }, 2000);
     }
+  }
+
+  async function refreshIpv6Status() {
+    const b = $("vpnIpv6Badge");
+    if (!b) return;
+    b.textContent = "IPv6: Checking…";
+    b.className = "badge mono";
+    try {
+      const res = await api("/api/network/ipv6-check");
+      if (res.ipv6_available) {
+        b.textContent = `IPv6: Active (${res.rtt_ms ?? 0}ms)`;
+        b.className = "badge mono ok";
+      } else {
+        b.textContent = "IPv6: Unavailable (MASQUE H2 + Bypass SNI Needed)";
+        b.className = "badge mono warn";
+      }
+      b.title = state.lang === "fa" ? (res.recommendation_fa || "") : (res.recommendation_en || "");
+    } catch {
+      b.textContent = "IPv6: Unknown";
+      b.className = "badge mono warn";
+    }
+  }
+
+  async function applyPattngPreset(sni, fingerprint = "firefox") {
+    try { navigator.clipboard?.writeText(sni).catch(() => {}); } catch {}
+    try {
+      const res = await api("/api/masque/apply-bypass-preset", {
+        method: "POST",
+        body: JSON.stringify({ sni, fingerprint, mode: "h2" }),
+      });
+      if ($("mCustomSni")) $("mCustomSni").value = "";
+      if ($("mSni")) {
+        const hasOpt = Array.from($("mSni").options).some((o) => o.value === sni);
+        if (hasOpt) $("mSni").value = sni;
+        else if ($("mCustomSni")) $("mCustomSni").value = sni;
+      }
+      if ($("mMode")) $("mMode").value = "h2";
+      if ($("mFingerprint")) $("mFingerprint").value = fingerprint;
+      if (Array.isArray(res.aether_links)) state.aetherLinks = res.aether_links;
+      if (res.vpn_status) applyVpnStatus(res.vpn_status);
+      document.querySelectorAll("[data-psni]").forEach((el) => {
+        el.classList.toggle("active", el.dataset.psni === sni);
+      });
+      await generateMasque().catch(() => {});
+      toast(`Applied PattNG bypass: ${sni} (H2 + ${fingerprint}) ✓`);
+    } catch (e) { toast(e.message, true); }
+  }
+
+  function renderChainedSubs(subs) {
+    const box = $("vpnChainedSubList");
+    if (!box) return;
+    const list = Array.isArray(subs) ? subs : [];
+    if (!list.length) {
+      box.innerHTML = `<p class="muted small">No chained subscriptions saved yet. Use FreeSocks Template above to add one.</p>`;
+      return;
+    }
+    box.innerHTML = list.map((s) => `<div class="sub-chain-row" data-subid="${esc(s.id)}">
+      <div class="sub-chain-meta">
+        <div class="row" style="gap:6px;flex-wrap:wrap">
+          <strong>${esc(s.name)}</strong>
+          <span class="badge mono">${esc(s.entry_proxy || "Direct")}</span>
+          <span class="badge mono">SNI: ${esc(s.preferred_sni || "chatgpt.com")}</span>
+          <span class="badge mono">${s.node_count || 0} nodes</span>
+        </div>
+        <span class="muted small mono ltr" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:480px">${esc(s.url)}</span>
+        ${s.last_error ? `<span class="small" style="color:#f87171">${esc(s.last_error)}</span>` : ""}
+      </div>
+      <div class="row" style="gap:6px">
+        <button class="btn sm" data-subupd="${esc(s.id)}" type="button">↻ Update</button>
+        <button class="btn sm" data-subdel="${esc(s.id)}" type="button">🗑️</button>
+      </div>
+    </div>`).join("");
+    box.querySelectorAll("[data-subupd]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        btn.disabled = true;
+        try {
+          const res = await api(`/api/subscriptions/${encodeURIComponent(btn.dataset.subupd)}/update`, { method: "POST" });
+          renderChainedSubs(res.subscriptions);
+          if (res.vpn_status) applyVpnStatus(res.vpn_status);
+          await loadCustomNodes().catch(() => {});
+          toast(`Updated sub: ${res.added || 0} node(s) ✓`);
+        } catch (e) { toast(e.message, true); }
+        finally { btn.disabled = false; }
+      });
+    });
+    box.querySelectorAll("[data-subdel]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        try {
+          const res = await api(`/api/subscriptions/${encodeURIComponent(btn.dataset.subdel)}`, { method: "DELETE" });
+          renderChainedSubs(res.subscriptions);
+          if (res.vpn_status) applyVpnStatus(res.vpn_status);
+          await loadCustomNodes().catch(() => {});
+          toast("Subscription removed ✓");
+        } catch (e) { toast(e.message, true); }
+      });
+    });
+  }
+
+  async function loadChainedSubs() {
+    try {
+      const res = await api("/api/subscriptions");
+      renderChainedSubs(res.subscriptions || []);
+    } catch {}
+  }
+
+  async function saveAndUpdateChainedSub() {
+    const name = ($("subNameInput")?.value || "").trim() || "FreeSocks Sub";
+    const url = ($("subUrlInput")?.value || "").trim();
+    if (!url) { toast("Enter a subscription URL first", true); return; }
+    const mirror_urls = ($("subMirrorsInput")?.value || "").split(",").map((x) => x.trim()).filter(Boolean);
+    const entry_proxy = $("subEntryProxySel") ? $("subEntryProxySel").value : "AUTO:MASQUE-H2";
+    const preferred_sni = $("subPrefSniSel") ? $("subPrefSniSel").value : "chatgpt.com";
+    const btn = $("subSaveBtn");
+    if (btn) btn.disabled = true;
+    try {
+      const saved = await api("/api/subscriptions", {
+        method: "POST",
+        body: JSON.stringify({ name, url, mirror_urls, entry_proxy, preferred_sni }),
+      });
+      renderChainedSubs(saved.subscriptions);
+      const subId = saved.subscription?.id;
+      if (subId) {
+        try {
+          const upd = await api(`/api/subscriptions/${encodeURIComponent(subId)}/update`, { method: "POST" });
+          renderChainedSubs(upd.subscriptions);
+          if (upd.vpn_status) applyVpnStatus(upd.vpn_status);
+          await loadCustomNodes().catch(() => {});
+          toast(`Saved & imported ${upd.added || 0} chained node(s) ✓`);
+        } catch (ue) {
+          toast(`Saved sub (update pending: ${ue.message})`, true);
+        }
+      }
+    } catch (e) { toast(e.message, true); }
+    finally { if (btn) btn.disabled = false; }
   }
 
   async function init() {
@@ -4878,7 +5106,8 @@
     ["mPrivKey", "mPubKey", "mIpv4", "mIpv6", "mNodeName", "mMtu", "mKeepAlive"].forEach((id) => {
       $(id).addEventListener("input", () => { generateMasque().catch(() => {}); queueMixedFromMasque(); });
     });
-    ["mMode", "mCount", "mRegion", "mEndpoint", "mPort", "mSni", "mDns", "mWithV6", "mFragment", "mL4", "mGeoSource", "mHdMode", "mMahsaFmt", "mNoise"].forEach((id) => {
+    ["mMode", "mCount", "mRegion", "mEndpoint", "mPort", "mSni", "mDns", "mWithV6", "mFragment", "mL4", "mGeoSource", "mHdMode", "mMahsaFmt", "mNoise", "mFingerprint"].forEach((id) => {
+      if (!$(id)) return;
       $(id).addEventListener("change", () => {
         if (id === "mSni" && $("mCustomSni")) $("mCustomSni").value = "";
         generateMasque().catch(() => {});
@@ -5016,6 +5245,13 @@
       });
     }
 
+    if ($("mCopyAetherBtn")) {
+      $("mCopyAetherBtn").addEventListener("click", () => {
+        const links = state.aetherLinks || [];
+        if (!links.length) { toast("Generate a MASQUE key first", true); return; }
+        copyText(links.join("\n"));
+      });
+    }
     $("mCopyOutBtn").addEventListener("click", () => copyText(state.masqueOut.text));
     $("mSaveOutBtn").addEventListener("click", () => saveNative(`masque-${state.client}.${state.masqueOut.ext}`, state.masqueOut.text));
 
@@ -5140,10 +5376,12 @@
     $("importExtSubBtn").addEventListener("click", async () => {
       const url = $("extSubUrlInput").value.trim();
       if (!url) return;
+      const use_active_vpn = !!($("extSubViaVpnChk") && $("extSubViaVpnChk").checked);
       try {
-        const res = await api("/api/custom/import-sub", { method: "POST", body: JSON.stringify({ url }) });
+        const res = await api("/api/custom/import-sub", { method: "POST", body: JSON.stringify({ url, use_active_vpn }) });
         $("extSubUrlInput").value = "";
         await loadCustomNodes();
+        await refreshVpnStatus();
         toast(`Imported ${res.added} node(s) from subscription ✓`);
       } catch (e) { toast(e.message, true); }
     });

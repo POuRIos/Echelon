@@ -60,7 +60,7 @@ fn is_forbidden_ip(ip: IpAddr) -> bool {
     }
 }
 
-pub async fn validate_and_resolve_external_url(raw: &str) -> Result<(reqwest::Url, Vec<SocketAddr>), String> {
+pub fn validate_external_url_syntax(raw: &str) -> Result<reqwest::Url, String> {
     let url = reqwest::Url::parse(raw.trim()).map_err(|e| format!("Invalid URL: {e}"))?;
     match url.scheme() {
         "http" | "https" => {}
@@ -75,12 +75,21 @@ pub async fn validate_and_resolve_external_url(raw: &str) -> Result<(reqwest::Ur
     {
         return Err(format!("Blocked internal host '{host}'"));
     }
-    let port = url.port_or_known_default().unwrap_or(443);
     let clean_host = host.trim_start_matches('[').trim_end_matches(']');
     if let Ok(ip) = clean_host.parse::<IpAddr>() {
         if is_forbidden_ip(ip) {
             return Err(format!("Blocked private/loopback IP '{ip}'"));
         }
+    }
+    Ok(url)
+}
+
+pub async fn validate_and_resolve_external_url(raw: &str) -> Result<(reqwest::Url, Vec<SocketAddr>), String> {
+    let url = validate_external_url_syntax(raw)?;
+    let host = url.host_str().ok_or("URL missing host")?.trim();
+    let port = url.port_or_known_default().unwrap_or(443);
+    let clean_host = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = clean_host.parse::<IpAddr>() {
         return Ok((url, vec![SocketAddr::new(ip, port)]));
     }
     let addrs: Vec<SocketAddr> = tokio::net::lookup_host((clean_host, port))
@@ -496,12 +505,47 @@ impl LanternClient {
     }
 
     pub async fn fetch_external_subscription(&self, url: &str) -> Result<Vec<CustomNode>, String> {
+        let (nodes, _) = self
+            .fetch_external_subscription_with_proxy(&[url.to_string()], None)
+            .await?;
+        Ok(nodes)
+    }
+
+    pub async fn fetch_external_subscription_with_proxy(
+        &self,
+        urls: &[String],
+        proxy_url: Option<&str>,
+    ) -> Result<(Vec<CustomNode>, String), String> {
+        let mut last_err = "No subscription URLs provided".to_string();
+        for raw_url in urls {
+            let trimmed_url = raw_url.trim();
+            if trimmed_url.is_empty() {
+                continue;
+            }
+            match self.fetch_single_external_sub(trimmed_url, proxy_url).await {
+                Ok(nodes) => return Ok((nodes, trimmed_url.to_string())),
+                Err(e) => last_err = e,
+            }
+        }
+        Err(last_err)
+    }
+
+    async fn fetch_single_external_sub(
+        &self,
+        url: &str,
+        proxy_url: Option<&str>,
+    ) -> Result<Vec<CustomNode>, String> {
         let mut current = url.to_string();
         let mut bytes: Vec<u8> = Vec::new();
         let mut fetched = false;
 
         for hop in 0..=5 {
-            let (validated, addrs) = validate_and_resolve_external_url(&current).await?;
+            let proxy_clean = proxy_url.map(str::trim).filter(|s| !s.is_empty());
+            let (validated, addrs) = if proxy_clean.is_some() {
+                (validate_external_url_syntax(&current)?, Vec::new())
+            } else {
+                validate_and_resolve_external_url(&current).await?
+            };
             let host = validated
                 .host_str()
                 .ok_or("URL missing host")?
@@ -512,7 +556,11 @@ impl LanternClient {
                 .timeout(Duration::from_secs(20))
                 .redirect(reqwest::redirect::Policy::none())
                 .user_agent(concat!("MasqueLanternStudio/", env!("CARGO_PKG_VERSION")));
-            if host.parse::<IpAddr>().is_err() && !addrs.is_empty() {
+            if let Some(p_url) = proxy_clean {
+                let proxy = reqwest::Proxy::all(p_url)
+                    .map_err(|e| format!("Invalid proxy URL {p_url}: {e}"))?;
+                builder = builder.proxy(proxy);
+            } else if host.parse::<IpAddr>().is_err() && !addrs.is_empty() {
                 builder = builder.resolve_to_addrs(&host, &addrs);
             }
             let client = builder.build().map_err(|e| format!("HTTP client error: {e}"))?;
@@ -1456,6 +1504,88 @@ pub fn parse_custom_link(raw_link: &str) -> Result<CustomNode, String> {
             parsed_outbound: Some(Value::Object(ob)),
             added_at: Utc::now().to_rfc3339(),
             enabled: true,
+            sub_id: None,
+            entry_proxy: None,
+        });
+    }
+
+    if proto == "aether" {
+        let (without_frag, frag) = match rest.split_once('#') {
+            Some((a, b)) => (
+                a,
+                urlencoding::decode(b).unwrap_or_else(|_| b.into()).into_owned(),
+            ),
+            None => (rest, String::new()),
+        };
+        let (authority_raw, query_part) = match without_frag.split_once('?') {
+            Some((a, q)) => (a, q),
+            None => (without_frag, ""),
+        };
+        let qp = parse_query(query_part);
+        let auth_clean = authority_raw.trim_end_matches('/');
+        let (host, port) = if auth_clean.is_empty() {
+            ("162.159.198.2".to_string(), 443u16)
+        } else {
+            let (h, p, _) = split_host_port_hop(auth_clean).unwrap_or((auth_clean.to_string(), 443, None));
+            (
+                if h.trim().is_empty() { "162.159.198.2".into() } else { h },
+                if p == 0 { 443 } else { p },
+            )
+        };
+        let transport = qp
+            .get("transport")
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| s == "h2" || s == "h3")
+            .unwrap_or_else(|| "h2".into());
+        let eff_sni = qp
+            .get("masque_sni")
+            .or_else(|| qp.get("sni"))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "chatgpt.com".into());
+        let fp = qp
+            .get("fingerprint")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "firefox".into());
+        let ip_mode = qp
+            .get("ip")
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "both".into());
+        let scan = qp
+            .get("scan")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "balanced".into());
+        let name = if frag.trim().is_empty() {
+            format!("Aether MASQUE ({transport} · {eff_sni})")
+        } else {
+            frag
+        };
+        let ob = json!({
+            "type": "aether_masque",
+            "tag": name,
+            "server": host,
+            "server_port": port,
+            "transport": transport,
+            "sni": eff_sni,
+            "fingerprint": fp,
+            "ip_mode": ip_mode,
+            "scan": scan,
+        });
+        return Ok(CustomNode {
+            id: Uuid::new_v4().to_string(),
+            name,
+            protocol: "masque".into(),
+            link: link.to_string(),
+            host,
+            port,
+            parsed_outbound: Some(ob),
+            added_at: Utc::now().to_rfc3339(),
+            enabled: true,
+            sub_id: None,
+            entry_proxy: None,
         });
     }
 
@@ -1545,6 +1675,8 @@ pub fn parse_custom_link(raw_link: &str) -> Result<CustomNode, String> {
             parsed_outbound: Some(Value::Object(ob)),
             added_at: Utc::now().to_rfc3339(),
             enabled: true,
+            sub_id: None,
+            entry_proxy: None,
         });
     }
 
@@ -1586,6 +1718,8 @@ pub fn parse_custom_link(raw_link: &str) -> Result<CustomNode, String> {
             parsed_outbound: Some(Value::Object(ob)),
             added_at: Utc::now().to_rfc3339(),
             enabled: true,
+            sub_id: None,
+            entry_proxy: None,
         });
     }
 
@@ -1630,6 +1764,8 @@ pub fn parse_custom_link(raw_link: &str) -> Result<CustomNode, String> {
             parsed_outbound: Some(Value::Object(ob)),
             added_at: Utc::now().to_rfc3339(),
             enabled: true,
+            sub_id: None,
+            entry_proxy: None,
         });
     }
 
@@ -1987,6 +2123,8 @@ pub fn parse_custom_link(raw_link: &str) -> Result<CustomNode, String> {
         parsed_outbound,
         added_at: Utc::now().to_rfc3339(),
         enabled: true,
+        sub_id: None,
+        entry_proxy: None,
     })
 }
 
@@ -2322,6 +2460,8 @@ pub fn parse_clash_yaml_proxies(yaml_text: &str) -> Result<Vec<CustomNode>, Stri
                 parsed_outbound: Some(parsed),
                 added_at: Utc::now().to_rfc3339(),
                 enabled: true,
+                sub_id: None,
+                entry_proxy: None,
             });
         }
     }

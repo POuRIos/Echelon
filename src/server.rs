@@ -4,18 +4,21 @@ use crate::lantern::{
     is_udp_protocol, parse_clash_yaml_proxies, parse_custom_link, LanternClient,
 };
 use crate::latency::{
-    detect_psiphon_status, probe_outbounds_with_xray_core, probe_psiphon_endpoint,
-    run_connectivity_suite, run_connectivity_suite_with_proto, run_deep_network_check,
-    run_ip_leak_audit, run_latency_probes, run_network_trace, run_precision_latency_probes,
-    scan_clean_cloudflare_ips, scan_cloudflare_sni_and_ports,
+    check_ipv6_availability, detect_psiphon_status, probe_outbounds_with_xray_core,
+    probe_psiphon_endpoint, run_connectivity_suite, run_connectivity_suite_with_proto,
+    run_deep_network_check, run_ip_leak_audit, run_latency_probes, run_network_trace,
+    run_precision_latency_probes, scan_clean_cloudflare_ips, scan_cloudflare_sni_and_ports,
 };
 use crate::masque::data::{
     generate_deep_clean_ip_candidates, generate_masque_scan_candidates, is_verified_white_sni,
     pem_body, resolve_nodes, single_endpoints, sni_catalog, AUTO_IRAN_WHITE_SNI,
-    AUTO_OFFICIAL_SNI, AUTO_WHITELIST_SNI, CF_CDN_WHITE_HTTP_PORTS, CF_CDN_WHITE_HTTPS_PORTS,
-    DNSES, H2_VERIFIED_PORTS, MASQUE_APIS, PORTS, SNIS, WHITE_HTTPS_PORTS,
+    AUTO_OFFICIAL_SNI, AUTO_PATTNG_SNI, AUTO_WHITELIST_SNI, CF_CDN_WHITE_HTTP_PORTS,
+    CF_CDN_WHITE_HTTPS_PORTS, DNSES, H2_VERIFIED_PORTS, MASQUE_APIS, PATTNG_BYPASS_SNIS, PORTS,
+    SNIS, WHITE_HTTPS_PORTS,
 };
-use crate::masque::generator::{collect_masque_server_items, generate_masque_config};
+use crate::masque::generator::{
+    build_aether_share_link, collect_masque_server_items, generate_masque_config,
+};
 use crate::masque::{export_usque_json, parse_key_json, MasqueClient};
 use crate::mixed::exit_pin::{is_google_friendly, is_xray_compatible_outbound, simulate_route};
 use crate::mixed::{
@@ -23,9 +26,10 @@ use crate::mixed::{
     identity_compile_fingerprint,
 };
 use crate::models::{
-    AppBackup, AppSettings, AutoOptimizeResult, BuilderSpec, ChainMode, CompiledServerItem,
-    ConfigSnapshot, CustomNode, LanternPayload, LatencyTarget, MasqueKey, MasqueSettings,
-    MixedSettings, RegionalNode, SelfTestItem, SelfTestReport, UserIdentity, WorkspaceProfile,
+    AppBackup, AppSettings, AutoOptimizeResult, BuilderSpec, ChainMode, ChainedSubscription,
+    CompiledServerItem, ConfigSnapshot, CustomNode, LanternPayload, LatencyTarget, MasqueKey,
+    MasqueSettings, MixedSettings, RegionalNode, SelfTestItem, SelfTestReport, UserIdentity,
+    WorkspaceProfile,
 };
 use crate::psiphon_mgr::PsiphonManager;
 use crate::region_discovery::{
@@ -75,6 +79,7 @@ pub struct AppState {
     pub vault: Mutex<Vec<MasqueKey>>,
     pub custom_nodes: Mutex<Vec<CustomNode>>,
     pub regional_nodes: Mutex<Vec<RegionalNode>>,
+    pub subscriptions: Mutex<Vec<ChainedSubscription>>,
     pub profiles: Mutex<Vec<WorkspaceProfile>>,
     pub snapshots: Mutex<Vec<ConfigSnapshot>>,
     pub identities: Mutex<Vec<UserIdentity>>,
@@ -111,6 +116,7 @@ impl AppState {
         let vault = storage.load_vault();
         let custom_nodes = storage.load_custom_nodes();
         let regional_nodes = storage.load_regional_nodes();
+        let subscriptions = storage.load_subscriptions();
         let profiles = storage.load_profiles();
         let snapshots = storage.load_snapshots();
         let identities = storage.load_identities();
@@ -130,6 +136,7 @@ impl AppState {
             vault: Mutex::new(vault),
             custom_nodes: Mutex::new(custom_nodes),
             regional_nodes: Mutex::new(regional_nodes),
+            subscriptions: Mutex::new(subscriptions),
             profiles: Mutex::new(profiles),
             snapshots: Mutex::new(snapshots),
             identities: Mutex::new(identities),
@@ -447,6 +454,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/regions/status", get(get_regions_status))
         .route("/api/regions/discover", post(post_regions_discover))
         .route("/api/regions/nodes", delete(delete_regions_nodes))
+        .route("/api/network/ipv6-check", get(get_ipv6_check))
+        .route("/api/masque/apply-bypass-preset", post(post_masque_apply_bypass_preset))
+        .route("/api/subscriptions", get(get_subscriptions).post(post_subscriptions))
+        .route("/api/subscriptions/:id", delete(delete_subscription))
+        .route("/api/subscriptions/:id/update", post(post_subscription_update))
         .route("/api/app/exit", post(post_app_exit))
         .route("/api/internal/focus", post(post_internal_focus))
         .layer(DefaultBodyLimit::max(4 * 1024 * 1024))
@@ -581,7 +593,9 @@ async fn get_meta(State(state): State<Arc<AppState>>) -> Json<Value> {
         "cf_cdn_http_ports": CF_CDN_WHITE_HTTP_PORTS,
         "snis": SNIS,
         "sni_catalog": sni_catalog(),
-        "auto_sni_modes": [AUTO_WHITELIST_SNI, AUTO_IRAN_WHITE_SNI, AUTO_OFFICIAL_SNI],
+        "pattng_bypass_snis": PATTNG_BYPASS_SNIS,
+        "auto_pattng_sni": AUTO_PATTNG_SNI,
+        "auto_sni_modes": [AUTO_WHITELIST_SNI, AUTO_IRAN_WHITE_SNI, AUTO_OFFICIAL_SNI, AUTO_PATTNG_SNI],
         "dnses": DNSES,
         "singles": single_endpoints(),
         "region_catalog": crate::mixed::exit_pin::region_catalog(),
@@ -1195,7 +1209,19 @@ async fn post_masque_generate(
     }
     let out = generate_masque_config(&k, &req.settings);
     let server_links = collect_masque_server_items(&k, &req.settings);
-    (StatusCode::OK, Json(json!({ "ok": true, "output": out, "server_links": server_links }))).into_response()
+    let resolved = resolve_nodes(&req.settings);
+    let total_r = resolved.len().max(1);
+    let first_sni = crate::masque::data::sni_for_index(&req.settings.sni, 0, total_r);
+    let mut aether_links = vec![build_aether_share_link(&req.settings, None, &first_sni)];
+    for (i, n) in resolved.iter().enumerate() {
+        let sni_i = crate::masque::data::sni_for_index(&req.settings.sni, i, total_r);
+        aether_links.push(build_aether_share_link(&req.settings, Some(n), &sni_i));
+    }
+    (
+        StatusCode::OK,
+        Json(json!({ "ok": true, "output": out, "server_links": server_links, "aether_links": aether_links })),
+    )
+        .into_response()
 }
 
 async fn get_vault(State(state): State<Arc<AppState>>) -> Json<Value> {
@@ -2332,32 +2358,63 @@ async fn get_vault_export(
 #[derive(Deserialize)]
 struct ImportSubReq {
     url: String,
+    #[serde(default)]
+    mirror_urls: Vec<String>,
+    #[serde(default)]
+    use_active_vpn: Option<bool>,
+    #[serde(default)]
+    entry_proxy: Option<String>,
 }
 
 async fn post_custom_import_sub(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ImportSubReq>,
 ) -> Response {
-    match state.lantern_client.fetch_external_subscription(&req.url).await {
-        Ok(imported) => {
+    let mut urls = vec![req.url.clone()];
+    for m in &req.mirror_urls {
+        if !m.trim().is_empty() {
+            urls.push(m.clone());
+        }
+    }
+    let st_vpn = state.vpn.status();
+    let proxy_url = if req.use_active_vpn.unwrap_or(true) && st_vpn.state == "connected" && st_vpn.mixed_port > 0 {
+        Some(format!("http://127.0.0.1:{}", st_vpn.mixed_port))
+    } else {
+        None
+    };
+    match state
+        .lantern_client
+        .fetch_external_subscription_with_proxy(&urls, proxy_url.as_deref())
+        .await
+    {
+        Ok((imported, used_url)) => {
             let count = imported.len();
+            let entry_opt = req
+                .entry_proxy
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("direct"))
+                .map(str::to_string);
             let mut nodes = lock_unpoison(&state.custom_nodes);
-            for n in imported.into_iter().rev() {
+            for mut n in imported.into_iter().rev() {
+                n.entry_proxy = entry_opt.clone();
                 if !nodes.iter().any(|existing| existing.link == n.link) {
                     nodes.insert(0, n);
                 }
             }
             let _ = state.storage.save_custom_nodes(&nodes);
+            let nodes_out = nodes.clone();
+            drop(nodes);
             state.storage.append_audit(
                 "info",
                 "custom_import_sub",
-                format!("Imported {count} node(s) from subscription URL"),
+                format!("Imported {count} node(s) from subscription URL ({used_url})"),
                 None,
                 None,
             );
             (
                 StatusCode::OK,
-                Json(json!({ "ok": true, "added": count, "nodes": nodes.clone() })),
+                Json(json!({ "ok": true, "added": count, "used_url": used_url, "nodes": nodes_out })),
             )
                 .into_response()
         }
@@ -4195,6 +4252,7 @@ async fn post_vpn_sync(
     let masque_cnt = st.available_servers.iter().filter(|s| s.group == "MASQUE").count();
     let lantern_cnt = st.available_servers.iter().filter(|s| s.group == "Lantern").count();
     let regional_cnt = st.available_servers.iter().filter(|s| s.group == "Regional").count();
+    let subchain_cnt = st.available_servers.iter().filter(|s| s.group == "SubChain").count();
     let custom_cnt = st.available_servers.iter().filter(|s| s.group == "Custom").count();
     let psiphon_cnt = st.available_servers.iter().filter(|s| s.group == "Psiphon").count();
     Json(json!({
@@ -4205,6 +4263,7 @@ async fn post_vpn_sync(
             "masque": masque_cnt,
             "lantern": lantern_cnt,
             "regional": regional_cnt,
+            "subchain": subchain_cnt,
             "custom": custom_cnt,
             "psiphon": psiphon_cnt,
         }
@@ -4382,4 +4441,374 @@ async fn post_app_exit(State(state): State<Arc<AppState>>) -> Json<Value> {
         });
     }
     Json(json!({ "ok": true, "exiting": true }))
+}
+
+async fn get_ipv6_check() -> Json<Value> {
+    Json(check_ipv6_availability().await)
+}
+
+#[derive(Deserialize)]
+struct BypassPresetReq {
+    #[serde(default = "default_bypass_sni_req")]
+    sni: String,
+    #[serde(default = "default_bypass_fp_req")]
+    fingerprint: String,
+    #[serde(default = "default_bypass_mode_req")]
+    mode: String,
+    #[serde(default)]
+    with_v6: Option<bool>,
+    #[serde(default)]
+    endpoint: Option<String>,
+}
+
+fn default_bypass_sni_req() -> String {
+    "chatgpt.com".into()
+}
+fn default_bypass_fp_req() -> String {
+    "firefox".into()
+}
+fn default_bypass_mode_req() -> String {
+    "h2".into()
+}
+
+async fn post_masque_apply_bypass_preset(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<BypassPresetReq>,
+) -> Json<Value> {
+    let eff_sni = if req.sni.trim().is_empty() {
+        "chatgpt.com".to_string()
+    } else {
+        req.sni.trim().to_string()
+    };
+    let eff_fp = if req.fingerprint.trim().is_empty() {
+        "firefox".to_string()
+    } else {
+        req.fingerprint.trim().to_string()
+    };
+    let eff_mode = if req.mode.trim().eq_ignore_ascii_case("h3") {
+        "h3".to_string()
+    } else {
+        "h2".to_string()
+    };
+
+    let updated_masque = {
+        let mut ms = lock_unpoison(&state.last_mixed_settings);
+        ms.include_masque = true;
+        ms.masque.sni = eff_sni.clone();
+        ms.masque.fingerprint = eff_fp.clone();
+        ms.masque.mode = eff_mode.clone();
+        ms.masque.l4 = false;
+        if let Some(v6) = req.with_v6 {
+            ms.masque.with_v6 = v6;
+        }
+        if let Some(ep) = req.endpoint.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            ms.masque.endpoint = ep.to_string();
+        }
+        let _ = state.storage.save_mixed_settings(&ms);
+        ms.masque.clone()
+    };
+    *lock_unpoison(&state.last_masque_settings) = updated_masque.clone();
+
+    let resolved = resolve_nodes(&updated_masque);
+    let total_r = resolved.len().max(1);
+    let first_sni = crate::masque::data::sni_for_index(&updated_masque.sni, 0, total_r);
+    let mut aether_links = vec![build_aether_share_link(&updated_masque, None, &first_sni)];
+    for (i, n) in resolved.iter().enumerate() {
+        let sni_i = crate::masque::data::sni_for_index(&updated_masque.sni, i, total_r);
+        aether_links.push(build_aether_share_link(&updated_masque, Some(n), &sni_i));
+    }
+
+    let sync_res = post_vpn_sync(State(state.clone()), None).await;
+    Json(json!({
+        "ok": true,
+        "masque": updated_masque,
+        "aether_links": aether_links,
+        "vpn_status": sync_res.0.get("status").cloned().unwrap_or(Value::Null),
+    }))
+}
+
+#[derive(Deserialize)]
+struct SubscriptionUpsertReq {
+    #[serde(default)]
+    id: Option<String>,
+    name: String,
+    url: String,
+    #[serde(default)]
+    mirror_urls: Vec<String>,
+    #[serde(default)]
+    entry_proxy: Option<String>,
+    #[serde(default)]
+    preferred_sni: Option<String>,
+    #[serde(default)]
+    fetch_via_proxy: Option<bool>,
+    #[serde(default)]
+    preset: Option<String>,
+}
+
+async fn get_subscriptions(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let subs = lock_unpoison(&state.subscriptions).clone();
+    Json(json!({ "ok": true, "subscriptions": subs }))
+}
+
+async fn post_subscriptions(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<SubscriptionUpsertReq>,
+) -> (StatusCode, Json<Value>) {
+    let url = req.url.trim().to_string();
+    if let Err(e) = crate::lantern::validate_external_url_syntax(&url) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e })),
+        );
+    }
+    let name = if req.name.trim().is_empty() {
+        "FreeSocks / SubChain".to_string()
+    } else {
+        req.name.trim().to_string()
+    };
+    let entry_proxy = req
+        .entry_proxy
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("AUTO:MASQUE-H2")
+        .to_string();
+    let preferred_sni = req
+        .preferred_sni
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("chatgpt.com")
+        .to_string();
+    let mut mirrors: Vec<String> = Vec::new();
+    for raw_m in req.mirror_urls {
+        let m = raw_m.trim().to_string();
+        if m.is_empty() {
+            continue;
+        }
+        if let Err(e) = crate::lantern::validate_external_url_syntax(&m) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": format!("Invalid mirror URL: {e}") })),
+            );
+        }
+        mirrors.push(m);
+    }
+
+    let id = req
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+
+    let mut subs = lock_unpoison(&state.subscriptions);
+    let sub = if let Some(existing) = subs.iter_mut().find(|s| s.id == id) {
+        existing.name = name;
+        existing.url = url;
+        existing.mirror_urls = mirrors;
+        existing.entry_proxy = entry_proxy;
+        existing.preferred_sni = preferred_sni;
+        existing.fetch_via_proxy = req.fetch_via_proxy.unwrap_or(true);
+        existing.preset = req.preset.unwrap_or_else(|| "custom".into());
+        existing.clone()
+    } else {
+        let item = ChainedSubscription {
+            id,
+            name,
+            url,
+            mirror_urls: mirrors,
+            entry_proxy,
+            preferred_sni,
+            fetch_via_proxy: req.fetch_via_proxy.unwrap_or(true),
+            preset: req.preset.unwrap_or_else(|| "custom".into()),
+            last_updated: String::new(),
+            last_url_used: String::new(),
+            last_error: None,
+            node_count: 0,
+        };
+        subs.insert(0, item.clone());
+        item
+    };
+    let _ = state.storage.save_subscriptions(&subs);
+    let list = subs.clone();
+    drop(subs);
+
+    (
+        StatusCode::OK,
+        Json(json!({ "ok": true, "subscription": sub, "subscriptions": list })),
+    )
+}
+
+async fn delete_subscription(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Json<Value> {
+    {
+        let mut subs = lock_unpoison(&state.subscriptions);
+        subs.retain(|s| s.id != id);
+        let _ = state.storage.save_subscriptions(&subs);
+    }
+    {
+        let mut nodes = lock_unpoison(&state.custom_nodes);
+        nodes.retain(|n| n.sub_id.as_deref() != Some(id.as_str()));
+        let _ = state.storage.save_custom_nodes(&nodes);
+    }
+    let sync_res = post_vpn_sync(State(state.clone()), None).await;
+    let subs = lock_unpoison(&state.subscriptions).clone();
+    Json(json!({
+        "ok": true,
+        "subscriptions": subs,
+        "vpn_status": sync_res.0.get("status").cloned().unwrap_or(Value::Null),
+    }))
+}
+
+async fn post_subscription_update(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> (StatusCode, Json<Value>) {
+    let sub = {
+        let subs = lock_unpoison(&state.subscriptions);
+        subs.iter().find(|s| s.id == id).cloned()
+    };
+    let Some(mut sub) = sub else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "Subscription not found" })),
+        );
+    };
+
+    let mut urls = vec![sub.url.clone()];
+    for m in &sub.mirror_urls {
+        if !m.trim().is_empty() {
+            urls.push(m.clone());
+        }
+    }
+
+    let st_vpn = state.vpn.status();
+    let mut result: Result<(Vec<CustomNode>, String), String> = if sub.fetch_via_proxy
+        && st_vpn.state == "connected"
+        && st_vpn.mixed_port > 0
+    {
+        let proxy_url = format!("http://127.0.0.1:{}", st_vpn.mixed_port);
+        state
+            .lantern_client
+            .fetch_external_subscription_with_proxy(&urls, Some(&proxy_url))
+            .await
+    } else {
+        let direct = state
+            .lantern_client
+            .fetch_external_subscription_with_proxy(&urls, None)
+            .await;
+        if direct.is_err() && sub.fetch_via_proxy && st_vpn.state != "connected" {
+            // Automatic ephemeral local_only MASQUE-H2 tunnel to fetch filtered subscription URLs
+            if let Some(k) = state.active_key().filter(|k| !is_dpapi_ciphertext(&k.private_key)) {
+                let mut tmp_mixed = lock_unpoison(&state.last_mixed_settings).clone();
+                tmp_mixed.include_masque = true;
+                tmp_mixed.masque.mode = "h2".into();
+                tmp_mixed.masque.l4 = false;
+                tmp_mixed.masque.sni = if sub.preferred_sni.trim().is_empty() {
+                    "chatgpt.com".into()
+                } else {
+                    sub.preferred_sni.clone()
+                };
+                tmp_mixed.masque.fingerprint = "firefox".into();
+                let custom_core_dir = lock_unpoison(&state.settings).core_bin_dir.clone();
+                let req = VpnConnectRequest {
+                    mode: "local_only".into(),
+                    routing_mode: "rule".into(),
+                    ..Default::default()
+                };
+                if let Ok(tmp_st) = state
+                    .vpn
+                    .connect(
+                        req,
+                        state.storage.data_dir(),
+                        custom_core_dir.as_deref(),
+                        Some(&k),
+                        &LanternPayload::default(),
+                        &[],
+                        &tmp_mixed,
+                    )
+                    .await
+                {
+                    let proxy_url = format!("http://127.0.0.1:{}", tmp_st.mixed_port);
+                    let via_tmp = state
+                        .lantern_client
+                        .fetch_external_subscription_with_proxy(&urls, Some(&proxy_url))
+                        .await;
+                    state.vpn.disconnect_sync();
+                    via_tmp
+                } else {
+                    direct
+                }
+            } else {
+                direct
+            }
+        } else {
+            direct
+        }
+    };
+
+    match &mut result {
+        Ok((imported, used_url)) => {
+            let entry_opt = if sub.entry_proxy.trim().is_empty()
+                || sub.entry_proxy.eq_ignore_ascii_case("direct")
+            {
+                None
+            } else {
+                Some(sub.entry_proxy.clone())
+            };
+            let count = imported.len();
+            {
+                let mut nodes = lock_unpoison(&state.custom_nodes);
+                nodes.retain(|n| n.sub_id.as_deref() != Some(sub.id.as_str()));
+                for mut n in imported.drain(..).rev() {
+                    n.sub_id = Some(sub.id.clone());
+                    n.entry_proxy = entry_opt.clone();
+                    nodes.insert(0, n);
+                }
+                let _ = state.storage.save_custom_nodes(&nodes);
+            }
+            sub.last_updated = Utc::now().to_rfc3339();
+            sub.last_url_used = used_url.clone();
+            sub.last_error = None;
+            sub.node_count = count;
+            {
+                let mut subs = lock_unpoison(&state.subscriptions);
+                if let Some(s) = subs.iter_mut().find(|s| s.id == sub.id) {
+                    *s = sub.clone();
+                }
+                let _ = state.storage.save_subscriptions(&subs);
+            }
+            let sync_res = post_vpn_sync(State(state.clone()), None).await;
+            let subs = lock_unpoison(&state.subscriptions).clone();
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "added": count,
+                    "used_url": used_url,
+                    "subscription": sub,
+                    "subscriptions": subs,
+                    "vpn_status": sync_res.0.get("status").cloned().unwrap_or(Value::Null),
+                })),
+            )
+        }
+        Err(err) => {
+            sub.last_error = Some(err.clone());
+            {
+                let mut subs = lock_unpoison(&state.subscriptions);
+                if let Some(s) = subs.iter_mut().find(|s| s.id == sub.id) {
+                    *s = sub.clone();
+                }
+                let _ = state.storage.save_subscriptions(&subs);
+            }
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": err, "subscription": sub })),
+            )
+        }
+    }
 }

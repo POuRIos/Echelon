@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="1.3.0.0" processorArchitecture="amd64" name="AetherGlass.Studio" type="win32"/>
+  <assemblyIdentity version="1.4.0.0" processorArchitecture="amd64" name="AetherGlass.Studio" type="win32"/>
   <description>AetherGlass Multi-Protocol VPN &amp; Anti-DPI Studio</description>
   <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
     <application>

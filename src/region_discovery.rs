@@ -778,6 +778,8 @@ pub fn regional_node_to_custom(n: &RegionalNode) -> CustomNode {
         enabled: true,
         parsed_outbound,
         added_at: n.checked_at.clone(),
+        sub_id: None,
+        entry_proxy: None,
     }
 }
 

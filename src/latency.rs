@@ -2729,7 +2729,7 @@ pub async fn scan_cloudflare_sni_and_ports(endpoint: Option<&str>, mode: &str) -
         .filter(|s| !s.is_empty())
         .unwrap_or("162.159.199.2")
         .to_string();
-    let sem = Arc::new(Semaphore::new(4));
+    let sem = Arc::new(Semaphore::new(8));
 
     let port_list: &[u16] = &[443, 8443, 4443, 8095, 500, 1701, 4500];
     let mut port_futs = Vec::with_capacity(port_list.len());
@@ -2803,6 +2803,22 @@ pub async fn scan_cloudflare_sni_and_ports(endpoint: Option<&str>, mode: &str) -
         ("www.deepseek.com", "global_white"),
         ("www.apple.com", "global_white"),
         ("store.steampowered.com", "global_white"),
+        ("chatgpt.com", "pattng_bypass"),
+        ("www.chatgpt.com", "pattng_bypass"),
+        ("chat.openai.com", "pattng_bypass"),
+        ("openai.com", "pattng_bypass"),
+        ("grok.com", "pattng_bypass"),
+        ("cloudflareinsights.com", "pattng_bypass"),
+        ("chess.com", "pattng_bypass"),
+        ("qaraati.ir", "pattng_bypass"),
+        ("iranva.ir", "pattng_bypass"),
+        ("masterwow.ir", "pattng_bypass"),
+        ("ilovepdf.com", "pattng_bypass"),
+        ("hcaptcha.com", "pattng_bypass"),
+        ("elsevier.com", "pattng_bypass"),
+        ("github.com", "pattng_bypass"),
+        ("speedtest.net", "pattng_bypass"),
+        ("npmjs.com", "pattng_bypass"),
     ];
 
     let mut sni_futs = Vec::with_capacity(PROBE_SNIS.len());
@@ -2887,6 +2903,43 @@ pub async fn scan_cloudflare_sni_and_ports(endpoint: Option<&str>, mode: &str) -
             port_list.len(),
             PROBE_SNIS.len()
         ),
+    })
+}
+
+pub async fn check_ipv6_availability() -> Value {
+    let targets = [
+        "[2606:4700:4700::1111]:443",
+        "[2606:4700:103::2]:443",
+    ];
+    let mut best_rtt: Option<u64> = None;
+    for addr in targets {
+        let t0 = Instant::now();
+        if let Ok(Ok(_)) = tokio::time::timeout(
+            Duration::from_millis(2200),
+            tokio::net::TcpStream::connect(addr),
+        )
+        .await
+        {
+            let rtt = (t0.elapsed().as_millis() as u64).max(1);
+            best_rtt = Some(best_rtt.map_or(rtt, |prev| prev.min(rtt)));
+            break;
+        }
+    }
+    let available = best_rtt.is_some();
+    json!({
+        "ok": true,
+        "ipv6_available": available,
+        "rtt_ms": best_rtt,
+        "recommendation_en": if available {
+            "IPv6 detected — default MASQUE settings may connect directly, or use chatgpt.com H2 for extra stability."
+        } else {
+            "IPv4-only network — use MASQUE-H2 with a PattNG Bypass SNI (e.g. chatgpt.com) + firefox fingerprint."
+        },
+        "recommendation_fa": if available {
+            "شبکه شما IPv6 فعال دارد؛ در صورت نیاز برای پایداری بیشتر از MASQUE-H2 با SNI chatgpt.com استفاده کنید."
+        } else {
+            "شبکه شما فقط IPv4 است — حتماً از MASQUE-H2 به همراه یکی از SNIهای بایپس (مثل chatgpt.com) و اثرانگشت firefox استفاده کنید."
+        },
     })
 }
 

@@ -52,6 +52,14 @@ pub fn build_xray_outbound(
         address.push(ensure_cidr(&key.ipv6, "/128"));
     }
 
+    let mut tls_settings = serde_json::Map::new();
+    tls_settings.insert("serverName".into(), json!(sni));
+    tls_settings.insert("alpn".into(), json!([settings.mode]));
+    let fp = settings.fingerprint.trim();
+    if !fp.is_empty() && !fp.eq_ignore_ascii_case("none") {
+        tls_settings.insert("fingerprint".into(), json!(fp));
+    }
+
     let mut stream = json!({
         "method": "masque",
         "masqueSettings": {
@@ -62,10 +70,7 @@ pub fn build_xray_outbound(
             }
         },
         "security": "tls",
-        "tlsSettings": {
-            "serverName": sni,
-            "alpn": [settings.mode]
-        }
+        "tlsSettings": Value::Object(tls_settings)
     });
 
     if settings.fragment {
@@ -248,8 +253,15 @@ pub fn build_clash_masque_proxy_yaml(
         String::new()
     };
 
+    let fp = settings.fingerprint.trim();
+    let fp_line = if settings.mode == "h2" && !is_l4 && !fp.is_empty() && !fp.eq_ignore_ascii_case("none") {
+        format!("\n    client-fingerprint: {}", crate::mixed::yaml_quote(fp))
+    } else {
+        String::new()
+    };
+
     format!(
-        "  - name: {safe_name}\n    type: masque\n    server: {q_server}\n    port: {port}\n    private-key: {q_priv}\n    public-key: {q_pub}\n    ip: {q_ip}{ipv6_line}\n    uri: https://cloudflareaccess.com\n    mtu: {mtu}\n    udp: {final_udp}\n    remote-dns-resolve: true\n    congestion-controller: bbr\n    dns: [ {q_dns} ]\n    sni: {q_sni}{net_line}{dialer_line}",
+        "  - name: {safe_name}\n    type: masque\n    server: {q_server}\n    port: {port}\n    private-key: {q_priv}\n    public-key: {q_pub}\n    ip: {q_ip}{ipv6_line}\n    uri: https://cloudflareaccess.com\n    mtu: {mtu}\n    udp: {final_udp}\n    remote-dns-resolve: true\n    congestion-controller: bbr\n    dns: [ {q_dns} ]\n    sni: {q_sni}{net_line}{fp_line}{dialer_line}",
         port = node.port,
     )
 }
@@ -373,6 +385,59 @@ pub fn build_masque_share_link(
     }
 }
 
+pub fn build_aether_share_link(
+    settings: &MasqueSettings,
+    node: Option<&MasqueNode>,
+    sni: &str,
+) -> String {
+    let eff_sni = if sni.trim().is_empty() {
+        "chatgpt.com"
+    } else {
+        sni.trim()
+    };
+    let transport = if settings.mode.eq_ignore_ascii_case("h3") {
+        "h3"
+    } else {
+        "h2"
+    };
+    let fp = if settings.fingerprint.trim().is_empty() || settings.fingerprint.eq_ignore_ascii_case("none") {
+        "firefox"
+    } else {
+        settings.fingerprint.trim()
+    };
+    let ip_mode = if settings.with_v6 { "both" } else { "v4" };
+    let base_name = if settings.node_name.trim().is_empty() {
+        "AetherGlass-MASQUE"
+    } else {
+        settings.node_name.trim()
+    };
+    let (host_port, remark) = match node {
+        Some(n) => (
+            format!("{}:{}", n.host_bracketed(), n.port),
+            format!("{base_name} · {eff_sni} ({transport})"),
+        ),
+        None => (
+            String::new(),
+            format!("{base_name} Auto · {eff_sni} ({transport})"),
+        ),
+    };
+    let params = [
+        ("protocol", "masque"),
+        ("scan", "balanced"),
+        ("ip", ip_mode),
+        ("transport", transport),
+        ("fingerprint", fp),
+        ("sni", eff_sni),
+        ("masque_sni", eff_sni),
+    ];
+    let q = params
+        .iter()
+        .map(|(k, v)| format!("{k}={}", enc_param(v)))
+        .collect::<Vec<_>>()
+        .join("&");
+    format!("aether://{host_port}?{q}#{}", enc_param(&remark))
+}
+
 pub fn collect_masque_server_items(key: &MasqueKey, settings: &MasqueSettings) -> Vec<CompiledServerItem> {
     let nodes = resolve_nodes(settings);
     let total = nodes.len();
@@ -483,6 +548,15 @@ pub fn generate_masque_config(key: &MasqueKey, settings: &MasqueSettings) -> Gen
                 .collect::<Vec<_>>()
                 .join("\n");
             (links, "txt", "links")
+        }
+        "aether" => {
+            let first_sni = sni_for_index(&settings.sni, 0, total);
+            let mut out_links = vec![build_aether_share_link(settings, None, &first_sni)];
+            for (i, n) in nodes.iter().enumerate() {
+                let sni = sni_for_index(&settings.sni, i, total);
+                out_links.push(build_aether_share_link(settings, Some(n), &sni));
+            }
+            (out_links.join("\n"), "txt", "links")
         }
         "hiddify" => {
             let hv = if settings.hd_mode.is_empty() { "auto" } else { settings.hd_mode.as_str() };

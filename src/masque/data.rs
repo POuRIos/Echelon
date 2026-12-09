@@ -19,7 +19,41 @@ pub const CF_CDN_WHITE_HTTP_PORTS: &[&str] = &["80", "8080", "8880", "2052", "20
 pub const AUTO_WHITELIST_SNI: &str = "auto:whitelist";
 pub const AUTO_IRAN_WHITE_SNI: &str = "auto:iran_white";
 pub const AUTO_OFFICIAL_SNI: &str = "auto:official";
+pub const AUTO_PATTNG_SNI: &str = "auto:pattng_bypass";
 pub const KNOWN_BAD_MASQUE_SNIS: &[&str] = &["www.amd.com"];
+
+pub const PATTNG_BYPASS_SNIS: &[&str] = &[
+    "chatgpt.com",
+    "www.chatgpt.com",
+    "chat.openai.com",
+    "ws.chatgpt.com",
+    "android.chat.openai.com",
+    "tcr9i.chat.openai.com",
+    "openai.com",
+    "grok.com",
+    "cloudflareinsights.com",
+    "chess.com",
+    "hcaptcha.com",
+    "ilovepdf.com",
+    "app.hubspot.com",
+    "qaraati.ir",
+    "iranva.ir",
+    "masterwow.ir",
+    "tgju.org",
+    "elsevier.com",
+    "sciencedirect.com",
+    "researchgate.net",
+    "scopus.com",
+    "tandfonline.com",
+    "github.com",
+    "npmjs.com",
+    "sourceforge.net",
+    "speedtest.net",
+    "speedtest.org",
+    "hyundai.com",
+    "verizon.com",
+    "yahoo.com",
+];
 pub const SUFFIX: &str = "MASQUE Nav";
 pub const SITE_URL: &str = "https://darknessshade.github.io/Masque-Generator/";
 pub const TG_URL: &str = "https://t.me/ConfigWireguard";
@@ -71,6 +105,7 @@ pub fn single_endpoints() -> Vec<(String, String)> {
         ("masque2.bestcf.eu.cc".into(), "Backup | masque2.bestcf.eu.cc (IPv4)".into()),
         ("masque3.bestcf.eu.cc".into(), "Backup | masque3.bestcf.eu.cc (IPv6)".into()),
         ("masque4.bestcf.eu.cc".into(), "Backup | masque4.bestcf.eu.cc (IPv6)".into()),
+        ("162.159.198.75".into(), "PattNG | 162.159.198.75 (IPv4 H2)".into()),
     ];
     for s in US_ENDPOINTS {
         list.push(((*s).into(), format!("US | {s}")));
@@ -147,6 +182,36 @@ pub fn sni_catalog() -> Vec<SniCatalogItem> {
         SniCatalogItem { domain: "www.ox.ac.uk", label: "Global White · www.ox.ac.uk", category: "Global Whitelisted", tier: "global_white", verified_warp: true },
         SniCatalogItem { domain: "www.mit.edu", label: "Global White · www.mit.edu", category: "Global Whitelisted", tier: "global_white", verified_warp: true },
         SniCatalogItem { domain: "www.stanford.edu", label: "Global White · www.stanford.edu", category: "Global Whitelisted", tier: "global_white", verified_warp: true },
+        // Tier 4: PattNG Anti-Filter Bypass SNIs (ChatGPT / OpenAI / Grok / Academic / Tech / IR)
+        SniCatalogItem { domain: "chatgpt.com", label: "PattNG Bypass · chatgpt.com", category: "PattNG Anti-Filter Bypass", tier: "pattng_bypass", verified_warp: true },
+        SniCatalogItem { domain: "www.chatgpt.com", label: "PattNG Bypass · www.chatgpt.com", category: "PattNG Anti-Filter Bypass", tier: "pattng_bypass", verified_warp: true },
+        SniCatalogItem { domain: "chat.openai.com", label: "PattNG Bypass · chat.openai.com", category: "PattNG Anti-Filter Bypass", tier: "pattng_bypass", verified_warp: true },
+        SniCatalogItem { domain: "ws.chatgpt.com", label: "PattNG Bypass · ws.chatgpt.com", category: "PattNG Anti-Filter Bypass", tier: "pattng_bypass", verified_warp: true },
+        SniCatalogItem { domain: "android.chat.openai.com", label: "PattNG Bypass · android.chat.openai.com", category: "PattNG Anti-Filter Bypass", tier: "pattng_bypass", verified_warp: true },
+        SniCatalogItem { domain: "tcr9i.chat.openai.com", label: "PattNG Bypass · tcr9i.chat.openai.com", category: "PattNG Anti-Filter Bypass", tier: "pattng_bypass", verified_warp: true },
+        SniCatalogItem { domain: "openai.com", label: "PattNG Bypass · openai.com", category: "PattNG Anti-Filter Bypass", tier: "pattng_bypass", verified_warp: true },
+        SniCatalogItem { domain: "grok.com", label: "PattNG Bypass · grok.com", category: "PattNG Anti-Filter Bypass", tier: "pattng_bypass", verified_warp: true },
+        SniCatalogItem { domain: "cloudflareinsights.com", label: "PattNG Bypass · cloudflareinsights.com", category: "PattNG Anti-Filter Bypass", tier: "pattng_bypass", verified_warp: true },
+        SniCatalogItem { domain: "chess.com", label: "PattNG Bypass · chess.com", category: "PattNG Anti-Filter Bypass", tier: "pattng_bypass", verified_warp: true },
+        SniCatalogItem { domain: "hcaptcha.com", label: "PattNG Bypass · hcaptcha.com", category: "PattNG Anti-Filter Bypass", tier: "pattng_bypass", verified_warp: true },
+        SniCatalogItem { domain: "ilovepdf.com", label: "PattNG Bypass · ilovepdf.com", category: "PattNG Anti-Filter Bypass", tier: "pattng_bypass", verified_warp: true },
+        SniCatalogItem { domain: "app.hubspot.com", label: "PattNG Bypass · app.hubspot.com", category: "PattNG Anti-Filter Bypass", tier: "pattng_bypass", verified_warp: true },
+        SniCatalogItem { domain: "qaraati.ir", label: "PattNG Bypass · qaraati.ir", category: "PattNG Anti-Filter Bypass", tier: "pattng_bypass", verified_warp: true },
+        SniCatalogItem { domain: "iranva.ir", label: "PattNG Bypass · iranva.ir", category: "PattNG Anti-Filter Bypass", tier: "pattng_bypass", verified_warp: true },
+        SniCatalogItem { domain: "masterwow.ir", label: "PattNG Bypass · masterwow.ir", category: "PattNG Anti-Filter Bypass", tier: "pattng_bypass", verified_warp: true },
+        SniCatalogItem { domain: "elsevier.com", label: "PattNG Bypass · elsevier.com", category: "PattNG Anti-Filter Bypass", tier: "pattng_bypass", verified_warp: true },
+        SniCatalogItem { domain: "sciencedirect.com", label: "PattNG Bypass · sciencedirect.com", category: "PattNG Anti-Filter Bypass", tier: "pattng_bypass", verified_warp: true },
+        SniCatalogItem { domain: "researchgate.net", label: "PattNG Bypass · researchgate.net", category: "PattNG Anti-Filter Bypass", tier: "pattng_bypass", verified_warp: true },
+        SniCatalogItem { domain: "scopus.com", label: "PattNG Bypass · scopus.com", category: "PattNG Anti-Filter Bypass", tier: "pattng_bypass", verified_warp: true },
+        SniCatalogItem { domain: "tandfonline.com", label: "PattNG Bypass · tandfonline.com", category: "PattNG Anti-Filter Bypass", tier: "pattng_bypass", verified_warp: true },
+        SniCatalogItem { domain: "github.com", label: "PattNG Bypass · github.com", category: "PattNG Anti-Filter Bypass", tier: "pattng_bypass", verified_warp: true },
+        SniCatalogItem { domain: "npmjs.com", label: "PattNG Bypass · npmjs.com", category: "PattNG Anti-Filter Bypass", tier: "pattng_bypass", verified_warp: true },
+        SniCatalogItem { domain: "sourceforge.net", label: "PattNG Bypass · sourceforge.net", category: "PattNG Anti-Filter Bypass", tier: "pattng_bypass", verified_warp: true },
+        SniCatalogItem { domain: "speedtest.net", label: "PattNG Bypass · speedtest.net", category: "PattNG Anti-Filter Bypass", tier: "pattng_bypass", verified_warp: true },
+        SniCatalogItem { domain: "speedtest.org", label: "PattNG Bypass · speedtest.org", category: "PattNG Anti-Filter Bypass", tier: "pattng_bypass", verified_warp: true },
+        SniCatalogItem { domain: "hyundai.com", label: "PattNG Bypass · hyundai.com", category: "PattNG Anti-Filter Bypass", tier: "pattng_bypass", verified_warp: true },
+        SniCatalogItem { domain: "verizon.com", label: "PattNG Bypass · verizon.com", category: "PattNG Anti-Filter Bypass", tier: "pattng_bypass", verified_warp: true },
+        SniCatalogItem { domain: "yahoo.com", label: "PattNG Bypass · yahoo.com", category: "PattNG Anti-Filter Bypass", tier: "pattng_bypass", verified_warp: true },
     ]
 }
 
@@ -157,7 +222,7 @@ pub fn is_verified_white_sni(sni: &str) -> bool {
     }
     if matches!(
         low.as_str(),
-        "auto:whitelist" | "auto:iran_white" | "auto:official"
+        "auto:whitelist" | "auto:iran_white" | "auto:official" | "auto:pattng_bypass"
     ) || low.ends_with("cloudflareclient.com")
     {
         return true;
@@ -168,6 +233,21 @@ pub fn is_verified_white_sni(sni: &str) -> bool {
 pub const SNIS: &[(&str, &str)] = &[
     ("consumer-masque.cloudflareclient.com", "Official MASQUE | consumer-masque.cloudflareclient.com (Recommended)"),
     ("zt-masque.cloudflareclient.com", "Official ZeroTrust | zt-masque.cloudflareclient.com"),
+    ("auto:pattng_bypass", "Auto-Rotate | PattNG Anti-Filter Bypass (ChatGPT / OpenAI / Grok / Qaraati)"),
+    ("chatgpt.com", "PattNG Bypass | chatgpt.com (Recommended H2)"),
+    ("chat.openai.com", "PattNG Bypass | chat.openai.com"),
+    ("openai.com", "PattNG Bypass | openai.com"),
+    ("grok.com", "PattNG Bypass | grok.com"),
+    ("cloudflareinsights.com", "PattNG Bypass | cloudflareinsights.com"),
+    ("chess.com", "PattNG Bypass | chess.com"),
+    ("qaraati.ir", "PattNG Bypass | qaraati.ir"),
+    ("iranva.ir", "PattNG Bypass | iranva.ir"),
+    ("masterwow.ir", "PattNG Bypass | masterwow.ir"),
+    ("ilovepdf.com", "PattNG Bypass | ilovepdf.com"),
+    ("hcaptcha.com", "PattNG Bypass | hcaptcha.com"),
+    ("elsevier.com", "PattNG Bypass | elsevier.com"),
+    ("github.com", "PattNG Bypass | github.com"),
+    ("speedtest.net", "PattNG Bypass | speedtest.net"),
     ("auto:whitelist", "Auto-Rotate | Whitelist Mix (Official + Iran + Global)"),
     ("auto:iran_white", "Auto-Rotate | Iran Whitelisted (Varzesh3 / Digikala / Shaparak / Aparat)"),
     ("auto:official", "Auto-Rotate | Official Cloudflare MASQUE Pool"),
@@ -652,6 +732,25 @@ pub fn sni_for_index(base_sni: &str, idx: usize, _total: usize) -> String {
                 "speed.cloudflare.com",
                 "one.one.one.one",
                 "cloudflare-dns.com",
+            ];
+            POOL[idx % POOL.len()].to_string()
+        }
+        AUTO_PATTNG_SNI => {
+            const POOL: &[&str] = &[
+                "chatgpt.com",
+                "www.chatgpt.com",
+                "chat.openai.com",
+                "openai.com",
+                "grok.com",
+                "cloudflareinsights.com",
+                "chess.com",
+                "qaraati.ir",
+                "iranva.ir",
+                "ilovepdf.com",
+                "elsevier.com",
+                "github.com",
+                "speedtest.net",
+                "hcaptcha.com",
             ];
             POOL[idx % POOL.len()].to_string()
         }
