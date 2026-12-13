@@ -343,3 +343,110 @@ fn test_v1_4_ui_pattng_and_chained_sub_hooks() {
     assert!(js.contains("/api/masque/apply-bypass-preset"));
     assert!(js.contains("/api/subscriptions"));
 }
+
+#[tokio::test]
+async fn test_v1_4_strict_full_menu_audit_and_backup_subscriptions() {
+    let css = include_str!("../src/ui/styles.css");
+    let js = include_str!("../src/ui/app.js");
+
+    assert!(css.contains(".app-shell.sidebar-collapsed .rail-actions { display: flex; flex-direction: column;"));
+    assert!(css.contains(".app-shell.sidebar-collapsed .nav-btn { justify-content: center; padding: 6px; width: 46px; height: 46px; margin-inline: auto; }"));
+    assert!(js.contains("function safeAsync(fn)"));
+    assert!(js.contains("let activeInputCancel = null;"));
+    assert!(js.contains("ms.masque.mahsa_fmt"));
+    assert!(js.contains("ms.masque.noise !== undefined"));
+    assert!(js.contains("ms.masque.mtu"));
+    assert!(js.contains("ms.masque.keep_alive"));
+    assert!(js.contains("ms.masque.node_name"));
+    assert!(js.contains("$(\"sLang\").addEventListener(\"change\""));
+    assert!(js.contains("$(\"sUiScale\").addEventListener(\"change\""));
+    assert!(!js.contains("ms.masque.sni === \"tgju.org\""));
+
+    let dir = std::env::temp_dir().join(format!("ag_v14_audit_bak_{}", uuid::Uuid::new_v4()));
+    let state = AppState::new_with_storage(AppStorage::with_dir(dir.clone()), None, None);
+    let app = build_router(state);
+
+    let r_sub = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/subscriptions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "name": "FreeSocks Backup Check",
+                        "url": "https://freesocks.org/sub/backup",
+                        "entry_proxy": "AUTO:MASQUE-H2",
+                        "preferred_sni": "chatgpt.com"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_sub.status(), StatusCode::OK);
+    let sub_id = body_json(r_sub).await["subscription"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let r_exp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/backup/export")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_exp.status(), StatusCode::OK);
+    let backup = body_json(r_exp).await["backup"].clone();
+    assert_eq!(backup["subscriptions"].as_array().unwrap().len(), 1);
+
+    let _ = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/api/subscriptions/{sub_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let r_imp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/backup/import")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(backup.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_imp.status(), StatusCode::OK);
+
+    let r_list = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/subscriptions")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let j_list = body_json(r_list).await;
+    assert_eq!(j_list["subscriptions"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        j_list["subscriptions"][0]["name"],
+        "FreeSocks Backup Check"
+    );
+
+    let _ = std::fs::remove_dir_all(dir);
+}

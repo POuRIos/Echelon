@@ -345,7 +345,7 @@ async fn test_r7_signed_backup_roundtrip_and_tamper_rejection() {
         .unwrap();
     let jexp: Value = serde_json::from_slice(&axum::body::to_bytes(r_exp.into_body(), usize::MAX).await.unwrap()).unwrap();
     let mut backup: AppBackup = serde_json::from_value(jexp["backup"].clone()).unwrap();
-    assert_eq!(backup.schema_version, 6);
+    assert_eq!(backup.schema_version, 7);
     assert_eq!(backup.identities.len(), 1);
     assert!(backup.sha256.is_some());
 

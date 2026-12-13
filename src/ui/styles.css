@@ -1366,12 +1366,12 @@ html[data-theme="light"] .lg-cursor-lens {
 .app-shell.sidebar-collapsed .brand-box { flex-direction: column; padding: 4px 0 8px; gap: 6px; align-items: center; width: 100%; }
 .app-shell.sidebar-collapsed .sidebar-collapse-btn { margin-inline-start: 0; }
 .app-shell.sidebar-collapsed .nav-items { align-items: center; width: 100%; }
-.app-shell.sidebar-collapsed .nav-btn { justify-content: center; padding: 6px; width: 46px; height: 46px; }
+.app-shell.sidebar-collapsed .nav-btn { justify-content: center; padding: 6px; width: 46px; height: 46px; margin-inline: auto; }
 .app-shell.sidebar-collapsed .nav-ico { margin: 0; flex-shrink: 0; }
 .app-shell.sidebar-collapsed .nav-footer { align-items: center; width: 100%; }
 .app-shell.sidebar-collapsed .rail-vpn-mini,
 .app-shell.sidebar-collapsed .status-pill { width: auto; justify-content: center; padding: 6px; }
-.app-shell.sidebar-collapsed .rail-actions { flex-direction: column; gap: 6px; align-items: center; }
+.app-shell.sidebar-collapsed .rail-actions { display: flex; flex-direction: column; gap: 6px; align-items: center; width: 100%; }
 
 .region-discover-bar {
   margin-bottom: 10px;

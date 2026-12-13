@@ -2464,7 +2464,8 @@ async fn get_backup_export(State(state): State<Arc<AppState>>) -> Json<Value> {
         mixed_settings: Some(lock_unpoison(&state.last_mixed_settings).clone()),
         profiles: lock_unpoison(&state.profiles).clone(),
         identities: lock_unpoison(&state.identities).clone(),
-        schema_version: 6,
+        subscriptions: lock_unpoison(&state.subscriptions).clone(),
+        schema_version: 7,
         sha256: None,
     };
     let canonical = serde_json::to_string(&backup).unwrap_or_default();
@@ -2515,6 +2516,10 @@ async fn post_backup_import(
     if !backup.identities.is_empty() {
         *lock_unpoison(&state.identities) = backup.identities.clone();
         let _ = state.storage.save_identities(&backup.identities);
+    }
+    if !backup.subscriptions.is_empty() {
+        *lock_unpoison(&state.subscriptions) = backup.subscriptions.clone();
+        let _ = state.storage.save_subscriptions(&backup.subscriptions);
     }
     state.metrics.backup_imports.fetch_add(1, Ordering::Relaxed);
     state.storage.append_audit(

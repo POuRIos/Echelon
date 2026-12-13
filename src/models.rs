@@ -960,6 +960,8 @@ pub struct AppBackup {
     #[serde(default)]
     pub identities: Vec<UserIdentity>,
     #[serde(default)]
+    pub subscriptions: Vec<ChainedSubscription>,
+    #[serde(default)]
     pub schema_version: u32,
     #[serde(default)]
     pub sha256: Option<String>,

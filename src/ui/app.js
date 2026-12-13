@@ -12,6 +12,8 @@
     }[c]));
   }
 
+  let activeInputCancel = null;
+
   function askInputModal(title, defaultVal = "") {
     return new Promise((resolve) => {
       const modal = $("inputModal");
@@ -27,21 +29,26 @@
       inp.focus();
       inp.select();
       const cleanup = (val) => {
+        activeInputCancel = null;
         modal.hidden = true;
         $("inputModalOk").removeEventListener("click", onOk);
         $("inputModalCancel").removeEventListener("click", onCancel);
         inp.removeEventListener("keydown", onKey);
+        modal.removeEventListener("click", onBackdrop);
         resolve(val);
       };
       const onOk = () => cleanup(inp.value);
       const onCancel = () => cleanup(null);
+      const onBackdrop = (e) => { if (e.target === modal) onCancel(); };
       const onKey = (e) => {
         if (e.key === "Enter") { e.preventDefault(); onOk(); }
         if (e.key === "Escape") { e.preventDefault(); onCancel(); }
       };
+      activeInputCancel = onCancel;
       $("inputModalOk").addEventListener("click", onOk);
       $("inputModalCancel").addEventListener("click", onCancel);
       inp.addEventListener("keydown", onKey);
+      modal.addEventListener("click", onBackdrop);
     });
   }
 
@@ -649,6 +656,22 @@
   function t(k) {
     return (I18N[state.lang] && I18N[state.lang][k]) || I18N.en[k] || k;
   }
+
+  function safeAsync(fn) {
+    return async (...args) => {
+      try {
+        return await fn(...args);
+      } catch (e) {
+        toast((e && e.message) ? e.message : String(e), true);
+      }
+    };
+  }
+
+  window.addEventListener("unhandledrejection", (e) => {
+    if (e && e.reason) {
+      toast((e.reason && e.reason.message) ? e.reason.message : String(e.reason), true);
+    }
+  });
 
   function toast(msg, isErr = false) {
     const el = $("toast");
@@ -1742,12 +1765,14 @@
       if ($("spoofApplyProxies")) $("spoofApplyProxies").checked = sp.apply_to_proxies !== false;
     }
     if (ms.masque) {
+      if (ms.masque.os) setOs(ms.masque.os);
+      if (ms.masque.client) setClient(ms.masque.client);
       if (ms.masque.mode && $("mMode")) $("mMode").value = ms.masque.mode;
       if (ms.masque.region && $("mRegion")) $("mRegion").value = ms.masque.region;
       if (ms.masque.endpoint && $("mEndpoint")) $("mEndpoint").value = ms.masque.endpoint;
       if (ms.masque.port && $("mPort")) $("mPort").value = ms.masque.port;
       if (ms.masque.sni && $("mSni")) {
-        const sniVal = ms.masque.sni === "tgju.org" ? "consumer-masque.cloudflareclient.com" : ms.masque.sni;
+        const sniVal = ms.masque.sni;
         const hasOpt = Array.from($("mSni").options).some((o) => o.value === sniVal);
         if (hasOpt) {
           $("mSni").value = sniVal;
@@ -1760,6 +1785,11 @@
       if (ms.masque.dns && $("mDns")) $("mDns").value = ms.masque.dns;
       if (ms.masque.hd_mode && $("mHdMode")) $("mHdMode").value = ms.masque.hd_mode;
       if (ms.masque.geo_source && $("mGeoSource")) $("mGeoSource").value = ms.masque.geo_source;
+      if (ms.masque.mahsa_fmt && $("mMahsaFmt")) $("mMahsaFmt").value = ms.masque.mahsa_fmt;
+      if (ms.masque.noise !== undefined && $("mNoise")) $("mNoise").value = ms.masque.noise || "";
+      if (ms.masque.mtu && $("mMtu")) $("mMtu").value = ms.masque.mtu;
+      if (ms.masque.keep_alive && $("mKeepAlive")) $("mKeepAlive").value = ms.masque.keep_alive;
+      if (ms.masque.node_name && $("mNodeName")) $("mNodeName").value = ms.masque.node_name;
       if ($("mWithV6")) $("mWithV6").checked = ms.masque.with_v6 !== false;
       if ($("mFragment")) $("mFragment").checked = !!ms.masque.fragment;
       if ($("mL4")) $("mL4").checked = !!ms.masque.l4;
@@ -4189,11 +4219,11 @@
       }
     });
     if ($("vpnChainApplyBtn")) {
-      $("vpnChainApplyBtn").addEventListener("click", async () => {
+      $("vpnChainApplyBtn").addEventListener("click", safeAsync(async () => {
         await api("/api/vpn/disconnect", { method: "POST" }).catch(() => {});
         vpnState.status = { ...(vpnState.status || {}), state: "disconnected" };
         await toggleVpnConnection();
-      });
+      }));
     }
     if ($("vpnPingAllBtn")) {
       $("vpnPingAllBtn").addEventListener("click", async () => {
@@ -4607,7 +4637,7 @@
       });
     }
     if ($("mixAssignUserBtn")) {
-      $("mixAssignUserBtn").addEventListener("click", async () => {
+      $("mixAssignUserBtn").addEventListener("click", safeAsync(async () => {
         if (!state.identities || !state.identities.length) {
           switchTab("identities");
           toast("ابتدا یک هویت کاربر بسازید");
@@ -4620,7 +4650,7 @@
           text: (state.mixOut && state.mixOut.text) || "",
           links: state.mixLinks,
         });
-      });
+      }));
     }
     ["mixIncMasque", "mixIncLantern", "mixIncCustom", "mixAdBlock", "mixBlockQuic", "mixChainMode", "mixRoutingMode", "mixFormat",
       "exitEnabled", "exitServer", "exitCountry", "exitViaMasque", "exitStrict", "exitSvcGoogle", "exitSvcAntigravity", "exitSvcGemini", "exitSvcYoutube", "exitCustomDomains",
@@ -4653,7 +4683,7 @@
       });
     });
     if ($("abTestSimBtn")) {
-      $("abTestSimBtn").addEventListener("click", async () => {
+      $("abTestSimBtn").addEventListener("click", safeAsync(async () => {
         const res = await api("/api/route/simulate", {
           method: "POST",
           body: JSON.stringify({
@@ -4663,7 +4693,7 @@
         });
         const summary = (res.results || []).map((r) => `${r.target} → ${r.action} (${r.matched_rule || r.outbound_label})`).join(" | ");
         toast(summary || "Stealth AdBlock test completed ✓");
-      });
+      }));
     }
     if ($("exitProbeBtn")) $("exitProbeBtn").addEventListener("click", probeExitCandidates);
     if ($("exitAutoPickBtn")) {
@@ -4697,7 +4727,7 @@
       });
     }
     if ($("profileSaveBtn")) {
-      $("profileSaveBtn").addEventListener("click", async () => {
+      $("profileSaveBtn").addEventListener("click", safeAsync(async () => {
         const name = await askInputModal("Profile name (e.g. Work-Antigravity, Gaming):", "");
         if (!name || !name.trim()) return;
         const res = await api("/api/profiles", {
@@ -4707,16 +4737,16 @@
         await loadProfiles();
         $("profileSelect").value = res.profile.id;
         toast(`Saved profile: ${res.profile.name} ✓`);
-      });
+      }));
     }
     if ($("profileDeleteBtn")) {
-      $("profileDeleteBtn").addEventListener("click", async () => {
+      $("profileDeleteBtn").addEventListener("click", safeAsync(async () => {
         const id = $("profileSelect").value;
         if (!id) return;
         await api(`/api/profiles/${encodeURIComponent(id)}`, { method: "DELETE" });
         await loadProfiles();
         toast("Profile deleted");
-      });
+      }));
     }
     if ($("profileCopySubBtn")) {
       $("profileCopySubBtn").addEventListener("click", () => {
@@ -4980,18 +5010,18 @@
       });
     }
     if ($("lDlLinksBtn")) {
-      $("lDlLinksBtn").addEventListener("click", async () => {
+      $("lDlLinksBtn").addEventListener("click", safeAsync(async () => {
         const res = await fetch("/sub?mode=lantern&format=links" + subTokenParam());
         if (!res.ok) return toast(`Download failed (HTTP ${res.status})`, true);
         instantDownload("lantern-links.txt", await res.text());
-      });
+      }));
     }
     if ($("lDlSbBtn")) {
-      $("lDlSbBtn").addEventListener("click", async () => {
+      $("lDlSbBtn").addEventListener("click", safeAsync(async () => {
         const res = await fetch("/sub?mode=lantern&format=singbox" + subTokenParam());
         if (!res.ok) return toast(`Download failed (HTTP ${res.status})`, true);
         instantDownload("lantern-singbox.json", await res.text());
-      });
+      }));
     }
     if ($("idCreateBtn")) $("idCreateBtn").addEventListener("click", createIdentity);
     if ($("idRefreshListBtn")) $("idRefreshListBtn").addEventListener("click", loadIdentities);
@@ -5006,7 +5036,7 @@
     });
     if ($("resultModalCopyOutBtn")) $("resultModalCopyOutBtn").addEventListener("click", () => { if (state.resultCtx && state.resultCtx.text) copyText(state.resultCtx.text); });
     if ($("resultModalAssignBtn")) {
-      $("resultModalAssignBtn").addEventListener("click", async () => {
+      $("resultModalAssignBtn").addEventListener("click", safeAsync(async () => {
         const uid = $("resultModalUserSelect") ? $("resultModalUserSelect").value : "";
         if (!uid) return;
         await api(`/api/identities/${encodeURIComponent(uid)}/update`, {
@@ -5016,10 +5046,10 @@
         await api(`/api/identities/${encodeURIComponent(uid)}/compile`, { method: "POST", body: "{}" });
         await loadIdentities();
         toast("Compiled & published to user identity ✓");
-      });
+      }));
     }
 
-    $("mOpenFileBtn").addEventListener("click", async () => {
+    $("mOpenFileBtn").addEventListener("click", safeAsync(async () => {
       const res = await api("/api/native/open-file", { method: "POST", body: "{}" });
       if (res.cancelled) return;
       if (res.content) {
@@ -5028,7 +5058,7 @@
         await generateMasque();
         toast("Imported JSON file ✓");
       }
-    });
+    }));
 
     $("mPasteBox").addEventListener("input", async () => {
       const txt = $("mPasteBox").value.trim();
@@ -5042,23 +5072,23 @@
       } catch (_) {}
     });
 
-    $("mVaultSelect").addEventListener("change", async () => {
+    $("mVaultSelect").addEventListener("change", safeAsync(async () => {
       const id = $("mVaultSelect").value;
       if (!id) return;
       const res = await api("/api/vault/select", { method: "POST", body: JSON.stringify({ id }) });
       fillKeyFields(res.key);
       await generateMasque();
-    });
+    }));
 
-    $("mVaultSaveBtn").addEventListener("click", async () => {
+    $("mVaultSaveBtn").addEventListener("click", safeAsync(async () => {
       const k = currentLiveKey();
       if (!k || !k.private_key || !k.endpoint_pub_key || !k.ipv4) return toast("Fill key fields first", true);
       await api("/api/vault", { method: "POST", body: JSON.stringify({ ...k, id: "", label: k.label || "Manual Key" }) });
       await loadVault();
       toast("Saved to Vault ✓");
-    });
+    }));
 
-    $("mVaultRenameBtn").addEventListener("click", async () => {
+    $("mVaultRenameBtn").addEventListener("click", safeAsync(async () => {
       const id = $("mVaultSelect").value;
       if (!id) return;
       const label = await askInputModal("Enter new label for this key:", state.activeKey ? state.activeKey.label : "");
@@ -5066,37 +5096,37 @@
       await api("/api/vault/rename", { method: "POST", body: JSON.stringify({ id, label }) });
       await loadVault();
       toast("Renamed ✓");
-    });
+    }));
 
-    $("mVaultExportBtn").addEventListener("click", async () => {
+    $("mVaultExportBtn").addEventListener("click", safeAsync(async () => {
       const id = $("mVaultSelect").value;
       if (!id) return;
       const res = await api(`/api/vault/${encodeURIComponent(id)}/export`);
       await saveNative(`usque-${id.slice(0, 8)}.json`, JSON.stringify(res.usque, null, 2));
-    });
+    }));
 
-    $("mVaultDeleteBtn").addEventListener("click", async () => {
+    $("mVaultDeleteBtn").addEventListener("click", safeAsync(async () => {
       const id = $("mVaultSelect").value;
       if (!id) return;
       await api("/api/vault/" + encodeURIComponent(id), { method: "DELETE" });
       await loadVault();
       await generateMasque();
-    });
+    }));
 
-    $("mRerollBtn").addEventListener("click", async () => {
+    $("mRerollBtn").addEventListener("click", safeAsync(async () => {
       const res = await api("/api/masque/reroll", { method: "POST", body: "{}" });
       state.randomSeed = res.random_seed;
       await generateMasque();
       toast("Re-rolled random IPs 🎲");
-    });
+    }));
 
-    $("mClearPinnedBtn").addEventListener("click", async () => {
+    $("mClearPinnedBtn").addEventListener("click", safeAsync(async () => {
       state.pinnedEndpoints = [];
       renderPinnedStatus();
       await generateMasque();
       await generateMixed();
       toast("Cleared pinned IPs");
-    });
+    }));
 
     let masqueMixTimer = 0;
     const queueMixedFromMasque = () => {
@@ -5296,11 +5326,11 @@
       renderLanternCards();
     });
     $("lCopySubBtn").addEventListener("click", () => copyText($("lSubUrl").textContent));
-    $("lCopySingboxBtn").addEventListener("click", async () => {
+    $("lCopySingboxBtn").addEventListener("click", safeAsync(async () => {
       const res = await fetch("/sub?mode=lantern&format=singbox" + subTokenParam());
       if (!res.ok) return toast(`Fetch failed (HTTP ${res.status})`, true);
       await copyText(await res.text());
-    });
+    }));
     document.querySelectorAll("[data-lclient]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const sub = $("lSubUrl").textContent;
@@ -5348,18 +5378,18 @@
     if ($("mixCoreVerifyBtn")) $("mixCoreVerifyBtn").addEventListener("click", verifyCurrentOutputWithCore);
     if ($("mixLiveTestBtn")) $("mixLiveTestBtn").addEventListener("click", runLiveTunnelTest);
     if ($("mixEnableLanBtn")) {
-      $("mixEnableLanBtn").addEventListener("click", async () => {
+      $("mixEnableLanBtn").addEventListener("click", safeAsync(async () => {
         if (!state.settings) return;
         const next = { ...state.settings, lan_share: true };
         const res = await api("/api/settings", { method: "POST", body: JSON.stringify(next) });
         state.settings = res.settings;
         if ($("sLanShare")) $("sLanShare").checked = true;
         toast("LAN Share فعال شد ✓ — برنامه را ری‌استارت کنید تا QR با IP شبکه ساخته شود");
-      });
+      }));
     }
     if ($("sDetectCoresBtn")) $("sDetectCoresBtn").addEventListener("click", detectCores);
     detectCores();
-    $("pinTop3Btn").addEventListener("click", async () => {
+    $("pinTop3Btn").addEventListener("click", safeAsync(async () => {
       state.pinnedEndpoints = state.lastScanResults.slice(0, 3).map((r) => ({
         server: r.host,
         port: String(r.port),
@@ -5371,7 +5401,7 @@
       await generateMixed();
       refreshVpnStatus();
       toast(`Pinned ${state.pinnedEndpoints.length} fastest MASQUE IPs 📌`);
-    });
+    }));
 
     $("importExtSubBtn").addEventListener("click", async () => {
       const url = $("extSubUrlInput").value.trim();
@@ -5386,14 +5416,14 @@
       } catch (e) { toast(e.message, true); }
     });
 
-    $("addCustomBtn").addEventListener("click", async () => {
+    $("addCustomBtn").addEventListener("click", safeAsync(async () => {
       const links = $("customLinksInput").value.trim();
       if (!links) return;
       const res = await api("/api/custom", { method: "POST", body: JSON.stringify({ links }) });
       $("customLinksInput").value = "";
       await loadCustomNodes();
       toast(`Added ${res.added} node(s)`);
-    });
+    }));
 
     // Settings, Backup & Diagnostics
     if ($("sGenTokenBtn")) {
@@ -5409,7 +5439,13 @@
     if ($("sAppearance")) {
       $("sAppearance").addEventListener("change", (e) => applyAppearance(e.target.value));
     }
-    $("saveSettingsBtn").addEventListener("click", async () => {
+    if ($("sLang")) {
+      $("sLang").addEventListener("change", (e) => applyLang(e.target.value));
+    }
+    if ($("sUiScale")) {
+      $("sUiScale").addEventListener("change", (e) => applyUiScale(e.target.value));
+    }
+    $("saveSettingsBtn").addEventListener("click", safeAsync(async () => {
       const next = {
         ...state.settings,
         theme: $("sTheme").value,
@@ -5434,19 +5470,19 @@
       applyLang(state.settings.lang);
       updateSubUrls();
       toast("Settings Saved ✓");
-    });
+    }));
 
     $("openDataDirBtn").addEventListener("click", () => api("/api/native/open-data-dir", { method: "POST", body: "{}" }));
     if ($("sRefreshDiagBtn")) $("sRefreshDiagBtn").addEventListener("click", () => loadDiagnostics().then(() => toast("Diagnostics refreshed ✓")));
-    $("clearAuditBtn").addEventListener("click", async () => {
+    $("clearAuditBtn").addEventListener("click", safeAsync(async () => {
       await api("/api/audit/clear", { method: "POST", body: "{}" });
       await loadDiagnostics();
       toast("Audit log cleared");
-    });
-    $("backupExportBtn").addEventListener("click", async () => {
+    }));
+    $("backupExportBtn").addEventListener("click", safeAsync(async () => {
       const res = await api("/api/backup/export");
       await saveNative("masque-lantern-backup.json", JSON.stringify(res.backup, null, 2));
-    });
+    }));
     $("backupImportBtn").addEventListener("click", async () => {
       const res = await api("/api/native/open-file", { method: "POST", body: "{}" });
       if (res.cancelled || !res.content) return;
@@ -5459,31 +5495,35 @@
           applyLang(state.settings.lang || "fa");
           applyTheme(state.settings.theme || "dark");
           applyAppearance(state.settings.appearance || "liquid_glass");
+          applyUiScale(state.settings.ui_scale || "auto");
           if ($("sPort")) $("sPort").value = state.settings.port || 8787;
           if ($("sAutoRefresh")) $("sAutoRefresh").value = state.settings.auto_refresh_mins ?? 15;
+          if ($("sLanternSource")) $("sLanternSource").value = state.settings.lantern_source || "all";
+          if ($("sCustomLanternUrl")) $("sCustomLanternUrl").value = state.settings.custom_lantern_url || "";
           if ($("sSubToken")) $("sSubToken").value = state.settings.sub_token || "";
           if ($("sCoreBinDir")) $("sCoreBinDir").value = state.settings.core_bin_dir || "";
           if ($("sLanShare")) $("sLanShare").checked = !!state.settings.lan_share;
           if ($("sCloseTray")) $("sCloseTray").checked = !!state.settings.close_to_tray;
           if ($("sAutostart")) $("sAutostart").checked = !!state.settings.autostart;
         }
-        await Promise.all([loadVault(), loadCustomNodes(), loadProfiles(), loadSnapshots(), loadIdentities()]);
+        await Promise.all([loadVault(), loadCustomNodes(), loadProfiles(), loadSnapshots(), loadIdentities(), loadChainedSubs()]);
         if (msNew && msNew.settings) {
           applyMixedSettingsToUI(msNew.settings);
         }
         updateTopology();
         updateSubUrls();
         await generateMixed(false);
+        refreshVpnStatus();
         toast("Backup Restored ✓");
       } catch (e) { toast("Invalid backup file: " + e.message, true); }
     });
     if ($("runSelfTestBtn")) {
       $("runSelfTestBtn").addEventListener("click", runR7SelfTest);
     }
-    $("exportDiagBtn").addEventListener("click", async () => {
+    $("exportDiagBtn").addEventListener("click", safeAsync(async () => {
       const diag = await api("/api/diagnostics");
       await saveNative("masque-lantern-diagnostics.json", JSON.stringify(diag, null, 2));
-    });
+    }));
 
     // Drag & Drop .json / .txt anywhere on the window
     document.addEventListener("dragover", (e) => { e.preventDefault(); $("dropOverlay").hidden = false; });
@@ -5512,7 +5552,14 @@
 
     // Keyboard shortcuts
     document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape") { closeMobileDrawer(); $("cmdModal").hidden = true; $("nodeModal").hidden = true; if ($("inputModal")) $("inputModal").hidden = true; if ($("resultModal")) $("resultModal").hidden = true; }
+      if (e.key === "Escape") {
+        closeMobileDrawer();
+        $("cmdModal").hidden = true;
+        $("nodeModal").hidden = true;
+        if (activeInputCancel) activeInputCancel();
+        else if ($("inputModal")) $("inputModal").hidden = true;
+        if ($("resultModal")) $("resultModal").hidden = true;
+      }
       if (e.ctrlKey && e.key.toLowerCase() === "k") { e.preventDefault(); openCmdPalette(); }
       if (e.ctrlKey && e.key === "1") { e.preventDefault(); switchTab("vpn"); }
       if (e.ctrlKey && e.key === "2") { e.preventDefault(); switchTab("mixed"); }
