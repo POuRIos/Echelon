@@ -9,10 +9,10 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Release-v1.5.0--prerelease-0ea5e9.svg?style=flat-square" alt="v1.5.0 Pre-Release" />
+  <a href="https://github.com/POuRIos/Echelon/releases/tag/v1.5.0"><img src="https://img.shields.io/badge/Release-v1.5.0--prerelease-0ea5e9.svg?style=flat-square" alt="v1.5.0 Pre-Release" /></a>
   <img src="https://img.shields.io/badge/Built%20With-Rust%202021%20%2B%20WebView2-f97316.svg?style=flat-square" alt="Built With Rust 2021 + WebView2" />
   <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20x64-0284c7.svg?style=flat-square" alt="Windows 10/11 x64" />
-  <img src="https://img.shields.io/badge/License-MIT-10b981.svg?style=flat-square" alt="MIT License" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-10b981.svg?style=flat-square" alt="MIT License" /></a>
 </p>
 
 <p align="center">
@@ -130,7 +130,7 @@ Echelon is written in **Rust (Edition 2021)** with strict memory safety, `LTO = 
 
 ## Quick Start (Windows 10 / 11 x64 Pre-Release)
 
-1. Download **`Echelon-v1.5.0-win64.zip`** from the **Releases (Pre-Release `v1.5.0`)** section.
+1. Download **[`Echelon-v1.5.0-win64.zip`](https://github.com/POuRIos/Echelon/releases/download/v1.5.0/Echelon-v1.5.0-win64.zip)** from the **[Releases (Pre-Release `v1.5.0`)](https://github.com/POuRIos/Echelon/releases/tag/v1.5.0)** page.
 2. Extract all files into a dedicated folder (keep `Echelon.exe`, `WebView2Loader.dll`, and `wintun.dll` together in the same directory).
 3. Run **`Echelon.exe`**:
    - Standard user launch supports **System Proxy** and **Local Port Only** modes immediately.
@@ -150,6 +150,9 @@ Echelon is written in **Rust (Edition 2021)** with strict memory safety, `LTO = 
 
 ### Test & Build
 ```powershell
+git clone https://github.com/POuRIos/Echelon.git
+cd Echelon
+
 # Run all 17 integration & unit test suites
 cargo test --no-fail-fast
 
