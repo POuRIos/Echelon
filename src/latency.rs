@@ -8,8 +8,9 @@ use crate::models::{
 use rand::Rng;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -73,9 +74,75 @@ pub fn colo_to_region(colo: &str) -> Option<&'static str> {
     }
 }
 
+static DIRECT_PROBE_BYPASS: AtomicBool = AtomicBool::new(true);
+static HARSH_NETWORK_MODE: AtomicBool = AtomicBool::new(true);
+
+pub fn set_direct_probe_bypass(v: bool) {
+    DIRECT_PROBE_BYPASS.store(v, Ordering::Relaxed);
+}
+
+pub fn is_direct_probe_bypass() -> bool {
+    DIRECT_PROBE_BYPASS.load(Ordering::Relaxed)
+}
+
+pub fn set_harsh_network_mode(v: bool) {
+    HARSH_NETWORK_MODE.store(v, Ordering::Relaxed);
+}
+
+pub fn is_harsh_network_mode() -> bool {
+    HARSH_NETWORK_MODE.load(Ordering::Relaxed)
+}
+
+pub fn is_iran_dns_sinkhole(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            (o[0] == 10 && o[1] == 10 && o[2] == 34)
+                || v4.is_unspecified()
+                || v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+        }
+        IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified(),
+    }
+}
+
+pub fn build_probe_http_client(timeout_ms: u64, direct_bypass: bool) -> reqwest::Client {
+    let mut builder = reqwest::Client::builder()
+        .timeout(Duration::from_millis(timeout_ms.max(1500)))
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent(concat!("AetherGlass/", env!("CARGO_PKG_VERSION")));
+    if direct_bypass {
+        builder = builder.no_proxy();
+        if let Some(ip_str) = crate::win_native::detect_physical_egress().ipv4 {
+            if let Ok(v4) = ip_str.parse::<Ipv4Addr>() {
+                builder = builder.local_address(Some(IpAddr::V4(v4)));
+            }
+        }
+    }
+    builder.build().unwrap_or_else(|_| reqwest::Client::new())
+}
+
 static SHARED_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+static SHARED_DIRECT_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 
 fn shared_http_client() -> Result<&'static reqwest::Client, String> {
+    if is_direct_probe_bypass() {
+        if let Some(c) = SHARED_DIRECT_HTTP_CLIENT.get() {
+            return Ok(c);
+        }
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .user_agent(concat!("AetherGlass/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|e| e.to_string())?;
+        let _ = SHARED_DIRECT_HTTP_CLIENT.set(client);
+        return Ok(SHARED_DIRECT_HTTP_CLIENT
+            .get()
+            .expect("initialized direct shared client"));
+    }
     if let Some(c) = SHARED_HTTP_CLIENT.get() {
         return Ok(c);
     }
@@ -89,28 +156,163 @@ fn shared_http_client() -> Result<&'static reqwest::Client, String> {
     Ok(SHARED_HTTP_CLIENT.get().expect("initialized shared client"))
 }
 
+pub async fn resolve_host_unpoisoned(host: &str, port: u16, direct_bypass: bool) -> Vec<SocketAddr> {
+    let clean = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if clean.is_empty() {
+        return Vec::new();
+    }
+    if let Ok(ip) = clean.parse::<IpAddr>() {
+        return vec![SocketAddr::new(ip, port)];
+    }
+    if clean.eq_ignore_ascii_case("localhost") {
+        return vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)];
+    }
+    if let Ok(Ok(addrs)) = tokio::time::timeout(
+        Duration::from_millis(1500),
+        lookup_host((clean, port)),
+    )
+    .await
+    {
+        let valid: Vec<SocketAddr> = addrs
+            .filter(|sa| !is_iran_dns_sinkhole(sa.ip()))
+            .collect();
+        if !valid.is_empty() {
+            return valid;
+        }
+    }
+    // Fallback to direct DoH JSON over numeric IPs (bypasses ISP DNS hijacking & sinkholes)
+    let client = build_probe_http_client(2500, direct_bypass);
+    for doh in [
+        format!("https://1.1.1.1/dns-query?name={clean}&type=A"),
+        format!("https://1.0.0.1/dns-query?name={clean}&type=A"),
+        format!("https://9.9.9.9:5053/dns-query?name={clean}&type=A"),
+    ] {
+        if let Ok(resp) = client
+            .get(&doh)
+            .header("Accept", "application/dns-json")
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(val) = resp.json::<Value>().await {
+                    let mut resolved = Vec::new();
+                    if let Some(answers) = val.get("Answer").and_then(|v| v.as_array()) {
+                        for ans in answers {
+                            if ans.get("type").and_then(|t| t.as_u64()) == Some(1) {
+                                if let Some(data) = ans.get("data").and_then(|d| d.as_str()) {
+                                    if let Ok(ip) = data.trim().parse::<IpAddr>() {
+                                        if !is_iran_dns_sinkhole(ip) {
+                                            resolved.push(SocketAddr::new(ip, port));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !resolved.is_empty() {
+                        return resolved;
+                    }
+                }
+            }
+        }
+    }
+    Vec::new()
+}
+
+fn split_host_port_target(target: &str) -> Option<(String, u16)> {
+    let t = target.trim();
+    if let Ok(sa) = t.parse::<SocketAddr>() {
+        return Some((sa.ip().to_string(), sa.port()));
+    }
+    if let Some(rest) = t.strip_prefix('[') {
+        let (h, p_part) = rest.split_once("]:")?;
+        let p = p_part.parse::<u16>().ok()?;
+        return Some((h.to_string(), p));
+    }
+    let (h, p_str) = t.rsplit_once(':')?;
+    let p = p_str.parse::<u16>().ok()?;
+    Some((h.to_string(), p))
+}
+
+pub async fn connect_tcp_probe(
+    target: &str,
+    timeout_ms: u64,
+    direct_bypass: bool,
+) -> Result<TcpStream, String> {
+    let remote = if let Ok(sa) = target.trim().parse::<SocketAddr>() {
+        sa
+    } else if let Some((h, p)) = split_host_port_target(target) {
+        let addrs = resolve_host_unpoisoned(&h, p, direct_bypass).await;
+        addrs
+            .into_iter()
+            .next()
+            .ok_or_else(|| format!("DNS resolution failed for {target}"))?
+    } else {
+        return Err(format!("Invalid target {target}"));
+    };
+
+    if direct_bypass && !remote.ip().is_loopback() && remote.is_ipv4() {
+        let egress = crate::win_native::detect_physical_egress();
+        if let Some(v4) = egress.ipv4.as_deref().and_then(|s| s.parse::<Ipv4Addr>().ok()) {
+            if let Ok(sock) = tokio::net::TcpSocket::new_v4() {
+                if sock.bind(SocketAddr::new(IpAddr::V4(v4), 0)).is_ok() {
+                    #[cfg(windows)]
+                    if let Some(if_idx) = egress.if_index {
+                        use std::os::windows::io::AsRawSocket;
+                        crate::win_native::bind_socket_to_physical_if(sock.as_raw_socket(), if_idx);
+                    }
+                    if let Ok(Ok(stream)) = tokio::time::timeout(
+                        Duration::from_millis(timeout_ms),
+                        sock.connect(remote),
+                    )
+                    .await
+                    {
+                        return Ok(stream);
+                    }
+                }
+            }
+        }
+    }
+
+    tokio::time::timeout(Duration::from_millis(timeout_ms), TcpStream::connect(remote))
+        .await
+        .map_err(|_| format!("timeout ({timeout_ms}ms)"))?
+        .map_err(|e| e.to_string())
+}
+
+pub async fn bind_udp_probe(target_is_v6: bool, direct_bypass: bool) -> Result<UdpSocket, String> {
+    if !target_is_v6 && direct_bypass {
+        let egress = crate::win_native::detect_physical_egress();
+        if let Some(v4) = egress.ipv4.as_deref().and_then(|s| s.parse::<Ipv4Addr>().ok()) {
+            if let Ok(sock) = UdpSocket::bind(SocketAddr::new(IpAddr::V4(v4), 0)).await {
+                #[cfg(windows)]
+                if let Some(if_idx) = egress.if_index {
+                    use std::os::windows::io::AsRawSocket;
+                    crate::win_native::bind_socket_to_physical_if(sock.as_raw_socket(), if_idx);
+                }
+                return Ok(sock);
+            }
+        }
+    }
+    let bind_addr = if target_is_v6 { "[::]:0" } else { "0.0.0.0:0" };
+    UdpSocket::bind(bind_addr)
+        .await
+        .map_err(|e| format!("UDP bind failed: {e}"))
+}
+
 pub fn is_valid_quic_vn_packet(buf: &[u8]) -> bool {
     buf.len() >= 7 && (buf[0] & 0x80) != 0 && buf[1..5] == [0, 0, 0, 0]
 }
 
 pub async fn probe_quic(host: &str, port: u16, timeout_ms: u64) -> Result<u64, String> {
-    let addrs: Vec<SocketAddr> = lookup_host((host, port))
-        .await
-        .map_err(|e| format!("DNS lookup failed: {e}"))?
-        .collect();
+    let direct_bypass = is_direct_probe_bypass();
+    let addrs = resolve_host_unpoisoned(host, port, direct_bypass).await;
     let remote = addrs
         .into_iter()
         .next()
-        .ok_or_else(|| "No address resolved".to_string())?;
+        .ok_or_else(|| "DNS lookup failed: No address resolved".to_string())?;
 
-    let bind_addr = if remote.is_ipv6() {
-        "[::]:0"
-    } else {
-        "0.0.0.0:0"
-    };
-    let sock = UdpSocket::bind(bind_addr)
-        .await
-        .map_err(|e| format!("UDP bind failed: {e}"))?;
+    let sock = bind_udp_probe(remote.is_ipv6(), direct_bypass && !remote.ip().is_loopback()).await?;
     sock.connect(remote)
         .await
         .map_err(|e| format!("UDP connect failed: {e}"))?;
@@ -220,7 +422,7 @@ pub async fn socks5_http_get(
 ) -> Result<(u16, String, u64), String> {
     let socks_addr = format_sock_addr(socks_host.trim(), socks_port);
     let fut = async move {
-        let mut stream = TcpStream::connect(&socks_addr)
+        let mut stream = connect_tcp_probe(&socks_addr, timeout_ms, is_direct_probe_bypass())
             .await
             .map_err(|e| format!("SOCKS5 connect failed ({socks_addr}): {e}"))?;
 
@@ -419,7 +621,7 @@ pub async fn http_proxy_get(
 ) -> Result<(u16, String, u64), String> {
     let proxy_addr = format_sock_addr(proxy_host.trim(), proxy_port);
     let fut = async move {
-        let mut stream = TcpStream::connect(&proxy_addr)
+        let mut stream = connect_tcp_probe(&proxy_addr, timeout_ms, is_direct_probe_bypass())
             .await
             .map_err(|e| format!("HTTP proxy connect failed ({proxy_addr}): {e}"))?;
 
@@ -843,8 +1045,9 @@ pub async fn run_precision_latency_probes(
                 for i in 0..3u8 {
                     made_attempts += 1;
                     let start = Instant::now();
-                    match tokio::time::timeout(Duration::from_millis(2200), TcpStream::connect(&addr)).await {
-                        Ok(Ok(stream)) => {
+                    let tcp_tmo = if is_harsh_network_mode() { 3200 } else { 2200 };
+                    match connect_tcp_probe(&addr, tcp_tmo, is_direct_probe_bypass()).await {
+                        Ok(stream) => {
                             drop(stream);
                             let ms = start.elapsed().as_millis().max(1) as u64;
                             samples.push(ms);
@@ -852,14 +1055,8 @@ pub async fn run_precision_latency_probes(
                                 break;
                             }
                         }
-                        Ok(Err(e)) => {
-                            last_err = Some(e.to_string());
-                            if i == 0 {
-                                break;
-                            }
-                        }
-                        Err(_) => {
-                            last_err = Some("timeout (2.2s)".into());
+                        Err(e) => {
+                            last_err = Some(e);
                             if i == 0 {
                                 break;
                             }
@@ -2420,8 +2617,8 @@ async fn probe_tcp(name: &str, host: &str, port: u16, timeout_ms: u64) -> DeepCh
         format!("{host}:{port}")
     };
     let t0 = Instant::now();
-    match tokio::time::timeout(Duration::from_millis(timeout_ms), TcpStream::connect(&addr)).await {
-        Ok(Ok(s)) => {
+    match connect_tcp_probe(&addr, timeout_ms, is_direct_probe_bypass()).await {
+        Ok(s) => {
             drop(s);
             DeepCheckProbe {
                 name: name.into(),
@@ -2433,22 +2630,13 @@ async fn probe_tcp(name: &str, host: &str, port: u16, timeout_ms: u64) -> DeepCh
                 tls_verified: false,
             }
         }
-        Ok(Err(e)) => DeepCheckProbe {
+        Err(e) => DeepCheckProbe {
             name: name.into(),
             target: addr,
             transport: "tcp".into(),
             ok: false,
             latency_ms: None,
-            detail: e.to_string(),
-            tls_verified: false,
-        },
-        Err(_) => DeepCheckProbe {
-            name: name.into(),
-            target: addr,
-            transport: "tcp".into(),
-            ok: false,
-            latency_ms: None,
-            detail: format!("timeout ({timeout_ms}ms)"),
+            detail: e,
             tls_verified: false,
         },
     }
@@ -2663,7 +2851,7 @@ pub async fn probe_tls_sni_handshake(
     let t0 = Instant::now();
     let fut = async move {
         let addr_str = format_sock_addr(&ep, port);
-        let mut stream = TcpStream::connect(&addr_str)
+        let mut stream = connect_tcp_probe(&addr_str, timeout_ms, is_direct_probe_bypass())
             .await
             .map_err(|e| format!("TCP connect failed: {e}"))?;
         let hello = build_tls_client_hello(&sni_str);
@@ -2731,18 +2919,30 @@ pub async fn scan_cloudflare_sni_and_ports(endpoint: Option<&str>, mode: &str) -
         .to_string();
     let sem = Arc::new(Semaphore::new(8));
 
-    let port_list: &[u16] = &[443, 8443, 4443, 8095, 500, 1701, 4500];
+    let port_list: &[u16] = &[443, 8443, 2053, 2083, 2087, 2096, 4443, 8095];
     let mut port_futs = Vec::with_capacity(port_list.len());
+    let harsh = is_harsh_network_mode();
     for &p in port_list {
         let sem_c = sem.clone();
         let ep_c = ep.clone();
-        let is_white = matches!(p, 443 | 8443 | 4443);
+        let is_white = matches!(p, 443 | 8443 | 2053 | 2083 | 2087 | 2096 | 4443);
         port_futs.push(tokio::spawn(async move {
             let _permit = sem_c.acquire_owned().await;
-            let (tcp_res, quic_res) = tokio::join!(
+            let (mut tcp_res, quic_res) = tokio::join!(
                 probe_tls_sni_handshake(&ep_c, p, "consumer-masque.cloudflareclient.com", 3000),
                 probe_quic(&ep_c, p, 2200)
             );
+            let mut unlocked_by_sni: Option<String> = None;
+            if harsh && !tcp_res["ok"].as_bool().unwrap_or(false) {
+                for fallback_sni in ["chatgpt.com", "varzesh3.com"] {
+                    let alt = probe_tls_sni_handshake(&ep_c, p, fallback_sni, 2800).await;
+                    if alt["ok"].as_bool().unwrap_or(false) {
+                        unlocked_by_sni = Some(fallback_sni.to_string());
+                        tcp_res = alt;
+                        break;
+                    }
+                }
+            }
             let tcp_ok = tcp_res["ok"].as_bool().unwrap_or(false);
             let tcp_ms = tcp_res["rtt_ms"].as_u64();
             let (quic_ok, quic_ms) = match quic_res {
@@ -2756,6 +2956,7 @@ pub async fn scan_cloudflare_sni_and_ports(endpoint: Option<&str>, mode: &str) -
                 "h2_ms": tcp_ms,
                 "h3_ok": quic_ok,
                 "h3_ms": quic_ms,
+                "unlocked_by_sni": unlocked_by_sni,
                 "status": tcp_res["status"],
             })
         }));
@@ -3014,16 +3215,59 @@ pub async fn scan_clean_cloudflare_ips(
         }
     }
 
+    let mut rescue_pass_used = false;
+    let mut recommended_sni: Option<String> = None;
+    let has_non_loopback_fail = stage1_fail.iter().any(|(t, _)| !t.host.starts_with("127."));
+    if !use_h3
+        && is_harsh_network_mode()
+        && stage1_ok.len() < 4
+        && clean_sni == "consumer-masque.cloudflareclient.com"
+        && has_non_loopback_fail
+    {
+        rescue_pass_used = true;
+        let sem_r = Arc::new(Semaphore::new(16));
+        let rescue_snis = ["chatgpt.com", "varzesh3.com", "speedtest.net"];
+        let mut r_handles = Vec::new();
+        for (idx, (t, _)) in stage1_fail.iter().filter(|(t, _)| !t.host.starts_with("127.")).take(32).enumerate() {
+            let sem_c = sem_r.clone();
+            let mut t_clone = t.clone();
+            if idx % 3 == 1 && t_clone.port == 443 {
+                t_clone.port = 8443;
+            } else if idx % 3 == 2 && t_clone.port == 443 {
+                t_clone.port = 2053;
+            }
+            let alt_sni = rescue_snis[idx % rescue_snis.len()];
+            r_handles.push(tokio::spawn(async move {
+                let _g = sem_c.acquire().await.ok();
+                let res = probe_tls_sni_handshake(&t_clone.host, t_clone.port, alt_sni, 3200).await;
+                if res["ok"].as_bool().unwrap_or(false) {
+                    Some((t_clone, res["rtt_ms"].as_u64().unwrap_or(999), alt_sni.to_string()))
+                } else {
+                    None
+                }
+            }));
+        }
+        for h in r_handles {
+            if let Ok(Some((t_ok, ms, sni_ok))) = h.await {
+                if recommended_sni.is_none() {
+                    recommended_sni = Some(sni_ok);
+                }
+                stage1_ok.push((t_ok, ms));
+            }
+        }
+    }
+
     stage1_ok.sort_by_key(|(_, ms)| *ms);
     let stage1_passed = stage1_ok.len();
     let top_survivors: Vec<(LatencyTarget, u64)> = stage1_ok.into_iter().take(24).collect();
+    let effective_sni = recommended_sni.as_deref().unwrap_or(clean_sni).to_string();
 
     // Stage 2: 3 additional stability samples on top 24 survivors (4 total samples)
     let sem2 = Arc::new(Semaphore::new(12));
     let mut stage2_handles = Vec::with_capacity(top_survivors.len());
     for (target, first_ms) in top_survivors {
         let permit = sem2.clone();
-        let sni_c = clean_sni.to_string();
+        let sni_c = effective_sni.clone();
         stage2_handles.push(tokio::spawn(async move {
             let _guard = permit.acquire().await.ok();
             let mut samples = vec![first_ms];
@@ -3126,7 +3370,10 @@ pub async fn scan_clean_cloudflare_ips(
     json!({
         "ok": true,
         "mode": mode,
-        "sni": clean_sni,
+        "sni": effective_sni,
+        "rescue_pass_used": rescue_pass_used,
+        "recommended_sni": recommended_sni,
+        "direct_bypass": is_direct_probe_bypass(),
         "scanned_total": scanned_total,
         "stage1_passed": stage1_passed,
         "clean_found": clean_found,

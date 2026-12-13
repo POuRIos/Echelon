@@ -214,6 +214,30 @@ fn push_parsed_link(
     }
 }
 
+async fn fetch_first_working_text(client: &reqwest::Client, urls: &[String]) -> Option<String> {
+    for u in urls {
+        if let Ok(resp) = client.get(u).send().await {
+            if resp.status().is_success() {
+                if let Ok(txt) = resp.text().await {
+                    if !txt.trim().is_empty() {
+                        return Some(txt);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn github_cdn_mirrors(repo: &str, path: &str) -> Vec<String> {
+    vec![
+        format!("https://cdn.jsdelivr.net/gh/{repo}@main/{path}"),
+        format!("https://fastly.jsdelivr.net/gh/{repo}@main/{path}"),
+        format!("https://testingcf.jsdelivr.net/gh/{repo}@main/{path}"),
+        format!("https://raw.githubusercontent.com/{repo}/main/{path}"),
+    ]
+}
+
 async fn fetch_country_candidates(
     client: &reqwest::Client,
     cc: &str,
@@ -222,79 +246,61 @@ async fn fetch_country_candidates(
     let mut seen = HashSet::new();
     let mut sources_used = Vec::new();
 
-    // 1. SoliSpirit country list
+    // 1. SoliSpirit country list (4 CDN mirrors)
     let solispirit_fut = async {
         let Some(fname) = solispirit_country_file(cc) else {
             return Vec::new();
         };
-        for url in [
-            format!("https://cdn.jsdelivr.net/gh/SoliSpirit/v2ray-configs@main/Countries/{fname}.txt"),
-            format!("https://raw.githubusercontent.com/SoliSpirit/v2ray-configs/main/Countries/{fname}.txt"),
-        ] {
-            if let Ok(resp) = client.get(&url).send().await {
-                if resp.status().is_success() {
-                    if let Ok(txt) = resp.text().await {
-                        return txt.lines().take(60).map(str::to_string).collect();
-                    }
-                }
-            }
-        }
-        Vec::new()
+        let urls = github_cdn_mirrors("SoliSpirit/v2ray-configs", &format!("Countries/{fname}.txt"));
+        fetch_first_working_text(client, &urls)
+            .await
+            .map(|t| t.lines().take(60).map(str::to_string).collect())
+            .unwrap_or_default()
     };
 
-    // 2. rzashakeri country list
+    // 2. rzashakeri country list (4 CDN mirrors)
     let rz_fut = async {
         if !rzashakeri_supported(cc) {
             return Vec::new();
         }
-        let url = format!("https://cdn.jsdelivr.net/gh/rzashakeri/v2ray-configs@main/configs/countries/{cc}.txt");
-        if let Ok(resp) = client.get(&url).send().await {
-            if resp.status().is_success() {
-                if let Ok(txt) = resp.text().await {
-                    return txt.lines().take(50).map(str::to_string).collect();
-                }
-            }
-        }
-        Vec::new()
+        let urls = github_cdn_mirrors("rzashakeri/v2ray-configs", &format!("configs/countries/{cc}.txt"));
+        fetch_first_working_text(client, &urls)
+            .await
+            .map(|t| t.lines().take(50).map(str::to_string).collect())
+            .unwrap_or_default()
     };
 
-    // 3. silentshsh country list
+    // 3. silentshsh country list (4 CDN mirrors)
     let silent_fut = async {
         let Some(fname) = silentshsh_country_file(cc) else {
             return Vec::new();
         };
-        let url = format!("https://cdn.jsdelivr.net/gh/silentshsh/free-v2ray-configs-by-country@main/{fname}.txt");
-        if let Ok(resp) = client.get(&url).send().await {
-            if resp.status().is_success() {
-                if let Ok(txt) = resp.text().await {
-                    return txt.lines().take(50).map(str::to_string).collect();
-                }
-            }
-        }
-        Vec::new()
+        let urls = github_cdn_mirrors("silentshsh/free-v2ray-configs-by-country", &format!("{fname}.txt"));
+        fetch_first_working_text(client, &urls)
+            .await
+            .map(|t| t.lines().take(50).map(str::to_string).collect())
+            .unwrap_or_default()
     };
 
-    // 4. Proxifly JSON (socks5/http/https only)
+    // 4. Proxifly JSON (socks5/http/https via 4 CDN mirrors)
     let proxifly_fut = async {
-        let url = format!("https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/countries/{cc}/data.json");
+        let urls = github_cdn_mirrors("proxifly/free-proxy-list", &format!("proxies/countries/{cc}/data.json"));
         let mut items: Vec<(String, String, u16)> = Vec::new();
-        if let Ok(resp) = client.get(&url).send().await {
-            if resp.status().is_success() {
-                if let Ok(arr) = resp.json::<Vec<Value>>().await {
-                    for x in arr.into_iter().take(40) {
-                        let proto = x
-                            .get("protocol")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_ascii_lowercase();
-                        if !matches!(proto.as_str(), "socks5" | "http" | "https") {
-                            continue;
-                        }
-                        let ip = x.get("ip").and_then(|v| v.as_str()).unwrap_or("").trim();
-                        let port = x.get("port").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
-                        if !ip.is_empty() && port > 0 {
-                            items.push((proto, ip.to_string(), port));
-                        }
+        if let Some(txt) = fetch_first_working_text(client, &urls).await {
+            if let Ok(arr) = serde_json::from_str::<Vec<Value>>(&txt) {
+                for x in arr.into_iter().take(40) {
+                    let proto = x
+                        .get("protocol")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if !matches!(proto.as_str(), "socks5" | "http" | "https") {
+                        continue;
+                    }
+                    let ip = x.get("ip").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    let port = x.get("port").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
+                    if !ip.is_empty() && port > 0 {
+                        items.push((proto, ip.to_string(), port));
                     }
                 }
             }
@@ -424,34 +430,46 @@ async fn fetch_country_candidates(
         }
     }
 
-    // 7. If few encrypted V2Ray candidates were found (e.g. QA, OM, SA, BH, KW, TR), scan barry-far aggregator
+    // 7. If few encrypted V2Ray candidates were found (e.g. QA, OM, SA, BH, KW, TR), scan barry-far & mahdibland aggregators via multi-CDN mirrors
     let encrypted_count = out
         .iter()
         .filter(|c| protocol_priority(&c.protocol) <= 1)
         .count();
     let kws = country_keywords(cc);
     if encrypted_count < 4 && !kws.is_empty() {
-        if let Ok(resp) = client
-            .get("https://cdn.jsdelivr.net/gh/barry-far/V2ray-Config@main/All_Configs_Sub.txt")
-            .send()
-            .await
-        {
-            if resp.status().is_success() {
-                if let Ok(txt) = resp.text().await {
-                    let mut matched = 0usize;
-                    for line in txt.lines() {
-                        let lower = line.to_ascii_lowercase();
-                        if kws.iter().any(|kw| line.contains(kw) || lower.contains(kw)) {
-                            push_parsed_link(&mut out, &mut seen, line, "barry-far", cc);
-                            matched += 1;
-                            if matched >= 25 {
-                                break;
-                            }
+        let bf_urls = github_cdn_mirrors("barry-far/V2ray-Config", "All_Configs_Sub.txt");
+        let mut matched = 0usize;
+        if let Some(txt) = fetch_first_working_text(&client, &bf_urls).await {
+            for line in txt.lines() {
+                let lower = line.to_ascii_lowercase();
+                if kws.iter().any(|kw| line.contains(kw) || lower.contains(kw)) {
+                    push_parsed_link(&mut out, &mut seen, line, "barry-far", cc);
+                    matched += 1;
+                    if matched >= 25 {
+                        break;
+                    }
+                }
+            }
+            if matched > 0 {
+                sources_used.push("barry-far".into());
+            }
+        }
+        if matched < 16 {
+            let mb_urls = github_cdn_mirrors("mahdibland/V2RayAggregator", "sub/sub_merge.txt");
+            if let Some(txt) = fetch_first_working_text(&client, &mb_urls).await {
+                let mut mb_matched = 0usize;
+                for line in txt.lines() {
+                    let lower = line.to_ascii_lowercase();
+                    if kws.iter().any(|kw| line.contains(kw) || lower.contains(kw)) {
+                        push_parsed_link(&mut out, &mut seen, line, "mahdibland", cc);
+                        mb_matched += 1;
+                        if mb_matched >= 20 {
+                            break;
                         }
                     }
-                    if matched > 0 {
-                        sources_used.push("barry-far".into());
-                    }
+                }
+                if mb_matched > 0 {
+                    sources_used.push("mahdibland".into());
                 }
             }
         }
@@ -491,38 +509,42 @@ async fn probe_candidate(c: RawCandidate) -> Option<ProbedCandidate> {
             Err(_) => None,
         },
         _ => {
-            // VLESS / VMess / Trojan / Shadowsocks TCP handshake RTT check
+            // VLESS / VMess / Trojan / Shadowsocks direct TCP handshake RTT check
             let addr = format!("{}:{}", c.host, c.port);
-            match tokio::time::timeout(
-                Duration::from_millis(2600),
-                tokio::net::TcpStream::connect(&addr),
+            let tmo = if crate::latency::is_harsh_network_mode() {
+                3400
+            } else {
+                2600
+            };
+            if crate::latency::connect_tcp_probe(
+                &addr,
+                tmo,
+                crate::latency::is_direct_probe_bypass(),
             )
             .await
+            .is_ok()
             {
-                Ok(Ok(_)) => Some(ProbedCandidate {
+                Some(ProbedCandidate {
                     raw: c,
                     ping_ms: (t0.elapsed().as_millis() as u64).max(1),
-                }),
-                _ => None,
+                })
+            } else {
+                None
             }
         }
     }
 }
 
 async fn resolve_ipv4_for_geoip(host: &str) -> Option<String> {
-    if let Ok(ip) = host.trim().parse::<IpAddr>() {
-        return Some(ip.to_string());
-    }
-    if let Ok(Ok(addrs)) = tokio::time::timeout(
-        Duration::from_millis(1800),
-        tokio::net::lookup_host((host.trim(), 443u16)),
+    let addrs = crate::latency::resolve_host_unpoisoned(
+        host.trim(),
+        443,
+        crate::latency::is_direct_probe_bypass(),
     )
-    .await
-    {
-        for sa in addrs {
-            if sa.is_ipv4() {
-                return Some(sa.ip().to_string());
-            }
+    .await;
+    for sa in addrs {
+        if sa.is_ipv4() {
+            return Some(sa.ip().to_string());
         }
     }
     None
@@ -566,6 +588,51 @@ async fn batch_geoip_lookup(
         }
     }
 
+    if ip_info.is_empty() {
+        for ip in unique_ips.iter().take(12) {
+            if let Ok(resp) = client
+                .get(format!("https://ipwho.is/{ip}"))
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(v) = resp.json::<Value>().await {
+                        if v.get("success").and_then(|b| b.as_bool()) == Some(true) {
+                            let cc = v
+                                .get("country_code")
+                                .and_then(|s| s.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let city = v
+                                .get("city")
+                                .and_then(|s| s.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let isp = v
+                                .get("connection")
+                                .and_then(|c| c.get("isp"))
+                                .and_then(|s| s.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            if !cc.is_empty() {
+                                ip_info.insert(
+                                    ip.clone(),
+                                    IpApiBatchItem {
+                                        status: "success".into(),
+                                        country_code: cc,
+                                        city,
+                                        isp,
+                                        query: ip.clone(),
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let mut out = HashMap::new();
     for (host, ip) in host_to_ip {
         if let Some(item) = ip_info.get(&ip) {
@@ -588,6 +655,14 @@ pub async fn discover_regional_servers(
     target: &str,
     max_results: usize,
 ) -> RegionalDiscoveryReport {
+    discover_regional_servers_with_feed_proxy(target, max_results, None).await
+}
+
+pub async fn discover_regional_servers_with_feed_proxy(
+    target: &str,
+    max_results: usize,
+    feed_proxy_url: Option<&str>,
+) -> RegionalDiscoveryReport {
     let started = Instant::now();
     let norm = target.trim().to_ascii_uppercase();
     let is_region_query = norm.starts_with("REGION:")
@@ -603,12 +678,17 @@ pub async fn discover_regional_servers(
         vec![norm.clone()]
     };
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(8))
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AetherGlass/1.3.0")
-        .no_proxy()
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
+    let client = if let Some(p_url) = feed_proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+        let mut b = reqwest::Client::builder()
+            .timeout(Duration::from_secs(12))
+            .user_agent(concat!("AetherGlass/", env!("CARGO_PKG_VERSION")));
+        if let Ok(px) = reqwest::Proxy::all(p_url) {
+            b = b.proxy(px);
+        }
+        b.build().unwrap_or_else(|_| reqwest::Client::new())
+    } else {
+        crate::latency::build_probe_http_client(10_000, crate::latency::is_direct_probe_bypass())
+    };
 
     let mut all_candidates: Vec<RawCandidate> = Vec::new();
     let mut sources_set: HashSet<String> = HashSet::new();

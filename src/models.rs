@@ -589,6 +589,10 @@ pub struct AppSettings {
     pub custom_lantern_url: Option<String>,
     #[serde(default = "default_ui_scale")]
     pub ui_scale: String, // auto | 90 | 100 | 110 | 125
+    #[serde(default = "default_true")]
+    pub direct_probe_bypass: bool,
+    #[serde(default = "default_true")]
+    pub harsh_network_mode: bool,
 }
 
 impl Default for AppSettings {
@@ -611,6 +615,8 @@ impl Default for AppSettings {
             lantern_source: default_lantern_source(),
             custom_lantern_url: None,
             ui_scale: default_ui_scale(),
+            direct_probe_bypass: true,
+            harsh_network_mode: true,
         }
     }
 }

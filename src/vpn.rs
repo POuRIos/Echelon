@@ -1075,12 +1075,16 @@ async fn probe_server_disconnected(srv: &VpnServerOption) -> Option<u64> {
     }
     // TCP protocols (vless, vmess, trojan, ss, shadowsocks, http, https): direct TCP RTT
     let addr_target = format!("{}:{}", srv.host.trim(), srv.port);
+    let timeout_ms = if crate::latency::is_harsh_network_mode() {
+        3400
+    } else {
+        2200
+    };
+    let direct_bypass = crate::latency::is_direct_probe_bypass();
     let t0 = Instant::now();
-    if let Ok(Ok(_)) = tokio::time::timeout(
-        Duration::from_millis(2200),
-        tokio::net::TcpStream::connect(&addr_target),
-    )
-    .await
+    if crate::latency::connect_tcp_probe(&addr_target, timeout_ms, direct_bypass)
+        .await
+        .is_ok()
     {
         return Some(t0.elapsed().as_millis().max(1) as u64);
     }

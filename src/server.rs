@@ -4,10 +4,11 @@ use crate::lantern::{
     is_udp_protocol, parse_clash_yaml_proxies, parse_custom_link, LanternClient,
 };
 use crate::latency::{
-    check_ipv6_availability, detect_psiphon_status, probe_outbounds_with_xray_core,
-    probe_psiphon_endpoint, run_connectivity_suite, run_connectivity_suite_with_proto,
-    run_deep_network_check, run_ip_leak_audit, run_latency_probes, run_network_trace,
-    run_precision_latency_probes, scan_clean_cloudflare_ips, scan_cloudflare_sni_and_ports,
+    check_ipv6_availability, detect_psiphon_status, is_direct_probe_bypass, is_harsh_network_mode,
+    probe_outbounds_with_xray_core, probe_psiphon_endpoint, run_connectivity_suite,
+    run_connectivity_suite_with_proto, run_deep_network_check, run_ip_leak_audit,
+    run_latency_probes, run_network_trace, run_precision_latency_probes, scan_clean_cloudflare_ips,
+    scan_cloudflare_sni_and_ports, set_direct_probe_bypass, set_harsh_network_mode,
 };
 use crate::masque::data::{
     generate_deep_clean_ip_candidates, generate_masque_scan_candidates, is_verified_white_sni,
@@ -33,7 +34,8 @@ use crate::models::{
 };
 use crate::psiphon_mgr::PsiphonManager;
 use crate::region_discovery::{
-    discover_regional_servers, regional_node_to_custom, regional_node_to_lantern_entry,
+    discover_regional_servers_with_feed_proxy, regional_node_to_custom,
+    regional_node_to_lantern_entry,
 };
 use crate::security::{hmac_sha256_hex, redact_secrets, sha256_hex, AuthRateLimiter, RuntimeMetrics};
 use crate::storage::AppStorage;
@@ -113,6 +115,8 @@ impl AppState {
         let _ = recover_orphaned_proxy_guard(storage.data_dir());
         let mut settings = storage.load_settings();
         settings.autostart = is_autostart_enabled();
+        set_direct_probe_bypass(settings.direct_probe_bypass);
+        set_harsh_network_mode(settings.harsh_network_mode);
         let vault = storage.load_vault();
         let custom_nodes = storage.load_custom_nodes();
         let regional_nodes = storage.load_regional_nodes();
@@ -455,6 +459,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/regions/discover", post(post_regions_discover))
         .route("/api/regions/nodes", delete(delete_regions_nodes))
         .route("/api/network/ipv6-check", get(get_ipv6_check))
+        .route("/api/network/egress-info", get(get_egress_info))
+        .route("/api/network/probe-mode", post(post_probe_mode))
         .route("/api/masque/apply-bypass-preset", post(post_masque_apply_bypass_preset))
         .route("/api/subscriptions", get(get_subscriptions).post(post_subscriptions))
         .route("/api/subscriptions/:id", delete(delete_subscription))
@@ -1539,12 +1545,20 @@ struct LatencyReq {
     probe_mode: Option<String>, // precision | real_delay
     test_url: Option<String>,
     include_psiphon: Option<bool>,
+    direct_bypass: Option<bool>,
+    harsh_mode: Option<bool>,
 }
 
 async fn post_latency_test(
     State(state): State<Arc<AppState>>,
     Json(req): Json<LatencyReq>,
 ) -> Json<Value> {
+    if let Some(d) = req.direct_bypass {
+        set_direct_probe_bypass(d);
+    }
+    if let Some(h) = req.harsh_mode {
+        set_harsh_network_mode(h);
+    }
     let t0 = Instant::now();
     let ms = req
         .masque_settings
@@ -2096,6 +2110,8 @@ async fn post_settings(
     }
     *lock_unpoison(&state.settings) = new_settings.clone();
     let _ = state.storage.save_settings(&new_settings);
+    set_direct_probe_bypass(new_settings.direct_probe_bypass);
+    set_harsh_network_mode(new_settings.harsh_network_mode);
     state.storage.append_audit(
         "info",
         "settings",
@@ -2255,12 +2271,20 @@ struct ScanReq {
     count: Option<usize>,
     sni: Option<String>,
     white_ports_only: Option<bool>,
+    direct_bypass: Option<bool>,
+    harsh_mode: Option<bool>,
 }
 
 async fn post_masque_scan(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ScanReq>,
 ) -> Json<Value> {
+    if let Some(d) = req.direct_bypass {
+        set_direct_probe_bypass(d);
+    }
+    if let Some(h) = req.harsh_mode {
+        set_harsh_network_mode(h);
+    }
     let t0 = Instant::now();
     let include_v6 = req.include_v6.unwrap_or(false);
     let mode = req.mode.unwrap_or_else(|| "h2".into());
@@ -2292,12 +2316,20 @@ async fn post_masque_scan(
 struct ScanSniPortsReq {
     endpoint: Option<String>,
     mode: Option<String>,
+    direct_bypass: Option<bool>,
+    harsh_mode: Option<bool>,
 }
 
 async fn post_masque_scan_sni_ports(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ScanSniPortsReq>,
 ) -> Json<Value> {
+    if let Some(d) = req.direct_bypass {
+        set_direct_probe_bypass(d);
+    }
+    if let Some(h) = req.harsh_mode {
+        set_harsh_network_mode(h);
+    }
     let t0 = Instant::now();
     let mode = req.mode.as_deref().unwrap_or("h2");
     let report = scan_cloudflare_sni_and_ports(req.endpoint.as_deref(), mode).await;
@@ -4179,7 +4211,24 @@ async fn get_vpn_logs(State(state): State<Arc<AppState>>) -> Json<Value> {
     Json(json!({ "ok": true, "logs": state.vpn.logs() }))
 }
 
-async fn post_vpn_ping_all(State(state): State<Arc<AppState>>) -> Json<Value> {
+#[derive(Deserialize, Default)]
+struct VpnPingAllReq {
+    direct_bypass: Option<bool>,
+    harsh_mode: Option<bool>,
+}
+
+async fn post_vpn_ping_all(
+    State(state): State<Arc<AppState>>,
+    body: Option<Json<VpnPingAllReq>>,
+) -> Json<Value> {
+    if let Some(Json(req)) = body {
+        if let Some(d) = req.direct_bypass {
+            set_direct_probe_bypass(d);
+        }
+        if let Some(h) = req.harsh_mode {
+            set_harsh_network_mode(h);
+        }
+    }
     let st = state.vpn.status();
     let candidates = if !st.available_servers.is_empty() {
         st.available_servers
@@ -4375,6 +4424,10 @@ struct RegionDiscoverReq {
     country_code: String,
     #[serde(default)]
     max_results: Option<usize>,
+    #[serde(default)]
+    direct_bypass: Option<bool>,
+    #[serde(default)]
+    harsh_mode: Option<bool>,
 }
 
 fn default_discover_cc() -> String {
@@ -4385,8 +4438,59 @@ async fn post_regions_discover(
     State(state): State<Arc<AppState>>,
     Json(req): Json<RegionDiscoverReq>,
 ) -> Json<Value> {
+    if let Some(d) = req.direct_bypass {
+        set_direct_probe_bypass(d);
+    }
+    if let Some(h) = req.harsh_mode {
+        set_harsh_network_mode(h);
+    }
     let max_res = req.max_results.unwrap_or(12).clamp(1, 30);
-    let report = discover_regional_servers(&req.country_code, max_res).await;
+    let mut report =
+        discover_regional_servers_with_feed_proxy(&req.country_code, max_res, None).await;
+    if report.fetched_candidates == 0 && is_harsh_network_mode() {
+        let st_vpn = state.vpn.status();
+        if st_vpn.state != "connected" {
+            if let Some(k) = state.active_key().filter(|k| !is_dpapi_ciphertext(&k.private_key)) {
+                let mut tmp_mixed = lock_unpoison(&state.last_mixed_settings).clone();
+                tmp_mixed.include_masque = true;
+                tmp_mixed.masque.mode = "h2".into();
+                tmp_mixed.masque.l4 = false;
+                tmp_mixed.masque.sni = "chatgpt.com".into();
+                tmp_mixed.masque.fingerprint = "firefox".into();
+                let custom_core_dir = lock_unpoison(&state.settings).core_bin_dir.clone();
+                let conn_req = VpnConnectRequest {
+                    mode: "local_only".into(),
+                    routing_mode: "rule".into(),
+                    ..Default::default()
+                };
+                if let Ok(tmp_st) = state
+                    .vpn
+                    .connect(
+                        conn_req,
+                        state.storage.data_dir(),
+                        custom_core_dir.as_deref(),
+                        Some(&k),
+                        &LanternPayload::default(),
+                        &[],
+                        &tmp_mixed,
+                    )
+                    .await
+                {
+                    let proxy_url = format!("http://127.0.0.1:{}", tmp_st.mixed_port);
+                    let via_tmp = discover_regional_servers_with_feed_proxy(
+                        &req.country_code,
+                        max_res,
+                        Some(&proxy_url),
+                    )
+                    .await;
+                    state.vpn.disconnect_sync();
+                    if via_tmp.fetched_candidates > 0 {
+                        report = via_tmp;
+                    }
+                }
+            }
+        }
+    }
 
     if !report.nodes.is_empty() {
         let mut stored = lock_unpoison(&state.regional_nodes);
@@ -4450,6 +4554,46 @@ async fn post_app_exit(State(state): State<Arc<AppState>>) -> Json<Value> {
 
 async fn get_ipv6_check() -> Json<Value> {
     Json(check_ipv6_availability().await)
+}
+
+async fn get_egress_info() -> Json<Value> {
+    let egress = crate::win_native::detect_physical_egress();
+    Json(json!({
+        "ok": true,
+        "direct_probe_bypass": is_direct_probe_bypass(),
+        "harsh_network_mode": is_harsh_network_mode(),
+        "egress": egress,
+    }))
+}
+
+#[derive(Deserialize, Default)]
+struct ProbeModeReq {
+    direct_probe_bypass: Option<bool>,
+    harsh_network_mode: Option<bool>,
+    harsh_mode: Option<bool>,
+}
+
+async fn post_probe_mode(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ProbeModeReq>,
+) -> Json<Value> {
+    let mut settings = lock_unpoison(&state.settings).clone();
+    if let Some(d) = req.direct_probe_bypass {
+        set_direct_probe_bypass(d);
+        settings.direct_probe_bypass = d;
+    }
+    if let Some(h) = req.harsh_network_mode.or(req.harsh_mode) {
+        set_harsh_network_mode(h);
+        settings.harsh_network_mode = h;
+    }
+    let _ = state.storage.save_settings(&settings);
+    *lock_unpoison(&state.settings) = settings;
+    Json(json!({
+        "ok": true,
+        "direct_probe_bypass": is_direct_probe_bypass(),
+        "harsh_network_mode": is_harsh_network_mode(),
+        "egress": crate::win_native::detect_physical_egress(),
+    }))
 }
 
 #[derive(Deserialize)]

@@ -302,9 +302,127 @@ fn is_virtual_adapter_name(name: &str) -> bool {
         "vmware",
         "vbox",
         "npcap",
+        "warp",
+        "cloudflare",
+        "psiphon",
+        "v2ray",
+        "hiddify",
+        "nekobox",
+        "outline",
+        "sing",
     ]
     .iter()
     .any(|kw| lower.contains(kw))
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
+pub struct PhysicalEgressInfo {
+    pub adapter_name: String,
+    pub ipv4: Option<String>,
+    pub if_index: Option<u32>,
+    pub virtual_adapters_skipped: Vec<String>,
+}
+
+#[cfg(windows)]
+fn query_best_if_index_for_ipv4(ip: std::net::Ipv4Addr) -> Option<u32> {
+    #[link(name = "iphlpapi")]
+    extern "system" {
+        fn GetBestInterface(dw_dest_addr: u32, pdw_best_if_index: *mut u32) -> u32;
+    }
+    let o = ip.octets();
+    let on_link_peer = std::net::Ipv4Addr::new(o[0], o[1], o[2], if o[3] == 1 { 2 } else { 1 });
+    let dest_addr = u32::from_ne_bytes(on_link_peer.octets());
+    let mut best_if: u32 = 0;
+    let rc = unsafe { GetBestInterface(dest_addr, &mut best_if) };
+    if rc == 0 && best_if != 0 {
+        Some(best_if)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(windows))]
+fn query_best_if_index_for_ipv4(_ip: std::net::Ipv4Addr) -> Option<u32> {
+    None
+}
+
+#[cfg(windows)]
+pub fn bind_socket_to_physical_if(raw_sock: std::os::windows::io::RawSocket, if_index: u32) {
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn setsockopt(s: usize, level: i32, optname: i32, optval: *const u8, optlen: i32) -> i32;
+    }
+    const IPPROTO_IP: i32 = 0;
+    const IP_UNICAST_IF: i32 = 31;
+    let net_idx = if_index.to_be();
+    unsafe {
+        let _ = setsockopt(
+            raw_sock as usize,
+            IPPROTO_IP,
+            IP_UNICAST_IF,
+            &net_idx as *const u32 as *const u8,
+            std::mem::size_of::<u32>() as i32,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+pub fn bind_socket_to_physical_if(_raw_sock: usize, _if_index: u32) {}
+
+pub fn detect_physical_egress() -> PhysicalEgressInfo {
+    let mut skipped: Vec<String> = Vec::new();
+    let mut candidates: Vec<(u8, String, std::net::Ipv4Addr)> = Vec::new();
+    if let Ok(ifaces) = local_ip_address::list_afinet_netifas() {
+        for (name, ip) in ifaces {
+            let std::net::IpAddr::V4(v4) = ip else { continue };
+            if v4.is_loopback() || v4.is_link_local() || v4.is_unspecified() {
+                continue;
+            }
+            if is_virtual_adapter_name(&name) {
+                if !skipped.contains(&name) {
+                    skipped.push(name);
+                }
+                continue;
+            }
+            let o = v4.octets();
+            if (o[0] == 100 && (o[1] & 0xC0) == 64)
+                || (o[0] == 10 && o[1] == 10 && o[2] == 1 && o[3] == 1)
+                || (o[0] == 172 && (o[1] == 16 || o[1] == 19) && o[2] == 0)
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+            {
+                if !skipped.contains(&name) {
+                    skipped.push(name);
+                }
+                continue;
+            }
+            let prio = if o[0] == 192 && o[1] == 168 {
+                0
+            } else if o[0] == 10 {
+                1
+            } else if o[0] == 172 && (16..=31).contains(&o[1]) {
+                2
+            } else {
+                3
+            };
+            candidates.push((prio, name, v4));
+        }
+    }
+    candidates.sort_by_key(|(p, _, _)| *p);
+    if let Some((_, adapter_name, v4)) = candidates.into_iter().next() {
+        let if_index = query_best_if_index_for_ipv4(v4);
+        return PhysicalEgressInfo {
+            adapter_name,
+            ipv4: Some(v4.to_string()),
+            if_index,
+            virtual_adapters_skipped: skipped,
+        };
+    }
+    PhysicalEgressInfo {
+        adapter_name: String::new(),
+        ipv4: get_lan_ipv4(),
+        if_index: None,
+        virtual_adapters_skipped: skipped,
+    }
 }
 
 pub fn get_lan_ipv4() -> Option<String> {
