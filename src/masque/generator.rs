@@ -407,7 +407,7 @@ pub fn build_aether_share_link(
     };
     let ip_mode = if settings.with_v6 { "both" } else { "v4" };
     let base_name = if settings.node_name.trim().is_empty() {
-        "AetherGlass-MASQUE"
+        "Echelon-MASQUE"
     } else {
         settings.node_name.trim()
     };

@@ -1,5 +1,5 @@
 /* ═══════════════════════════════════════════════════════════════════════════
-   MasqueLantern Studio v10.0 — Apex Spatial 3D + macOS 26 Tahoe Liquid Glass
+   Echelon v10.0 — Graphite-Obsidian + Liquid Glass 3.0
    Themes: Dark (Obsidian Sapphire) · AMOLED (True Pitch) · Light (Porcelain)
    Appearances: Liquid Glass 2.0 (Spatial 3D Tilt + Optical Prism) · Static
    ═══════════════════════════════════════════════════════════════════════════ */
@@ -1655,7 +1655,7 @@ html[data-theme="light"] .vpn-srv-chip.active { color: var(--accent2); }
   .vpn-hero-card { grid-template-columns: 1fr; }
 }
 
-/* ── AetherGlass v1.0.0 Sub-Nav, Traffic Sparkline & Mini Status ────────── */
+/* ── Echelon Sub-Nav, Traffic Sparkline & Mini Status ────────── */
 .sub-nav {
   display: flex;
   flex-wrap: wrap;

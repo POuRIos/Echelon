@@ -681,7 +681,7 @@ pub async fn discover_regional_servers_with_feed_proxy(
     let client = if let Some(p_url) = feed_proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
         let mut b = reqwest::Client::builder()
             .timeout(Duration::from_secs(12))
-            .user_agent(concat!("AetherGlass/", env!("CARGO_PKG_VERSION")));
+            .user_agent(concat!("Echelon/", env!("CARGO_PKG_VERSION")));
         if let Ok(px) = reqwest::Proxy::all(p_url) {
             b = b.proxy(px);
         }

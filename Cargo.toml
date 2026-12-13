@@ -2,7 +2,16 @@
 name = "masque-lantern-studio"
 version = "1.5.0"
 edition = "2021"
-description = "Unified native Windows desktop studio combining WARP MASQUE Config Generator, Lantern proxy fetcher, and a Mixed/Chained subscription & latency engine."
+description = "Echelon — Native Rust Windows multi-protocol VPN cockpit, anti-DPI tunnel engine, direct-socket prober & clean-IP discovery suite."
+license = "MIT"
+
+[lib]
+name = "masque_lantern_studio"
+path = "src/lib.rs"
+
+[[bin]]
+name = "Echelon"
+path = "src/main.rs"
 
 [dependencies]
 tokio = { version = "1", features = ["full"] }

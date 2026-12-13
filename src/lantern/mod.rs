@@ -125,7 +125,7 @@ impl LanternClient {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(25))
             .redirect(reqwest::redirect::Policy::limited(5))
-            .user_agent(concat!("AetherGlass/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("Echelon/", env!("CARGO_PKG_VERSION")))
             .build()
             .expect("reqwest client");
         Self {
@@ -555,7 +555,7 @@ impl LanternClient {
             let mut builder = reqwest::Client::builder()
                 .timeout(Duration::from_secs(20))
                 .redirect(reqwest::redirect::Policy::none())
-                .user_agent(concat!("MasqueLanternStudio/", env!("CARGO_PKG_VERSION")));
+                .user_agent(concat!("Echelon/", env!("CARGO_PKG_VERSION")));
             if let Some(p_url) = proxy_clean {
                 let proxy = reqwest::Proxy::all(p_url)
                     .map_err(|e| format!("Invalid proxy URL {p_url}: {e}"))?;

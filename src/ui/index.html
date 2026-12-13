@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>AetherGlass v1.5.0</title>
+<title>Echelon v1.5.0</title>
 <link rel="icon" href="/favicon.ico">
 <link rel="stylesheet" href="/styles.css">
 </head>
@@ -46,10 +46,10 @@
   <aside class="nav-rail" id="navRail" aria-label="Main navigation">
     <div class="brand-box">
       <div class="brand-logo ico3d ico3d-brand" aria-hidden="true">
-        <img src="/logo.png" alt="AetherGlass" class="brand-logo-img">
+        <img src="/logo.png" alt="Echelon" class="brand-logo-img">
       </div>
       <div class="brand-text">
-        <div class="brand-title">AetherGlass <span class="ver-pill">v1.5.0</span></div>
+        <div class="brand-title">Echelon <span class="ver-pill">v1.5.0</span></div>
         <div class="brand-sub" data-i18n="appSub">مدیریت اتصال و تانل شبکه</div>
       </div>
       <button class="icon-btn sidebar-collapse-btn" id="sidebarToggleBtn" type="button" title="Collapse / Expand Sidebar">⇄</button>
@@ -145,7 +145,7 @@
     <header class="mobile-topbar" id="mobileTopbar">
       <div class="row" style="gap:8px;min-width:0">
         <button class="icon-btn" id="mobileMenuBtn" type="button" aria-label="Open Navigation Menu">☰</button>
-        <span class="mobile-brand-lbl">AetherGlass <span class="ver-pill">v1.5.0</span></span>
+        <span class="mobile-brand-lbl">Echelon <span class="ver-pill">v1.5.0</span></span>
         <span class="mobile-tab-lbl muted small" id="mobileTabLbl">VPN</span>
       </div>
       <div class="row" style="gap:6px">
@@ -159,7 +159,7 @@
     <section class="tab-view active" id="tab-vpn">
       <header class="view-head">
         <div>
-          <h1 data-i18n="vpnTitle">کلاینت داخلی AetherGlass VPN</h1>
+          <h1 data-i18n="vpnTitle">مرکز اتصال Echelon</h1>
           <p class="muted" data-i18n="vpnDesc">اتصال مستقیم، ضد-نشت و خودترمیم‌گر روی MASQUE، Lantern، VLESS، Hysteria2، TUIC و Psiphon با TUN سراسری و اتصال زنجیره‌ای</p>
         </div>
         <div class="head-actions">
@@ -1031,7 +1031,7 @@
       <div class="card code-window-card" data-subpane="advanced">
         <div class="code-win-bar ltr">
           <div class="win-dots"><span></span><span></span><span></span></div>
-          <span class="win-title mono" id="mixWinTitle">masque-lantern-mixed.yaml</span>
+          <span class="win-title mono" id="mixWinTitle">echelon-mixed.yaml</span>
           <span class="muted mono small" id="mixByteInfo">0 bytes</span>
         </div>
         <div class="card-head-row" style="margin-top:10px">
@@ -1466,7 +1466,7 @@
         <div class="copy-row" style="margin-bottom:10px">
           <select id="conn204Via" style="width:auto">
             <option value="direct" selected>Direct ISP</option>
-            <option value="vpn">Active AetherGlass VPN</option>
+            <option value="vpn">Active Echelon VPN</option>
             <option value="psiphon">Psiphon Bridge</option>
           </select>
           <input type="text" id="latTestUrl" class="mono ltr" value="http://connectivitycheck.gstatic.com/generate_204" placeholder="http://connectivitycheck.gstatic.com/generate_204">
@@ -1482,7 +1482,7 @@
           <span class="badge" id="ipLeakVerdictBadge">Ready</span>
         </div>
         <div class="grid3" style="margin-bottom:10px">
-          <div class="field"><label for="auditHop1Port">Hop 1 Local Port (e.g. AetherGlass 17890 / Clash 7890)</label><input type="number" id="auditHop1Port" class="mono ltr" placeholder="Optional (17890)"></div>
+          <div class="field"><label for="auditHop1Port">Hop 1 Local Port (e.g. Echelon 17890 / Clash 7890)</label><input type="number" id="auditHop1Port" class="mono ltr" placeholder="Optional (17890)"></div>
           <div class="field"><label for="auditHop2Port">Hop 2 Exit Port (Psiphon 1080 / Exit)</label><input type="number" id="auditHop2Port" class="mono ltr" placeholder="Optional (1080)"></div>
           <div class="field" style="justify-content:flex-end">
             <div class="row" style="gap:6px;flex-wrap:wrap">

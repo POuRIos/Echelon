@@ -111,7 +111,7 @@ fn main() {
             state
                 .runtime_port
                 .store(actual_addr.port(), std::sync::atomic::Ordering::Relaxed);
-            println!("MasqueLantern Studio headless listening on http://{actual_addr}");
+            println!("Echelon headless listening on http://{actual_addr}");
             axum::serve(
                 listener,
                 build_router(state).into_make_service_with_connect_info::<SocketAddr>(),
@@ -210,7 +210,7 @@ fn main() {
     let (work_w, work_h) = get_primary_work_area_logical();
     let init_w = ((work_w as f64) * 0.90).clamp(640.0, 1260.0);
     let init_h = ((work_h as f64) * 0.88).clamp(480.0, 820.0);
-    let app_title = concat!("AetherGlass v", env!("CARGO_PKG_VERSION"));
+    let app_title = concat!("Echelon v", env!("CARGO_PKG_VERSION"));
 
     let mut wb = WindowBuilder::new()
         .with_title(app_title)
@@ -245,7 +245,7 @@ fn main() {
 
     // Native Windows System Tray
     let tray_menu = Menu::new();
-    let item_open = MenuItem::with_id("open", concat!("Open AetherGlass v", env!("CARGO_PKG_VERSION")), true, None);
+    let item_open = MenuItem::with_id("open", concat!("Open Echelon v", env!("CARGO_PKG_VERSION")), true, None);
     let item_minimize_tray = MenuItem::with_id("minimize_tray", "Hide to System Tray", true, None);
     let item_disconnect_vpn = MenuItem::with_id("disconnect_vpn", "Disconnect Built-In VPN", true, None);
     let item_refresh = MenuItem::with_id("refresh_lantern", "Refresh Lantern Servers Now", true, None);

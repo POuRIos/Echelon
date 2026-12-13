@@ -11,12 +11,12 @@ BEGIN
   BEGIN
     BLOCK "040904B0"
     BEGIN
-      VALUE "CompanyName", "AetherGlass"
-      VALUE "FileDescription", "AetherGlass — Flagship Anti-DPI VPN & Multi-Protocol Tunnel Studio"
+      VALUE "CompanyName", "Echelon"
+      VALUE "FileDescription", "Echelon — Native Rust Anti-DPI VPN & Multi-Protocol Tunnel Engine"
       VALUE "FileVersion", "1.5.0.0"
-      VALUE "InternalName", "masque-lantern-studio.exe"
-      VALUE "OriginalFilename", "AetherGlass.exe"
-      VALUE "ProductName", "AetherGlass"
+      VALUE "InternalName", "Echelon.exe"
+      VALUE "OriginalFilename", "Echelon.exe"
+      VALUE "ProductName", "Echelon"
       VALUE "ProductVersion", "1.5.0.0"
     END
   END

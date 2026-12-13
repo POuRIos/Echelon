@@ -279,7 +279,7 @@
       liveTunnelTest: "تست تانل زنده 204",
       navGrpVpn: "اتصال",
       navVpn: "اتصال",
-      vpnTitle: "مرکز اتصال AetherGlass",
+      vpnTitle: "مرکز اتصال Echelon",
       vpnDesc: "اجرای مستقیم تانل روی MASQUE، Lantern، VLESS، Hysteria2، TUIC و Psiphon در حالت پروکسی سیستم، TUN یا پورت محلی",
       vpnQuickScan: "اسکن آی‌پی تمیز",
       vpnElevateBtn: "اجرا با دسترسی ادمین (TUN)",
@@ -537,7 +537,7 @@
       liveTunnelTest: "Live Tunnel 204",
       navGrpVpn: "Connection",
       navVpn: "Connection",
-      vpnTitle: "AetherGlass Connection",
+      vpnTitle: "Echelon Connection",
       vpnDesc: "Run MASQUE, Lantern, VLESS, Hysteria2, TUIC, and Psiphon over System Proxy, TUN, or local port",
       vpnQuickScan: "Scan Clean IPs",
       vpnElevateBtn: "Relaunch as Admin (TUN)",
@@ -1289,7 +1289,7 @@
       $("mobileThemeBtn").addEventListener("click", () => $("themeToggleBtn").click());
     }
     const triggerFullExit = async () => {
-      toast(state.lang === "en" ? "Closing AetherGlass completely…" : "در حال بستن کامل برنامه…");
+      toast(state.lang === "en" ? "Closing Echelon completely…" : "در حال بستن کامل برنامه…");
       try {
         await api("/api/app/exit", { method: "POST", body: "{}" });
       } catch {}
@@ -1991,7 +1991,7 @@
       if (state.showDiff) renderDiffView();
       $("mixSummaryText").textContent = res.output.summary;
       $("mixByteInfo").textContent = `${res.output.validation.byte_len.toLocaleString()} bytes · ${res.output.validation.node_count} nodes`;
-      if ($("mixWinTitle")) $("mixWinTitle").textContent = `masque-lantern-mixed.${res.output.ext || "txt"}`;
+      if ($("mixWinTitle")) $("mixWinTitle").textContent = `echelon-mixed.${res.output.ext || "txt"}`;
       if (res.compatibility) renderCompatibilityStrip(res.compatibility);
       refreshVpnStatus();
       if ($("mixLinksCountBadge")) $("mixLinksCountBadge").textContent = String(state.mixLinks.length);
@@ -2037,7 +2037,7 @@
         openResultModal({
           title: "سرورهای ترکیبی آماده شدند ✓",
           summary: `${res.output.summary} · Score ${v.score}/100`,
-          filename: `masque-lantern-mixed.${res.output.ext}`,
+          filename: `echelon-mixed.${res.output.ext}`,
           text: res.output.text,
           links: state.mixLinks,
         });
@@ -2967,7 +2967,7 @@
         r.http_status ?? "", r.probe_method ?? "", r.error ?? ""
       ].map(csvEsc).join(","))
     );
-    await saveNative("masque-lantern-latency.csv", lines.join("\n"));
+    await saveNative("echelon-latency.csv", lines.join("\n"));
   }
 
   async function detectCores() {
@@ -3511,7 +3511,7 @@
     $("cmdList")._filtered = filtered;
   }
 
-  // ── Built-In Native VPN Panel (AetherGlass v1.2.0) ────────────────────────
+  // ── Built-In Native VPN Panel (Echelon) ──────────────────────────────────
   let vpnState = {
     mode: "system_proxy",
     routing_mode: "rule",
@@ -4694,7 +4694,7 @@
     if ($("mixQuickDlBtn")) {
       $("mixQuickDlBtn").addEventListener("click", () => {
         if (state.mixOut && state.mixOut.text) {
-          instantDownload(`masque-lantern-mixed.${state.mixOut.ext || "txt"}`, state.mixOut.text);
+          instantDownload(`echelon-mixed.${state.mixOut.ext || "txt"}`, state.mixOut.text);
         }
       });
     }
@@ -4708,7 +4708,7 @@
         openResultModal({
           title: "سرورهای ترکیبی آماده استفاده",
           summary: (state.mixOut && state.mixOut.summary) || "",
-          filename: `masque-lantern-mixed.${(state.mixOut && state.mixOut.ext) || "txt"}`,
+          filename: `echelon-mixed.${(state.mixOut && state.mixOut.ext) || "txt"}`,
           text: (state.mixOut && state.mixOut.text) || "",
           links: state.mixLinks,
         });
@@ -4724,7 +4724,7 @@
         openResultModal({
           title: "ارسال ترکیب فعلی به هویت کاربر",
           summary: "کاربر مورد نظر را در پایین انتخاب و روی «ارسال و کامپایل برای کاربر» کلیک کنید.",
-          filename: `masque-lantern-mixed.${(state.mixOut && state.mixOut.ext) || "txt"}`,
+          filename: `echelon-mixed.${(state.mixOut && state.mixOut.ext) || "txt"}`,
           text: (state.mixOut && state.mixOut.text) || "",
           links: state.mixLinks,
         });
@@ -5037,7 +5037,7 @@
 
     $("mixSubCopyBtn").addEventListener("click", () => copyText($("mixSubUrl").value));
     $("mixCopyOutBtn").addEventListener("click", () => copyText(state.mixOut.text));
-    $("mixSaveOutBtn").addEventListener("click", () => saveNative(`masque-lantern-mixed.${state.mixOut.ext}`, state.mixOut.text));
+    $("mixSaveOutBtn").addEventListener("click", () => saveNative(`echelon-mixed.${state.mixOut.ext}`, state.mixOut.text));
 
     // MASQUE Studio
     $("mRegisterBtn").addEventListener("click", async () => {
@@ -5438,7 +5438,7 @@
       $("auditUseVpnBtn").addEventListener("click", () => {
         const p = vpnState.status?.mixed_port || 17890;
         if ($("auditHop1Port")) $("auditHop1Port").value = p;
-        toast(`Set Hop 1 to AetherGlass VPN port :${p}`);
+        toast(`Set Hop 1 to Echelon VPN port :${p}`);
       });
     }
     if ($("psiphonDetectBtn")) $("psiphonDetectBtn").addEventListener("click", detectPsiphon);
@@ -5561,7 +5561,7 @@
     }));
     $("backupExportBtn").addEventListener("click", safeAsync(async () => {
       const res = await api("/api/backup/export");
-      await saveNative("masque-lantern-backup.json", JSON.stringify(res.backup, null, 2));
+      await saveNative("echelon-backup.json", JSON.stringify(res.backup, null, 2));
     }));
     $("backupImportBtn").addEventListener("click", async () => {
       const res = await api("/api/native/open-file", { method: "POST", body: "{}" });
@@ -5605,7 +5605,7 @@
     }
     $("exportDiagBtn").addEventListener("click", safeAsync(async () => {
       const diag = await api("/api/diagnostics");
-      await saveNative("masque-lantern-diagnostics.json", JSON.stringify(diag, null, 2));
+      await saveNative("echelon-diagnostics.json", JSON.stringify(diag, null, 2));
     }));
 
     // Drag & Drop .json / .txt anywhere on the window
@@ -5655,7 +5655,7 @@
       if (e.ctrlKey && e.key.toLowerCase() === "g") { e.preventDefault(); generateMixed(); }
       if (e.ctrlKey && e.key.toLowerCase() === "r") { e.preventDefault(); fetchLantern(true); }
       if (e.ctrlKey && e.key.toLowerCase() === "t") { e.preventDefault(); switchTab("latency"); runLatency(); }
-      if (e.ctrlKey && e.key.toLowerCase() === "s") { e.preventDefault(); saveNative(`masque-lantern-mixed.${state.mixOut.ext}`, state.mixOut.text); }
+      if (e.ctrlKey && e.key.toLowerCase() === "s") { e.preventDefault(); saveNative(`echelon-mixed.${state.mixOut.ext}`, state.mixOut.text); }
     });
   }
 

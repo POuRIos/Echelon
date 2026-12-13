@@ -531,7 +531,7 @@ async fn get_health(
         if !addr.ip().is_loopback() {
             return Json(json!({
                 "ok": true,
-                "app": "AetherGlass",
+                "app": "Echelon",
                 "version": env!("CARGO_PKG_VERSION"),
                 "time": Utc::now().to_rfc3339()
             }));
@@ -561,7 +561,7 @@ async fn get_health(
 
     Json(json!({
         "ok": true,
-        "app": "AetherGlass",
+        "app": "Echelon",
         "version": env!("CARGO_PKG_VERSION"),
         "uptime_secs": state.started_at.elapsed().as_secs(),
         "has_masque_key": key.is_some(),
@@ -1026,9 +1026,9 @@ async fn get_sub(
                 &state,
                 &req_headers,
                 out.text,
-                &format!("masque-lantern-mixed.{}", out.ext),
+                &format!("echelon-mixed.{}", out.ext),
                 ct,
-                "AetherGlass Mixed",
+                "Echelon Mixed",
                 Some(out.validation.node_count),
                 false,
             )
@@ -2853,7 +2853,7 @@ async fn post_mixed_export_bundle(
     let Some(base_dir) = chosen else {
         return (StatusCode::OK, Json(json!({ "ok": true, "cancelled": true }))).into_response();
     };
-    let bundle_dir = base_dir.join("masque-lantern-bundle");
+    let bundle_dir = base_dir.join("echelon-bundle");
     if let Err(e) = std::fs::create_dir_all(&bundle_dir) {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -3154,9 +3154,9 @@ async fn get_download_mixed(
         &state,
         &req_headers,
         out.text,
-        &format!("masque-lantern-mixed.{}", out.ext),
+        &format!("echelon-mixed.{}", out.ext),
         ct,
-        "AetherGlass Mixed",
+        "Echelon Mixed",
         Some(out.validation.node_count),
         true,
     )
@@ -3668,7 +3668,7 @@ async fn serve_user_identity_sub(
         body,
         &format!("{}-{}.{ext}", identity.slug, eff_fmt),
         ct,
-        &format!("AetherGlass - {}", identity.name),
+        &format!("Echelon - {}", identity.name),
         Some(srv_count),
         as_attachment,
     )

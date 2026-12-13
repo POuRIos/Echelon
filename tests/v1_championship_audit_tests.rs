@@ -143,7 +143,7 @@ async fn test_champ_anti_csrf_origin_and_security_headers() {
     assert!(r_ok.headers().get("Permissions-Policy").is_some());
     let body = axum::body::to_bytes(r_ok.into_body(), usize::MAX).await.unwrap();
     let j: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(j["app"], "AetherGlass");
+    assert_eq!(j["app"], "Echelon");
     assert_eq!(j["version"], env!("CARGO_PKG_VERSION"));
 
     let _ = std::fs::remove_dir_all(dir);
@@ -222,7 +222,7 @@ fn test_champ_ui_aetherglass_menus_and_optics() {
     let css = include_str!("../src/ui/styles.css");
     let js = include_str!("../src/ui/app.js");
 
-    assert!(html.contains("<title>AetherGlass v1.5.0</title>"));
+    assert!(html.contains("<title>Echelon v1.5.0</title>"));
     assert!(html.contains("id=\"mixedSubNav\""));
     assert!(html.contains("id=\"latencySubNav\""));
     assert!(html.contains("id=\"vpnTrafficCanvas\""));

@@ -179,7 +179,7 @@ async fn test_v10_meta_catalog_and_ui_spatial_assets() {
     let css = include_str!("../src/ui/styles.css");
     let js = include_str!("../src/ui/app.js");
 
-    assert!(html.contains("AetherGlass"));
+    assert!(html.contains("Echelon"));
     assert!(html.contains("spatial3dCanvas"));
     assert!(html.contains("scanSniPortsBtn"));
     assert!(css.contains(".spatial-3d-canvas"));

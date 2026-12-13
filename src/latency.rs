@@ -111,7 +111,7 @@ pub fn build_probe_http_client(timeout_ms: u64, direct_bypass: bool) -> reqwest:
     let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_millis(timeout_ms.max(1500)))
         .redirect(reqwest::redirect::Policy::none())
-        .user_agent(concat!("AetherGlass/", env!("CARGO_PKG_VERSION")));
+        .user_agent(concat!("Echelon/", env!("CARGO_PKG_VERSION")));
     if direct_bypass {
         builder = builder.no_proxy();
         if let Some(ip_str) = crate::win_native::detect_physical_egress().ipv4 {
@@ -135,7 +135,7 @@ fn shared_http_client() -> Result<&'static reqwest::Client, String> {
             .timeout(Duration::from_secs(10))
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
-            .user_agent(concat!("AetherGlass/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("Echelon/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|e| e.to_string())?;
         let _ = SHARED_DIRECT_HTTP_CLIENT.set(client);
@@ -149,7 +149,7 @@ fn shared_http_client() -> Result<&'static reqwest::Client, String> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
-        .user_agent(concat!("AetherGlass/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("Echelon/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| e.to_string())?;
     let _ = SHARED_HTTP_CLIENT.set(client);
@@ -539,7 +539,7 @@ pub async fn socks5_http_get(
             format!("{target_host}:{target_port}")
         };
         let http_req = format!(
-            "GET {req_path} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: AetherGlass/1.0.0\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+            "GET {req_path} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: Echelon/1.5.0\r\nAccept: */*\r\nConnection: close\r\n\r\n"
         );
         let t0 = Instant::now();
         stream
@@ -650,7 +650,7 @@ pub async fn http_proxy_get(
         };
         let full_url = format!("http://{host_hdr}{req_path}");
         let http_req = format!(
-            "GET {full_url} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: AetherGlass/1.2.0\r\nAccept: */*\r\nProxy-Connection: close\r\nConnection: close\r\n\r\n"
+            "GET {full_url} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: Echelon/1.5.0\r\nAccept: */*\r\nProxy-Connection: close\r\nConnection: close\r\n\r\n"
         );
         let t0 = Instant::now();
         stream
