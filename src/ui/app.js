@@ -335,9 +335,17 @@
       subMixSni: "تنظیم SNI و ضد-DPI",
       subMixExit: "خروجی ثابت و ادبلاکر",
       subMixAdv: "قوانین، تونل و خروجی",
+      subVpnOverview: "اتصال و سرورها",
+      subVpnBypass: "زنجیره، دور زدن و کشورها",
+      subVpnInspector: "اتصالات، لاگ و تنظیمات تونل",
+      vpnTuningTitle: "پورت محلی و دسترسی شبکه",
+      vpnTuningDesc: "پیکربندی شنودگر محلی HTTP/SOCKS5 و اشتراک اتصال در شبکه محلی",
+      vpnRegionCardTitle: "کشف سرورهای منطقه‌ای و کشورها",
       subLatScanner: "اسکن آی‌پی و تست پینگ",
       subLatAudit: "بررسی نشت آی‌پی و 204",
       subLatCustom: "سرورهای شخصی و اشتراک",
+      latReloadPingBtn: "↻ پینگ",
+      latReloadScanBtn: "↻ اسکن IP",
       scanSniBtn: "بررسی SNI و پورت‌های باز",
       scanTotalLbl: "آی‌پی‌های بررسی‌شده",
       scanStage1Lbl: "پاسخ TLS/QUIC",
@@ -593,9 +601,17 @@
       subMixSni: "SNI & Anti-DPI",
       subMixExit: "Exit Pin & AdBlock",
       subMixAdv: "Rules, Tunnel & Output",
+      subVpnOverview: "Connect & Servers",
+      subVpnBypass: "Chains, Bypass & Regions",
+      subVpnInspector: "Connections, Logs & Tuning",
+      vpnTuningTitle: "Local Listener & LAN Sharing",
+      vpnTuningDesc: "Configure the loopback HTTP/SOCKS5 port and local network access",
+      vpnRegionCardTitle: "Regional Discovery & Countries",
       subLatScanner: "IP Scan & Ping",
       subLatAudit: "IP Leak & 204 Check",
       subLatCustom: "Custom Nodes & Subs",
+      latReloadPingBtn: "↻ Ping",
+      latReloadScanBtn: "↻ Scan IPs",
       scanSniBtn: "Scan Open SNIs & Ports",
       scanTotalLbl: "IPs Scanned",
       scanStage1Lbl: "TLS/QUIC Handshake OK",
@@ -1209,13 +1225,19 @@
     } catch {}
   }
 
+  function setBtnLoading(btn, busy) {
+    if (!btn) return;
+    btn.disabled = !!busy;
+    btn.classList.toggle("is-loading", !!busy);
+  }
+
   async function discoverRegionServers(targetCc) {
     const target = (targetCc || selectedDiscoverCc || "AE").trim().toUpperCase();
     const btn1 = $("vpnDiscoverCountryBtn");
     const btn2 = $("vpnDiscoverArabBtn");
     const btn3 = $("mDiscoverRegionBtn");
     const lbl = $("vpnDiscoverStatusLbl");
-    [btn1, btn2, btn3].forEach((b) => { if (b) b.disabled = true; });
+    [btn1, btn2, btn3].forEach((b) => setBtnLoading(b, true));
     if (lbl) {
       lbl.hidden = false;
       lbl.textContent = state.lang === "en"
@@ -1242,7 +1264,7 @@
       if (lbl) lbl.textContent = `❌ ${e.message}`;
       toast(e.message, true);
     } finally {
-      [btn1, btn2, btn3].forEach((b) => { if (b) b.disabled = false; });
+      [btn1, btn2, btn3].forEach((b) => setBtnLoading(b, false));
     }
   }
 
@@ -3473,6 +3495,12 @@
 
   // Command Palette
   const COMMANDS = [
+    ["Connect / Disconnect VPN", () => { switchTab("vpn"); setSubPane("vpnSubNav", "tab-vpn", "overview"); toggleVpnConnection(); }],
+    ["Ping All VPN Servers", () => { switchTab("vpn"); setSubPane("vpnSubNav", "tab-vpn", "overview"); $("vpnPingAllBtn")?.click(); }],
+    ["Sync VPN Server Pool", () => { switchTab("vpn"); syncVpnPool(true); }],
+    ["Open Chains, Bypass & Regions", () => { switchTab("vpn"); setSubPane("vpnSubNav", "tab-vpn", "bypass"); }],
+    ["Open Connections, Logs & Tuning", () => { switchTab("vpn"); setSubPane("vpnSubNav", "tab-vpn", "inspector"); }],
+    ["Add Custom VPN Server", () => { switchTab("vpn"); setSubPane("vpnSubNav", "tab-vpn", "overview"); if ($("vpnQuickAddBox")) { $("vpnQuickAddBox").hidden = false; $("vpnQuickAddInput")?.focus(); } }],
     ["Generate Mixed Config (Ctrl+G)", () => generateMixed()],
     ["Auto-Optimize for My ISP", () => { switchTab("mixed"); runAutoOptimize(); }],
     ["Auto Setup: Key + Lantern + Mix", () => $("mixedQuickSetupBtn").click()],
@@ -3516,6 +3544,8 @@
       });
     });
     $("cmdList")._filtered = filtered;
+    const selEl = $("cmdList").querySelector(".cmd-item.sel");
+    if (selEl && typeof selEl.scrollIntoView === "function") selEl.scrollIntoView({ block: "nearest" });
   }
 
   // ── Built-In Native VPN Panel (Echelon) ──────────────────────────────────
@@ -3587,7 +3617,11 @@
     const nav = $(navId);
     const tab = $(tabId);
     if (!nav || !tab) return;
-    nav.querySelectorAll("[data-subnav]").forEach((b) => b.classList.toggle("active", b.dataset.subnav === pane));
+    nav.querySelectorAll("[data-subnav]").forEach((b) => {
+      const on = b.dataset.subnav === pane;
+      b.classList.toggle("active", on);
+      if (b.getAttribute("role") === "tab") b.setAttribute("aria-selected", on ? "true" : "false");
+    });
     tab.querySelectorAll("[data-subpane]").forEach((el) => {
       el.classList.toggle("sub-hidden", el.dataset.subpane !== pane);
     });
@@ -3803,7 +3837,35 @@
     }
 
     if (!filtered.length) {
-      grid.innerHTML = `<div class="muted small">${state.lang === "en" ? "No matching servers for this filter. Use + Add Server or Sync Pool." : "سروری با این فیلتر یافت نشد. از «+ افزودن سرور» یا «همگام‌سازی» استفاده کنید."}</div>`;
+      const wrap = document.createElement("div");
+      wrap.className = "vpn-empty-state";
+      const msg = document.createElement("div");
+      msg.className = "muted small";
+      msg.textContent = state.lang === "en"
+        ? "No servers match the active filters."
+        : "سروری با فیلترهای فعلی پیدا نشد.";
+      const actions = document.createElement("div");
+      actions.className = "row";
+      const resetBtn = document.createElement("button");
+      resetBtn.type = "button";
+      resetBtn.className = "btn sm";
+      resetBtn.textContent = state.lang === "en" ? "Reset Filters" : "پاک کردن فیلترها";
+      resetBtn.addEventListener("click", () => {
+        vpnState.filter = "all";
+        vpnState.regionFilter = "all";
+        if ($("vpnServerSearch")) $("vpnServerSearch").value = "";
+        $("vpnSrvFilterBar")?.querySelectorAll("button").forEach((x) => x.classList.toggle("active", x.dataset.vsfilter === "all"));
+        $("vpnRegionFilterBar")?.querySelectorAll("button").forEach((x) => x.classList.toggle("active", x.dataset.vrfilter === "all"));
+        renderVpnServers(list, activeName);
+      });
+      const syncBtn = document.createElement("button");
+      syncBtn.type = "button";
+      syncBtn.className = "btn sm primary";
+      syncBtn.textContent = state.lang === "en" ? "Sync Pool" : "همگام‌سازی";
+      syncBtn.addEventListener("click", () => syncVpnPool(true));
+      actions.append(resetBtn, syncBtn);
+      wrap.append(msg, actions);
+      grid.appendChild(wrap);
       return;
     }
 
@@ -3812,9 +3874,16 @@
       btn.type = "button";
       btn.className = "vpn-srv-chip" + (srv.name === activeName ? " active" : "");
       const pInfo = vpnState.pings[srv.name];
+      if (pInfo) {
+        const dot = document.createElement("span");
+        const ms = Number(pInfo.ping_ms || 0);
+        const cls = !pInfo.ok ? "bad" : ms <= 120 ? "good" : ms <= 280 ? "mid" : "bad";
+        dot.className = `ping-dot ${cls}`;
+        btn.appendChild(dot);
+      }
       const pSuffix = pInfo ? (pInfo.ok && pInfo.ping_ms ? ` · ${pInfo.ping_ms}ms` : " · ×") : "";
       const flg = srv.flag ? `${srv.flag} ` : "";
-      btn.textContent = `${flg}${srv.name} · ${srv.protocol}${pSuffix}`;
+      btn.appendChild(document.createTextNode(`${flg}${srv.name} · ${srv.protocol}${pSuffix}`));
       btn.addEventListener("click", async () => {
         if ($("vpnServerSelect")) $("vpnServerSelect").value = srv.name;
         if ($("vpnActiveServerLbl") && vpnState.status?.state !== "connected") {
@@ -3991,6 +4060,8 @@
   }
 
   async function syncVpnPool(refreshLantern = true) {
+    setBtnLoading($("vpnSyncBtn"), true);
+    setBtnLoading($("vpnPoolReloadBtn"), true);
     try {
       const res = await api("/api/vpn/sync", {
         method: "POST",
@@ -4002,6 +4073,9 @@
       }
     } catch (e) {
       toast(e.message, true);
+    } finally {
+      setBtnLoading($("vpnSyncBtn"), false);
+      setBtnLoading($("vpnPoolReloadBtn"), false);
     }
   }
 
@@ -4078,6 +4152,7 @@
   }
 
   function initVpnPanel() {
+    initSubNav("vpnSubNav", "tab-vpn", "overview");
     initSubNav("mixedSubNav", "tab-mixed", "overview");
     initSubNav("latencySubNav", "tab-latency", "scanner");
     if ($("vpnPowerOrb")) $("vpnPowerOrb").addEventListener("click", toggleVpnConnection);
@@ -4161,7 +4236,10 @@
     if ($("vpnPsiphonStopBtn")) $("vpnPsiphonStopBtn").addEventListener("click", stopPsiphonBridge);
     if ($("vpnQuickAddToggleBtn") && $("vpnQuickAddBox")) {
       $("vpnQuickAddToggleBtn").addEventListener("click", () => {
-        $("vpnQuickAddBox").hidden = !$("vpnQuickAddBox").hidden;
+        setSubPane("vpnSubNav", "tab-vpn", "overview");
+        const nextHidden = !$("vpnQuickAddBox").hidden;
+        $("vpnQuickAddBox").hidden = nextHidden;
+        if (!nextHidden) $("vpnQuickAddInput")?.focus();
       });
     }
     if ($("vpnQuickAddCancelBtn") && $("vpnQuickAddBox")) {
@@ -4238,7 +4316,7 @@
     }
     if ($("vpnPingAllBtn")) {
       $("vpnPingAllBtn").addEventListener("click", async () => {
-        $("vpnPingAllBtn").disabled = true;
+        setBtnLoading($("vpnPingAllBtn"), true);
         try {
           const res = await api("/api/vpn/ping-all", {
             method: "POST",
@@ -4251,7 +4329,7 @@
           const okCnt = (res.results || []).filter((r) => r.ok).length;
           toast(`Benchmark complete: ${okCnt}/${(res.results || []).length} reachable`);
         } catch (e) { toast(e.message, true); }
-        finally { $("vpnPingAllBtn").disabled = false; }
+        finally { setBtnLoading($("vpnPingAllBtn"), false); }
       });
     }
     if ($("vpnSrvFilterBar")) {

@@ -12,7 +12,7 @@
   --line: rgba(226, 232, 240, .09);
   --line-strong: rgba(226, 232, 240, .18);
   --fg: #eef2f8;
-  --muted: #8b9bb4;
+  --muted: #9aaac2;
   --accent: #0ea5e9;
   --accent2: #38bdf8;
   --accent-glow: rgba(14, 165, 233, .22);
@@ -44,7 +44,7 @@ html[data-theme="amoled"] {
   --line: rgba(255, 255, 255, .10);
   --line-strong: rgba(255, 255, 255, .19);
   --fg: #f8fafc;
-  --muted: #8b95aa;
+  --muted: #9ca8bd;
   --accent: #38bdf8;
   --accent2: #7dd3fc;
   --accent-glow: rgba(56, 189, 248, .24);
@@ -83,6 +83,11 @@ html[data-theme="light"] {
 }
 
 * { box-sizing: border-box; }
+[hidden] { display: none !important; }
+button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, summary:focus-visible {
+  outline: 2px solid var(--accent2);
+  outline-offset: 2px;
+}
 html, body {
   margin: 0;
   padding: 0;
@@ -121,14 +126,14 @@ html, body {
 }
 
 .nav-rail {
-  margin: 12px;
+  margin: 10px;
   border-radius: 20px;
   background: var(--bg2);
   border: 1px solid var(--line);
   display: flex;
   flex-direction: column;
-  padding: 14px 12px;
-  gap: 10px;
+  padding: 10px 10px;
+  gap: 6px;
   overflow-y: auto;
   box-shadow: 0 18px 42px -18px var(--lg-shadow);
 }
@@ -160,6 +165,8 @@ html, body {
   font: 700 10px var(--mono);
   padding: 2px 7px;
   border-radius: 99px;
+  white-space: nowrap;
+  flex-shrink: 0;
   background: linear-gradient(135deg, rgba(59, 130, 246, .24), rgba(139, 92, 246, .24));
   border: 1px solid rgba(96, 165, 250, .38);
   color: var(--accent2);
@@ -173,7 +180,7 @@ html, body {
   text-transform: uppercase;
   color: var(--muted);
   opacity: .72;
-  padding: 8px 10px 3px;
+  padding: 5px 10px 2px;
 }
 .nav-group-lbl:first-child { padding-top: 2px; }
 
@@ -265,7 +272,7 @@ html[data-theme="light"] .ico3d-latency { color: #0284c7; }
   border: 1px solid transparent;
   background: transparent;
   color: var(--muted);
-  padding: 8px 10px;
+  padding: 6px 9px;
   border-radius: 12px;
   cursor: pointer;
   font: inherit;
@@ -303,8 +310,8 @@ html[data-theme="light"] .nav-btn kbd { background: rgba(15, 23, 42, .04); }
 .nav-footer {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding-top: 10px;
+  gap: 5px;
+  padding-top: 7px;
   border-top: 1px solid var(--line);
 }
 .status-pill {
@@ -321,7 +328,7 @@ html[data-theme="light"] .nav-btn kbd { background: rgba(15, 23, 42, .04); }
 .dot.ok { background: var(--ok); box-shadow: 0 0 0 3px rgba(34, 197, 94, .22), 0 0 10px rgba(34, 197, 94, .65); }
 .dot.busy { background: var(--warn); box-shadow: 0 0 0 3px rgba(245, 158, 11, .24); }
 .dot.err { background: var(--err); box-shadow: 0 0 0 3px rgba(239, 68, 68, .24); }
-.rail-actions { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+.rail-actions { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; }
 .icon-btn {
   height: 36px;
   border-radius: 11px;
@@ -628,7 +635,33 @@ select option { background: var(--bg2); color: var(--fg); }
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, .36), 0 10px 22px -6px rgba(14, 165, 233, .68);
 }
 .btn.sm { padding: 6px 11px; font-size: 12px; border-radius: 7.5px; }
-.btn:disabled { opacity: .48; cursor: not-allowed; }
+.btn.ghost {
+  background: transparent;
+  border-color: transparent;
+  color: var(--muted);
+}
+.btn.ghost:hover:not(:disabled) {
+  background: rgba(148, 163, 184, .10);
+  border-color: var(--line);
+  color: var(--fg);
+  box-shadow: none;
+}
+.btn.is-loading {
+  position: relative;
+  pointer-events: none;
+}
+.btn.is-loading::before {
+  content: "";
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 2px solid currentColor;
+  border-top-color: transparent;
+  display: inline-block;
+  animation: echelonSpin .7s linear infinite;
+}
+@keyframes echelonSpin { to { transform: rotate(360deg); } }
+.btn:disabled { opacity: .52; cursor: not-allowed; }
 
 .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .copy-row { display: flex; gap: 8px; align-items: center; }
@@ -710,6 +743,12 @@ html[data-theme="light"] .badge { color: #15803d; }
 html[data-theme="light"] .badge.warn { color: #b45309; }
 .badge.err { background: rgba(239, 68, 68, .16); color: #f87171; border-color: rgba(239, 68, 68, .36); }
 html[data-theme="light"] .badge.err { color: #b91c1c; }
+.badge.subtle {
+  background: var(--lg-input);
+  color: var(--muted);
+  border-color: var(--line);
+  font-weight: 600;
+}
 
 .val-details {
   margin-top: 9px;
@@ -1323,6 +1362,9 @@ html[data-theme="light"] .lg-cursor-lens {
 .nav-backdrop {
   position: fixed;
   inset: 0;
+  display: block;
+  width: 100vw;
+  height: 100vh;
   background: rgba(2, 6, 23, .55);
   backdrop-filter: blur(4px);
   z-index: 44;
@@ -1484,22 +1526,22 @@ html[data-theme="light"] .tele-pill.ok { color: #15803d; }
 /* ── Built-In Native VPN Panel (v1.0.0) ────────────────────────────────── */
 .vpn-hero-card {
   display: grid;
-  grid-template-columns: minmax(270px, 340px) 1fr;
-  gap: 24px;
+  grid-template-columns: minmax(240px, 300px) 1fr;
+  gap: 20px;
   align-items: center;
-  padding: 22px 24px;
+  padding: 18px 22px;
 }
 .vpn-orb-stage {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 14px;
+  gap: 12px;
   text-align: center;
 }
 .vpn-orb {
   position: relative;
-  width: 172px;
-  height: 172px;
+  width: 152px;
+  height: 152px;
   border-radius: 50%;
   border: 1.5px solid rgba(56, 189, 248, .32);
   background: radial-gradient(circle at 34% 26%, rgba(14, 165, 233, .18), rgba(10, 15, 24, .92) 74%);
@@ -1561,9 +1603,9 @@ html[data-theme="light"] .tele-pill.ok { color: #15803d; }
   z-index: 2;
 }
 .vpn-orb-logo {
-  width: 64px;
-  height: 64px;
-  border-radius: 18px;
+  width: 56px;
+  height: 56px;
+  border-radius: 16px;
   box-shadow: 0 10px 24px -6px rgba(0, 0, 0, .55);
 }
 .vpn-orb-label {
@@ -1610,14 +1652,36 @@ html[data-theme="light"] .vpn-exit-notice {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
   gap: 12px;
-  margin-bottom: 14px;
 }
 .vpn-server-grid {
   display: flex;
   flex-wrap: wrap;
   gap: 7px;
-  max-height: 230px;
+  max-height: 280px;
   overflow-y: auto;
+}
+.ping-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--muted);
+}
+.ping-dot.good { background: var(--ok); box-shadow: 0 0 6px rgba(16, 185, 129, .55); }
+.ping-dot.mid { background: var(--warn); }
+.ping-dot.bad { background: var(--err); }
+.vpn-empty-state {
+  width: 100%;
+  padding: 22px 16px;
+  border-radius: 12px;
+  background: var(--lg-input);
+  border: 1px dashed var(--line-strong);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  text-align: center;
 }
 .vpn-srv-chip {
   display: inline-flex;
@@ -1711,7 +1775,7 @@ html[data-theme="light"] .vpn-srv-chip.active { color: var(--accent2); }
   transition: transform .16s, border-color .16s, color .16s;
 }
 .kpi-reload-btn:hover {
-  color: var(--text);
+  color: var(--fg);
   border-color: var(--accent);
   transform: rotate(30deg);
 }
@@ -1736,7 +1800,7 @@ html[data-theme="light"] .vpn-srv-chip.active { color: var(--accent2); }
   background: rgba(59, 130, 246, .08);
   border: 1px dashed rgba(96, 165, 250, .42);
   font-size: 12px;
-  color: var(--text);
+  color: var(--fg);
   overflow-x: auto;
   white-space: nowrap;
 }
@@ -1772,7 +1836,7 @@ html[data-theme="light"] .vpn-srv-chip.active { color: var(--accent2); }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .lg-backdrop, .topo-flow-line { animation: none !important; }
+  .lg-backdrop, .topo-flow-line, .btn.is-loading::before, .vpn-orb-ring { animation: none !important; }
   .lg-cursor-lens, .spatial-3d-canvas { display: none !important; }
   html[data-appearance="liquid_glass"] .ico3d,
   html[data-appearance="liquid_glass"] .lg-magnified,
@@ -1794,7 +1858,7 @@ html[data-theme="light"] .vpn-srv-chip.active { color: var(--accent2); }
   border-radius: 999px;
   border: 1px solid var(--line);
   background: var(--lg-input);
-  color: var(--text);
+  color: var(--fg);
   cursor: pointer;
   transition: transform 0.14s ease, border-color 0.14s ease, background 0.14s ease;
 }
