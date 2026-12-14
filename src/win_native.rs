@@ -9,7 +9,7 @@ use windows_sys::Win32::{
     Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE},
     System::Registry::{
         RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
-        HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
+        HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_DWORD, REG_SZ,
     },
     UI::HiDpi::{
         GetDpiForSystem, SetProcessDpiAwarenessContext,
@@ -369,7 +369,42 @@ pub fn bind_socket_to_physical_if(raw_sock: std::os::windows::io::RawSocket, if_
 #[cfg(not(windows))]
 pub fn bind_socket_to_physical_if(_raw_sock: usize, _if_index: u32) {}
 
+static EGRESS_CACHE: std::sync::OnceLock<
+    std::sync::RwLock<Option<(std::time::Instant, PhysicalEgressInfo)>>,
+> = std::sync::OnceLock::new();
+
+const EGRESS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(15);
+
+pub fn invalidate_physical_egress_cache() {
+    if let Some(lock) = EGRESS_CACHE.get() {
+        if let Ok(mut w) = lock.write() {
+            *w = None;
+        }
+    }
+}
+
 pub fn detect_physical_egress() -> PhysicalEgressInfo {
+    let cache = EGRESS_CACHE.get_or_init(|| std::sync::RwLock::new(None));
+    if let Ok(r) = cache.read() {
+        if let Some((ts, ref info)) = *r {
+            if ts.elapsed() < EGRESS_CACHE_TTL {
+                return info.clone();
+            }
+        }
+    }
+    detect_physical_egress_fresh()
+}
+
+pub fn detect_physical_egress_fresh() -> PhysicalEgressInfo {
+    let info = compute_physical_egress();
+    let cache = EGRESS_CACHE.get_or_init(|| std::sync::RwLock::new(None));
+    if let Ok(mut w) = cache.write() {
+        *w = Some((std::time::Instant::now(), info.clone()));
+    }
+    info
+}
+
+fn compute_physical_egress() -> PhysicalEgressInfo {
     let mut skipped: Vec<String> = Vec::new();
     let mut candidates: Vec<(u8, String, std::net::Ipv4Addr)> = Vec::new();
     if let Ok(ifaces) = local_ip_address::list_afinet_netifas() {
@@ -419,13 +454,20 @@ pub fn detect_physical_egress() -> PhysicalEgressInfo {
     }
     PhysicalEgressInfo {
         adapter_name: String::new(),
-        ipv4: get_lan_ipv4(),
+        ipv4: get_lan_ipv4_uncached(),
         if_index: None,
         virtual_adapters_skipped: skipped,
     }
 }
 
 pub fn get_lan_ipv4() -> Option<String> {
+    if let Some(ip) = detect_physical_egress().ipv4 {
+        return Some(ip);
+    }
+    get_lan_ipv4_uncached()
+}
+
+fn get_lan_ipv4_uncached() -> Option<String> {
     if let Ok(ifaces) = local_ip_address::list_afinet_netifas() {
         let mut candidates: Vec<(u8, String)> = Vec::new();
         for (name, ip) in ifaces {
@@ -892,97 +934,153 @@ fn notify_wininet_proxy_changed() {
 }
 
 #[cfg(windows)]
-fn reg_query_value(name: &str) -> Option<String> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let out = std::process::Command::new("reg")
-        .args([
-            "query",
-            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
-            "/v",
-            name,
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
+const INET_SETTINGS_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+
+#[cfg(windows)]
+fn reg_read_dword(hkey: *mut core::ffi::c_void, name: &str) -> Option<u32> {
+    let w_name = to_wide(name);
+    let mut reg_type: u32 = 0;
+    let mut val: u32 = 0;
+    let mut size: u32 = std::mem::size_of::<u32>() as u32;
+    let rc = unsafe {
+        RegQueryValueExW(
+            hkey,
+            w_name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut reg_type,
+            (&mut val as *mut u32).cast::<u8>(),
+            &mut size,
+        )
+    };
+    if rc == 0 && reg_type == REG_DWORD && size == 4 {
+        Some(val)
+    } else {
+        None
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with(name) {
-            let parts: Vec<&str> = trimmed.splitn(3, "    ").collect();
-            if parts.len() == 3 {
-                return Some(parts[2].trim().to_string());
-            }
-            if let Some(idx) = trimmed.find("REG_") {
-                let after = &trimmed[idx..];
-                if let Some(ws) = after.find(char::is_whitespace) {
-                    return Some(after[ws..].trim().to_string());
-                }
-            }
-        }
-    }
-    None
 }
 
 #[cfg(windows)]
-fn reg_set_value(name: &str, reg_type: &str, value: &str) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let out = std::process::Command::new("reg")
-        .args([
-            "add",
-            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
-            "/v",
-            name,
-            "/t",
-            reg_type,
-            "/d",
-            value,
-            "/f",
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| format!("reg add {name} failed: {e}"))?;
-    if out.status.success() {
+fn reg_read_sz(hkey: *mut core::ffi::c_void, name: &str) -> Option<String> {
+    let w_name = to_wide(name);
+    let mut reg_type: u32 = 0;
+    let mut size: u32 = 0;
+    let rc0 = unsafe {
+        RegQueryValueExW(
+            hkey,
+            w_name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut reg_type,
+            std::ptr::null_mut(),
+            &mut size,
+        )
+    };
+    if rc0 != 0 || size == 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; (size as usize).div_ceil(2) + 1];
+    let mut actual = (buf.len() * 2) as u32;
+    let rc1 = unsafe {
+        RegQueryValueExW(
+            hkey,
+            w_name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut reg_type,
+            buf.as_mut_ptr().cast::<u8>(),
+            &mut actual,
+        )
+    };
+    if rc1 != 0 {
+        return None;
+    }
+    let chars = (actual as usize / 2).min(buf.len());
+    let slice = &buf[..chars];
+    let trimmed_end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+    Some(String::from_utf16_lossy(&slice[..trimmed_end]))
+}
+
+#[cfg(windows)]
+fn reg_write_dword(hkey: *mut core::ffi::c_void, name: &str, value: u32) -> Result<(), String> {
+    let w_name = to_wide(name);
+    let rc = unsafe {
+        RegSetValueExW(
+            hkey,
+            w_name.as_ptr(),
+            0,
+            REG_DWORD,
+            (&value as *const u32).cast::<u8>(),
+            std::mem::size_of::<u32>() as u32,
+        )
+    };
+    if rc == 0 {
         Ok(())
     } else {
-        Err(format!(
-            "reg add {name} exited {}: {}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr)
-        ))
+        Err(format!("RegSetValueExW({name}) failed (code {rc})"))
+    }
+}
+
+#[cfg(windows)]
+fn reg_write_sz(hkey: *mut core::ffi::c_void, name: &str, value: &str) -> Result<(), String> {
+    let w_name = to_wide(name);
+    let w_val = to_wide(value);
+    let bytes_len = (w_val.len() * 2) as u32;
+    let rc = unsafe {
+        RegSetValueExW(
+            hkey,
+            w_name.as_ptr(),
+            0,
+            REG_SZ,
+            w_val.as_ptr().cast::<u8>(),
+            bytes_len,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(format!("RegSetValueExW({name}) failed (code {rc})"))
+    }
+}
+
+pub fn read_windows_system_proxy_snapshot() -> SystemProxySnapshot {
+    #[cfg(windows)]
+    unsafe {
+        let subkey = to_wide(INET_SETTINGS_KEY);
+        let mut hkey = std::ptr::null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+            return SystemProxySnapshot::default();
+        }
+        let proxy_enable = reg_read_dword(hkey, "ProxyEnable").unwrap_or(0);
+        let proxy_server = reg_read_sz(hkey, "ProxyServer").unwrap_or_default();
+        let proxy_override = reg_read_sz(hkey, "ProxyOverride").unwrap_or_default();
+        RegCloseKey(hkey);
+        SystemProxySnapshot {
+            proxy_enable,
+            proxy_server,
+            proxy_override,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        SystemProxySnapshot::default()
     }
 }
 
 pub fn enable_windows_system_proxy(listen_port: u16) -> Result<SystemProxySnapshot, String> {
     #[cfg(windows)]
     {
-        let prev_enable = reg_query_value("ProxyEnable")
-            .and_then(|v| {
-                let s = v.trim();
-                if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-                    u32::from_str_radix(hex, 16).ok()
-                } else {
-                    s.parse::<u32>().ok()
-                }
-            })
-            .unwrap_or(0);
-        let prev_server = reg_query_value("ProxyServer").unwrap_or_default();
-        let prev_override = reg_query_value("ProxyOverride").unwrap_or_default();
-        let snapshot = SystemProxySnapshot {
-            proxy_enable: prev_enable,
-            proxy_server: prev_server,
-            proxy_override: prev_override,
-        };
-
+        let snapshot = read_windows_system_proxy_snapshot();
+        let subkey = to_wide(INET_SETTINGS_KEY);
+        let mut hkey = std::ptr::null_mut();
+        let rc = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_WRITE, &mut hkey) };
+        if rc != 0 {
+            return Err(format!("RegOpenKeyExW Internet Settings failed (code {rc})"));
+        }
         let server_str = format!("127.0.0.1:{listen_port}");
         let bypass_str = "localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;192.168.*;<local>";
-        reg_set_value("ProxyEnable", "REG_DWORD", "1")?;
-        reg_set_value("ProxyServer", "REG_SZ", &server_str)?;
-        reg_set_value("ProxyOverride", "REG_SZ", bypass_str)?;
+        let res = reg_write_dword(hkey, "ProxyEnable", 1)
+            .and_then(|_| reg_write_sz(hkey, "ProxyServer", &server_str))
+            .and_then(|_| reg_write_sz(hkey, "ProxyOverride", bypass_str));
+        unsafe { RegCloseKey(hkey); }
+        res?;
         notify_wininet_proxy_changed();
         Ok(snapshot)
     }
@@ -996,11 +1094,19 @@ pub fn enable_windows_system_proxy(listen_port: u16) -> Result<SystemProxySnapsh
 pub fn restore_windows_system_proxy(snapshot: &SystemProxySnapshot) -> Result<(), String> {
     #[cfg(windows)]
     {
-        reg_set_value("ProxyEnable", "REG_DWORD", &snapshot.proxy_enable.to_string())?;
-        reg_set_value("ProxyServer", "REG_SZ", &snapshot.proxy_server)?;
-        if !snapshot.proxy_override.is_empty() {
-            reg_set_value("ProxyOverride", "REG_SZ", &snapshot.proxy_override)?;
+        let subkey = to_wide(INET_SETTINGS_KEY);
+        let mut hkey = std::ptr::null_mut();
+        let rc = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_WRITE, &mut hkey) };
+        if rc != 0 {
+            return Err(format!("RegOpenKeyExW Internet Settings failed (code {rc})"));
         }
+        let mut res = reg_write_dword(hkey, "ProxyEnable", snapshot.proxy_enable)
+            .and_then(|_| reg_write_sz(hkey, "ProxyServer", &snapshot.proxy_server));
+        if res.is_ok() && !snapshot.proxy_override.is_empty() {
+            res = reg_write_sz(hkey, "ProxyOverride", &snapshot.proxy_override);
+        }
+        unsafe { RegCloseKey(hkey); }
+        res?;
         notify_wininet_proxy_changed();
         Ok(())
     }

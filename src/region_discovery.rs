@@ -12,6 +12,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 
 #[derive(Debug, Clone)]
 struct RawCandidate {
@@ -214,16 +215,31 @@ fn push_parsed_link(
     }
 }
 
-async fn fetch_first_working_text(client: &reqwest::Client, urls: &[String]) -> Option<String> {
+pub async fn fetch_first_working_text(client: &reqwest::Client, urls: &[String]) -> Option<String> {
+    if urls.is_empty() {
+        return None;
+    }
+    let mut set = JoinSet::new();
     for u in urls {
-        if let Ok(resp) = client.get(u).send().await {
-            if resp.status().is_success() {
-                if let Ok(txt) = resp.text().await {
-                    if !txt.trim().is_empty() {
-                        return Some(txt);
-                    }
-                }
+        let c = client.clone();
+        let url = u.clone();
+        set.spawn(async move {
+            let resp = c.get(&url).send().await.ok()?;
+            if !resp.status().is_success() {
+                return None;
             }
+            let txt = resp.text().await.ok()?;
+            if txt.trim().is_empty() {
+                None
+            } else {
+                Some(txt)
+            }
+        });
+    }
+    while let Some(res) = set.join_next().await {
+        if let Ok(Some(txt)) = res {
+            set.abort_all();
+            return Some(txt);
         }
     }
     None
@@ -558,9 +574,20 @@ async fn batch_geoip_lookup(
     let mut unique_ips: Vec<String> = Vec::new();
     let mut seen_ip = HashSet::new();
 
+    let dns_sem = Arc::new(Semaphore::new(32));
+    let mut dns_set = JoinSet::new();
     for h in hosts.iter().take(50) {
-        if let Some(ip) = resolve_ipv4_for_geoip(h).await {
-            host_to_ip.insert(h.clone(), ip.clone());
+        let host = h.clone();
+        let permit_sem = dns_sem.clone();
+        dns_set.spawn(async move {
+            let _p = permit_sem.acquire().await.ok()?;
+            let ip = resolve_ipv4_for_geoip(&host).await?;
+            Some((host, ip))
+        });
+    }
+    while let Some(res) = dns_set.join_next().await {
+        if let Ok(Some((h, ip))) = res {
+            host_to_ip.insert(h, ip.clone());
             if seen_ip.insert(ip.clone()) {
                 unique_ips.push(ip);
             }
@@ -589,46 +616,51 @@ async fn batch_geoip_lookup(
     }
 
     if ip_info.is_empty() {
-        for ip in unique_ips.iter().take(12) {
-            if let Ok(resp) = client
-                .get(format!("https://ipwho.is/{ip}"))
-                .send()
-                .await
-            {
-                if resp.status().is_success() {
-                    if let Ok(v) = resp.json::<Value>().await {
-                        if v.get("success").and_then(|b| b.as_bool()) == Some(true) {
-                            let cc = v
-                                .get("country_code")
-                                .and_then(|s| s.as_str())
-                                .unwrap_or("")
-                                .to_string();
-                            let city = v
-                                .get("city")
-                                .and_then(|s| s.as_str())
-                                .unwrap_or("")
-                                .to_string();
-                            let isp = v
-                                .get("connection")
-                                .and_then(|c| c.get("isp"))
-                                .and_then(|s| s.as_str())
-                                .unwrap_or("")
-                                .to_string();
-                            if !cc.is_empty() {
-                                ip_info.insert(
-                                    ip.clone(),
-                                    IpApiBatchItem {
-                                        status: "success".into(),
-                                        country_code: cc,
-                                        city,
-                                        isp,
-                                        query: ip.clone(),
-                                    },
-                                );
-                            }
-                        }
-                    }
+        let geo_sem = Arc::new(Semaphore::new(12));
+        let mut geo_set = JoinSet::new();
+        for ip in unique_ips.iter().take(12).cloned() {
+            let c = client.clone();
+            let sem_c = geo_sem.clone();
+            geo_set.spawn(async move {
+                let _p = sem_c.acquire().await.ok()?;
+                let resp = c.get(format!("https://ipwho.is/{ip}")).send().await.ok()?;
+                if !resp.status().is_success() {
+                    return None;
                 }
+                let v = resp.json::<Value>().await.ok()?;
+                if v.get("success").and_then(|b| b.as_bool()) != Some(true) {
+                    return None;
+                }
+                let cc = v
+                    .get("country_code")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if cc.is_empty() {
+                    return None;
+                }
+                let city = v.get("city").and_then(|s| s.as_str()).unwrap_or("").to_string();
+                let isp = v
+                    .get("connection")
+                    .and_then(|c| c.get("isp"))
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                Some((
+                    ip.clone(),
+                    IpApiBatchItem {
+                        status: "success".into(),
+                        country_code: cc,
+                        city,
+                        isp,
+                        query: ip,
+                    },
+                ))
+            });
+        }
+        while let Some(res) = geo_set.join_next().await {
+            if let Ok(Some((ip, item))) = res {
+                ip_info.insert(ip, item);
             }
         }
     }
@@ -695,15 +727,27 @@ pub async fn discover_regional_servers_with_feed_proxy(
     let mut seen_global: HashSet<(String, String, u16)> = HashSet::new();
 
     let per_country_cap = if target_countries.len() > 1 { 15 } else { 40 };
+    let cc_sem = Arc::new(Semaphore::new(8));
+    let mut cc_set = JoinSet::new();
     for cc in &target_countries {
-        let (cands, srcs) = fetch_country_candidates(&client, cc).await;
-        for s in srcs {
-            sources_set.insert(s);
-        }
-        for c in cands.into_iter().take(per_country_cap) {
-            let key = (c.protocol.clone(), c.host.to_ascii_lowercase(), c.port);
-            if seen_global.insert(key) {
-                all_candidates.push(c);
+        let cc_owned = cc.clone();
+        let c = client.clone();
+        let sem_c = cc_sem.clone();
+        cc_set.spawn(async move {
+            let _p = sem_c.acquire().await.ok();
+            fetch_country_candidates(&c, &cc_owned).await
+        });
+    }
+    while let Some(res) = cc_set.join_next().await {
+        if let Ok((cands, srcs)) = res {
+            for s in srcs {
+                sources_set.insert(s);
+            }
+            for c in cands.into_iter().take(per_country_cap) {
+                let key = (c.protocol.clone(), c.host.to_ascii_lowercase(), c.port);
+                if seen_global.insert(key) {
+                    all_candidates.push(c);
+                }
             }
         }
     }
@@ -712,7 +756,7 @@ pub async fn discover_regional_servers_with_feed_proxy(
     let probe_pool: Vec<RawCandidate> = all_candidates.into_iter().take(80).collect();
     let probed_candidates = probe_pool.len();
 
-    let sem = Arc::new(Semaphore::new(24));
+    let sem = Arc::new(Semaphore::new(48));
     let mut handles = Vec::with_capacity(probe_pool.len());
     for cand in probe_pool {
         let permit = sem.clone();

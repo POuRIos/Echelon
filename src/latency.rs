@@ -11,12 +11,13 @@ use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{lookup_host, TcpStream, UdpSocket};
 use tokio::process::Command;
 use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 
 pub const DEFAULT_CONNECTIVITY_URLS: &[(&str, &str)] = &[
     ("Google Android 204", "http://connectivitycheck.gstatic.com/generate_204"),
@@ -156,6 +157,17 @@ fn shared_http_client() -> Result<&'static reqwest::Client, String> {
     Ok(SHARED_HTTP_CLIENT.get().expect("initialized shared client"))
 }
 
+static DNS_CACHE: OnceLock<RwLock<HashMap<String, (Instant, Vec<IpAddr>)>>> = OnceLock::new();
+const DNS_CACHE_TTL: Duration = Duration::from_secs(300);
+
+pub fn clear_dns_cache() {
+    if let Some(lock) = DNS_CACHE.get() {
+        if let Ok(mut w) = lock.write() {
+            w.clear();
+        }
+    }
+}
+
 pub async fn resolve_host_unpoisoned(host: &str, port: u16, direct_bypass: bool) -> Vec<SocketAddr> {
     let clean = host.trim().trim_start_matches('[').trim_end_matches(']');
     if clean.is_empty() {
@@ -167,54 +179,85 @@ pub async fn resolve_host_unpoisoned(host: &str, port: u16, direct_bypass: bool)
     if clean.eq_ignore_ascii_case("localhost") {
         return vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)];
     }
+    let cache_key = clean.to_ascii_lowercase();
+    let cache = DNS_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Ok(r) = cache.read() {
+        if let Some((ts, ips)) = r.get(&cache_key) {
+            if ts.elapsed() < DNS_CACHE_TTL && !ips.is_empty() {
+                return ips.iter().map(|&ip| SocketAddr::new(ip, port)).collect();
+            }
+        }
+    }
+
+    let mut resolved_ips: Vec<IpAddr> = Vec::new();
     if let Ok(Ok(addrs)) = tokio::time::timeout(
-        Duration::from_millis(1500),
+        Duration::from_millis(1200),
         lookup_host((clean, port)),
     )
     .await
     {
-        let valid: Vec<SocketAddr> = addrs
-            .filter(|sa| !is_iran_dns_sinkhole(sa.ip()))
-            .collect();
-        if !valid.is_empty() {
-            return valid;
+        for sa in addrs {
+            if !is_iran_dns_sinkhole(sa.ip()) && !resolved_ips.contains(&sa.ip()) {
+                resolved_ips.push(sa.ip());
+            }
         }
     }
-    // Fallback to direct DoH JSON over numeric IPs (bypasses ISP DNS hijacking & sinkholes)
-    let client = build_probe_http_client(2500, direct_bypass);
-    for doh in [
-        format!("https://1.1.1.1/dns-query?name={clean}&type=A"),
-        format!("https://1.0.0.1/dns-query?name={clean}&type=A"),
-        format!("https://9.9.9.9:5053/dns-query?name={clean}&type=A"),
-    ] {
-        if let Ok(resp) = client
-            .get(&doh)
-            .header("Accept", "application/dns-json")
-            .send()
-            .await
-        {
-            if resp.status().is_success() {
-                if let Ok(val) = resp.json::<Value>().await {
-                    let mut resolved = Vec::new();
-                    if let Some(answers) = val.get("Answer").and_then(|v| v.as_array()) {
-                        for ans in answers {
-                            if ans.get("type").and_then(|t| t.as_u64()) == Some(1) {
-                                if let Some(data) = ans.get("data").and_then(|d| d.as_str()) {
-                                    if let Ok(ip) = data.trim().parse::<IpAddr>() {
-                                        if !is_iran_dns_sinkhole(ip) {
-                                            resolved.push(SocketAddr::new(ip, port));
-                                        }
+
+    // Concurrent hedged DoH JSON race over numeric IPs (bypasses ISP DNS hijacking & sinkholes)
+    if resolved_ips.is_empty() {
+        let client = build_probe_http_client(2200, direct_bypass);
+        let mut set = JoinSet::new();
+        for doh in [
+            format!("https://1.1.1.1/dns-query?name={clean}&type=A"),
+            format!("https://1.0.0.1/dns-query?name={clean}&type=A"),
+            format!("https://9.9.9.9:5053/dns-query?name={clean}&type=A"),
+        ] {
+            let c = client.clone();
+            set.spawn(async move {
+                let resp = c
+                    .get(&doh)
+                    .header("Accept", "application/dns-json")
+                    .send()
+                    .await
+                    .ok()?;
+                if !resp.status().is_success() {
+                    return None;
+                }
+                let val = resp.json::<Value>().await.ok()?;
+                let mut ips = Vec::new();
+                if let Some(answers) = val.get("Answer").and_then(|v| v.as_array()) {
+                    for ans in answers {
+                        if ans.get("type").and_then(|t| t.as_u64()) == Some(1) {
+                            if let Some(data) = ans.get("data").and_then(|d| d.as_str()) {
+                                if let Ok(ip) = data.trim().parse::<IpAddr>() {
+                                    if !is_iran_dns_sinkhole(ip) && !ips.contains(&ip) {
+                                        ips.push(ip);
                                     }
                                 }
                             }
                         }
                     }
-                    if !resolved.is_empty() {
-                        return resolved;
-                    }
                 }
+                if ips.is_empty() { None } else { Some(ips) }
+            });
+        }
+        while let Some(res) = set.join_next().await {
+            if let Ok(Some(ips)) = res {
+                resolved_ips = ips;
+                set.abort_all();
+                break;
             }
         }
+    }
+
+    if !resolved_ips.is_empty() {
+        if let Ok(mut w) = cache.write() {
+            if w.len() >= 2048 {
+                w.clear();
+            }
+            w.insert(cache_key, (Instant::now(), resolved_ips.clone()));
+        }
+        return resolved_ips.into_iter().map(|ip| SocketAddr::new(ip, port)).collect();
     }
     Vec::new()
 }
@@ -346,7 +389,7 @@ pub async fn probe_quic(host: &str, port: u16, timeout_ms: u64) -> Result<u64, S
             Ok(Err(e)) => return Err(format!("UDP recv error: {e}")),
             Err(_) => {
                 if attempt == 0 {
-                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    tokio::time::sleep(Duration::from_millis(80)).await;
                 }
             }
         }
@@ -539,7 +582,7 @@ pub async fn socks5_http_get(
             format!("{target_host}:{target_port}")
         };
         let http_req = format!(
-            "GET {req_path} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: Echelon/1.5.0\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+            "GET {req_path} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: Echelon/2.0.0\r\nAccept: */*\r\nConnection: close\r\n\r\n"
         );
         let t0 = Instant::now();
         stream
@@ -650,7 +693,7 @@ pub async fn http_proxy_get(
         };
         let full_url = format!("http://{host_hdr}{req_path}");
         let http_req = format!(
-            "GET {full_url} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: Echelon/1.5.0\r\nAccept: */*\r\nProxy-Connection: close\r\nConnection: close\r\n\r\n"
+            "GET {full_url} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: Echelon/2.0.0\r\nAccept: */*\r\nProxy-Connection: close\r\nConnection: close\r\n\r\n"
         );
         let t0 = Instant::now();
         stream
@@ -891,7 +934,7 @@ pub async fn run_precision_latency_probes(
     targets: Vec<LatencyTarget>,
     _test_url: &str,
 ) -> Vec<LatencyResult> {
-    let sem = Arc::new(Semaphore::new(16));
+    let sem = Arc::new(Semaphore::new(48));
     let mut handles = Vec::with_capacity(targets.len());
 
     for target in targets {
@@ -984,7 +1027,7 @@ pub async fn run_precision_latency_probes(
                         }
                     }
                     if i < 2 {
-                        tokio::time::sleep(Duration::from_millis(35)).await;
+                        tokio::time::sleep(Duration::from_millis(5)).await;
                     }
                 }
                 if !samples.is_empty() {
@@ -1063,7 +1106,7 @@ pub async fn run_precision_latency_probes(
                         }
                     }
                     if i < 2 {
-                        tokio::time::sleep(Duration::from_millis(35)).await;
+                        tokio::time::sleep(Duration::from_millis(5)).await;
                     }
                 }
                 if !samples.is_empty() {
@@ -1892,31 +1935,43 @@ pub async fn check_dns_poisoning() -> (bool, Vec<String>) {
         "cloudflare.com",
         "telegram.org",
     ];
-    let mut poisoned = false;
-    let mut details = Vec::new();
+    let mut set = JoinSet::new();
     for dom in domains {
-        if let Ok(Ok(addrs)) = tokio::time::timeout(
-            Duration::from_millis(2000),
-            lookup_host((dom, 443)),
-        )
-        .await
-        {
-            for addr in addrs {
-                let ip = addr.ip();
-                let is_dpi_sinkhole = match ip {
-                    IpAddr::V4(v4) => {
-                        let o = v4.octets();
-                        (o[0] == 10 && o[1] == 10 && o[2] == 34 && (34..=37).contains(&o[3]))
-                            || v4.is_private()
-                            || v4.is_loopback()
+        set.spawn(async move {
+            let mut local_poisoned = false;
+            let mut local_details = Vec::new();
+            if let Ok(Ok(addrs)) = tokio::time::timeout(
+                Duration::from_millis(2000),
+                lookup_host((dom, 443)),
+            )
+            .await
+            {
+                for addr in addrs {
+                    let ip = addr.ip();
+                    let is_dpi_sinkhole = match ip {
+                        IpAddr::V4(v4) => {
+                            let o = v4.octets();
+                            (o[0] == 10 && o[1] == 10 && o[2] == 34 && (34..=37).contains(&o[3]))
+                                || v4.is_private()
+                                || v4.is_loopback()
+                        }
+                        IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified(),
+                    };
+                    if is_dpi_sinkhole {
+                        local_poisoned = true;
+                        local_details.push(format!("{dom} -> {ip} (DPI Sinkhole / Hijack)"));
                     }
-                    IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified(),
-                };
-                if is_dpi_sinkhole {
-                    poisoned = true;
-                    details.push(format!("{dom} -> {ip} (DPI Sinkhole / Hijack)"));
                 }
             }
+            (local_poisoned, local_details)
+        });
+    }
+    let mut poisoned = false;
+    let mut details = Vec::new();
+    while let Some(res) = set.join_next().await {
+        if let Ok((p, d)) = res {
+            poisoned |= p;
+            details.extend(d);
         }
     }
     (poisoned, details)
@@ -2917,7 +2972,7 @@ pub async fn scan_cloudflare_sni_and_ports(endpoint: Option<&str>, mode: &str) -
         .filter(|s| !s.is_empty())
         .unwrap_or("162.159.199.2")
         .to_string();
-    let sem = Arc::new(Semaphore::new(8));
+    let sem = Arc::new(Semaphore::new(24));
 
     let port_list: &[u16] = &[443, 8443, 2053, 2083, 2087, 2096, 4443, 8095];
     let mut port_futs = Vec::with_capacity(port_list.len());
@@ -2934,13 +2989,16 @@ pub async fn scan_cloudflare_sni_and_ports(endpoint: Option<&str>, mode: &str) -
             );
             let mut unlocked_by_sni: Option<String> = None;
             if harsh && !tcp_res["ok"].as_bool().unwrap_or(false) {
-                for fallback_sni in ["chatgpt.com", "varzesh3.com"] {
-                    let alt = probe_tls_sni_handshake(&ep_c, p, fallback_sni, 2800).await;
-                    if alt["ok"].as_bool().unwrap_or(false) {
-                        unlocked_by_sni = Some(fallback_sni.to_string());
-                        tcp_res = alt;
-                        break;
-                    }
+                let (alt1, alt2) = tokio::join!(
+                    probe_tls_sni_handshake(&ep_c, p, "chatgpt.com", 2600),
+                    probe_tls_sni_handshake(&ep_c, p, "varzesh3.com", 2600)
+                );
+                if alt1["ok"].as_bool().unwrap_or(false) {
+                    unlocked_by_sni = Some("chatgpt.com".to_string());
+                    tcp_res = alt1;
+                } else if alt2["ok"].as_bool().unwrap_or(false) {
+                    unlocked_by_sni = Some("varzesh3.com".to_string());
+                    tcp_res = alt2;
                 }
             }
             let tcp_ok = tcp_res["ok"].as_bool().unwrap_or(false);
@@ -3108,21 +3166,30 @@ pub async fn scan_cloudflare_sni_and_ports(endpoint: Option<&str>, mode: &str) -
 }
 
 pub async fn check_ipv6_availability() -> Value {
-    let targets = [
+    let mut set = JoinSet::new();
+    for addr in [
         "[2606:4700:4700::1111]:443",
         "[2606:4700:103::2]:443",
-    ];
+    ] {
+        set.spawn(async move {
+            let t0 = Instant::now();
+            if let Ok(Ok(_)) = tokio::time::timeout(
+                Duration::from_millis(2200),
+                tokio::net::TcpStream::connect(addr),
+            )
+            .await
+            {
+                Some((t0.elapsed().as_millis() as u64).max(1))
+            } else {
+                None
+            }
+        });
+    }
     let mut best_rtt: Option<u64> = None;
-    for addr in targets {
-        let t0 = Instant::now();
-        if let Ok(Ok(_)) = tokio::time::timeout(
-            Duration::from_millis(2200),
-            tokio::net::TcpStream::connect(addr),
-        )
-        .await
-        {
-            let rtt = (t0.elapsed().as_millis() as u64).max(1);
+    while let Some(res) = set.join_next().await {
+        if let Ok(Some(rtt)) = res {
             best_rtt = Some(best_rtt.map_or(rtt, |prev| prev.min(rtt)));
+            set.abort_all();
             break;
         }
     }
@@ -3134,7 +3201,7 @@ pub async fn check_ipv6_availability() -> Value {
         "recommendation_en": if available {
             "IPv6 detected — default MASQUE settings may connect directly, or use chatgpt.com H2 for extra stability."
         } else {
-            "IPv4-only network — use MASQUE-H2 with a PattNG Bypass SNI (e.g. chatgpt.com) + firefox fingerprint."
+            "IPv4-only network — use MASQUE-H2 with an Adaptive H2-Stealth SNI (e.g. chatgpt.com) + firefox uTLS fingerprint."
         },
         "recommendation_fa": if available {
             "شبکه شما IPv6 فعال دارد؛ در صورت نیاز برای پایداری بیشتر از MASQUE-H2 با SNI chatgpt.com استفاده کنید."
@@ -3177,7 +3244,7 @@ pub async fn scan_clean_cloudflare_ips(
     };
 
     // Stage 1: Real protocol handshake filter (TLS ServerHello for H2, QUIC VN for H3)
-    let sem1 = Arc::new(Semaphore::new(32));
+    let sem1 = Arc::new(Semaphore::new(64));
     let mut stage1_handles = Vec::with_capacity(targets.len());
     for target in targets {
         let permit = sem1.clone();
@@ -3225,7 +3292,7 @@ pub async fn scan_clean_cloudflare_ips(
         && has_non_loopback_fail
     {
         rescue_pass_used = true;
-        let sem_r = Arc::new(Semaphore::new(16));
+        let sem_r = Arc::new(Semaphore::new(32));
         let rescue_snis = ["chatgpt.com", "varzesh3.com", "speedtest.net"];
         let mut r_handles = Vec::new();
         for (idx, (t, _)) in stage1_fail.iter().filter(|(t, _)| !t.host.starts_with("127.")).take(32).enumerate() {
@@ -3263,7 +3330,7 @@ pub async fn scan_clean_cloudflare_ips(
     let effective_sni = recommended_sni.as_deref().unwrap_or(clean_sni).to_string();
 
     // Stage 2: 3 additional stability samples on top 24 survivors (4 total samples)
-    let sem2 = Arc::new(Semaphore::new(12));
+    let sem2 = Arc::new(Semaphore::new(24));
     let mut stage2_handles = Vec::with_capacity(top_survivors.len());
     for (target, first_ms) in top_survivors {
         let permit = sem2.clone();
@@ -3272,18 +3339,26 @@ pub async fn scan_clean_cloudflare_ips(
             let _guard = permit.acquire().await.ok();
             let mut samples = vec![first_ms];
             let mut fails = 0u8;
+            let mut sample_set = JoinSet::new();
             for _ in 0..3 {
-                let sample = if use_h3 {
-                    probe_quic(&target.host, target.port, 2000).await.ok()
-                } else {
-                    let res = probe_tls_sni_handshake(&target.host, target.port, &sni_c, 2200).await;
-                    if res["ok"].as_bool().unwrap_or(false) {
-                        res["rtt_ms"].as_u64()
+                let h = target.host.clone();
+                let port = target.port;
+                let s = sni_c.clone();
+                sample_set.spawn(async move {
+                    if use_h3 {
+                        probe_quic(&h, port, 2000).await.ok()
                     } else {
-                        None
+                        let res = probe_tls_sni_handshake(&h, port, &s, 2200).await;
+                        if res["ok"].as_bool().unwrap_or(false) {
+                            res["rtt_ms"].as_u64()
+                        } else {
+                            None
+                        }
                     }
-                };
-                if let Some(ms) = sample {
+                });
+            }
+            while let Some(res) = sample_set.join_next().await {
+                if let Ok(Some(ms)) = res {
                     samples.push(ms);
                 } else {
                     fails += 1;

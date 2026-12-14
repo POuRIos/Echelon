@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>Echelon v1.5.0</title>
+<title>Echelon v2.0.0</title>
 <link rel="icon" href="/favicon.ico">
 <link rel="stylesheet" href="/styles.css">
 </head>
@@ -49,7 +49,7 @@
         <img src="/logo.png" alt="Echelon" class="brand-logo-img">
       </div>
       <div class="brand-text">
-        <div class="brand-title">Echelon <span class="ver-pill">v1.5.0</span></div>
+        <div class="brand-title">Echelon <span class="ver-pill">v2.0.0</span></div>
         <div class="brand-sub" data-i18n="appSub">مدیریت اتصال و تانل شبکه</div>
       </div>
       <button class="icon-btn sidebar-collapse-btn" id="sidebarToggleBtn" type="button" title="Collapse / Expand Sidebar">⇄</button>
@@ -145,7 +145,7 @@
     <header class="mobile-topbar" id="mobileTopbar">
       <div class="row" style="gap:8px;min-width:0">
         <button class="icon-btn" id="mobileMenuBtn" type="button" aria-label="Open Navigation Menu">☰</button>
-        <span class="mobile-brand-lbl">Echelon <span class="ver-pill">v1.5.0</span></span>
+        <span class="mobile-brand-lbl">Echelon <span class="ver-pill">v2.0.0</span></span>
         <span class="mobile-tab-lbl muted small" id="mobileTabLbl">VPN</span>
       </div>
       <div class="row" style="gap:6px">
@@ -450,11 +450,11 @@
         </div>
       </div>
 
-      <!-- PattNG MASQUE/H2 Anti-Filtering & FreeSocks Pre-Chain Card -->
+      <!-- Adaptive H2-Stealth Bypass & Chained Upstream Pre-Chain Card -->
       <div class="card pattng-card" id="vpnPattngCard" style="margin-top:14px">
         <div class="card-head-row">
           <div class="row" style="gap:8px;flex-wrap:wrap">
-            <h2 data-i18n="vpnPattngTitle">دور زدن فیلترینگ MASQUE/H2 + زنجیره FreeSocks (PattNG)</h2>
+            <h2 data-i18n="vpnPattngTitle">دور زدن محدودیت MASQUE/H2 و اشتراک زنجیره‌ای</h2>
             <span class="badge mono" id="vpnIpv6Badge">IPv6: Checking…</span>
           </div>
           <div class="row" style="gap:6px;flex-wrap:wrap">
@@ -462,30 +462,30 @@
             <button class="btn sm primary" id="vpnApplyBypassBtn" type="button" data-i18n="vpnApplyBypassBtn">اعمال chatgpt.com + Firefox</button>
           </div>
         </div>
-        <p class="muted small" data-i18n="vpnPattngHint" style="margin-top:4px">در نت‌های بدون IPv6 یا با فیلترینگ جدید، تغییر SNI به دامنه‌های متصل (مانند chatgpt.com / openai.com) روی MASQUE H2 + اثرانگشت Firefox اتصال را برقرار می‌کند. برای رفع تحریم AI، ساب FreeSocks را با Entry = AUTO:MASQUE-H2 اضافه کنید.</p>
+        <p class="muted small" data-i18n="vpnPattngHint" style="margin-top:4px">در شبکه‌های بدون IPv6 یا دارای محدودیت روی SNI پیش‌فرض، استفاده از MASQUE H2 با اثرانگشت Firefox و SNIهای سازگار اتصال را برقرار می‌کند.</p>
 
-        <div class="pattng-sni-strip" id="vpnPattngSniBar" aria-label="PattNG Whitelisted SNIs"></div>
+        <div class="pattng-sni-strip" id="vpnPattngSniBar" aria-label="H2-Stealth Whitelisted SNIs"></div>
 
         <div class="sub-chain-box" id="vpnChainedSubForm" style="margin-top:12px">
           <div class="card-head-row" style="margin-bottom:8px">
-            <strong class="small"><span data-i18n="subChainBoxTitle">مدیریت ساب‌های فیلترشده و زنجیره ورودی (FreeSocks / Entry Proxy)</span></strong>
+            <strong class="small"><span data-i18n="subChainBoxTitle">مدیریت اشتراک‌های زنجیره‌ای با پروکسی ورود (MASQUE-H2 Entry)</span></strong>
             <div class="row" style="gap:6px">
-              <button class="btn sm" id="subPresetFreesocksBtn" type="button" data-i18n="subFreesocksPreset">قالب FreeSocks (MASQUE-H2 Entry)</button>
+              <button class="btn sm" id="subPresetFreesocksBtn" type="button" data-i18n="subFreesocksPreset">قالب آماده زنجیره (MASQUE-H2 Entry)</button>
             </div>
           </div>
           <div class="grid3">
             <div class="field">
               <label for="subNameInput" data-i18n="subNameLbl">نام ساب</label>
-              <input id="subNameInput" class="ltr" placeholder="FreeSocks Iran-WS">
+              <input id="subNameInput" class="ltr" placeholder="Upstream Chained Sub">
             </div>
             <div class="field span2">
               <label for="subUrlInput" data-i18n="subUrlLbl">لینک ساب اصلی</label>
-              <input id="subUrlInput" class="mono ltr" placeholder="https://freesocks.org/sub/... or mirror URL">
+              <input id="subUrlInput" class="mono ltr" placeholder="https://example.com/sub/... or mirror URL">
             </div>
             <div class="field">
               <label for="subEntryProxySel" data-i18n="subEntryLbl">پروکسی ورود (Entry / Previous)</label>
               <select id="subEntryProxySel" class="ltr">
-                <option value="AUTO:MASQUE-H2" selected>AUTO:MASQUE-H2 (PattNG Recommended)</option>
+                <option value="AUTO:MASQUE-H2" selected>AUTO:MASQUE-H2 (Recommended)</option>
                 <option value="direct">Direct (No Entry Chain)</option>
               </select>
             </div>
@@ -1175,7 +1175,7 @@
           <div class="field"><label for="mPort">Port</label><select id="mPort" class="ltr"></select></div>
           <div class="field"><label for="mSni">SNI Masking (Whitelisted)</label><select id="mSni" class="ltr"></select></div>
           <div class="field"><label for="mCustomSni">Custom White SNI (Optional)</label><input id="mCustomSni" class="mono ltr" placeholder="e.g. varzesh3.com or digikala.com"></div>
-          <div class="field span2"><label>PattNG Quick Bypass SNIs</label><div id="mPattngSniQuick" class="pattng-sni-strip"></div></div>
+          <div class="field span2"><label>Quick H2-Stealth Bypass SNIs</label><div id="mPattngSniQuick" class="pattng-sni-strip"></div></div>
           <div class="field"><label for="mDns">DNS</label><select id="mDns" class="ltr"></select></div>
           <div class="field"><label for="mNodeName">Node Name (Shadowrocket)</label><input id="mNodeName" class="ltr" value="WARP-MASQUE"></div>
         </div>
@@ -1214,7 +1214,7 @@
           <div class="field"><label for="mMtu">MTU</label><input id="mMtu" class="mono ltr" value="1280"></div>
           <div class="field"><label for="mKeepAlive">Keep Alive (s)</label><input id="mKeepAlive" class="mono ltr" value="5"></div>
           <div class="field"><label for="mFingerprint">TLS Fingerprint (uTLS)</label><select id="mFingerprint" class="ltr">
-            <option value="firefox" selected>firefox (PattNG Bypass)</option>
+            <option value="firefox" selected>firefox (H2-Stealth Recommended)</option>
             <option value="chrome">chrome</option>
             <option value="safari">safari</option>
             <option value="randomized">randomized</option>

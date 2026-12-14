@@ -367,6 +367,7 @@ impl VpnManager {
         if let Some(dd) = data_dir {
             clear_proxy_guard(&dd);
         }
+        crate::win_native::invalidate_physical_egress_cache();
     }
 
     pub async fn connect(
@@ -380,6 +381,7 @@ impl VpnManager {
         mixed_settings: &MixedSettings,
     ) -> Result<VpnStatus, (String, Option<String>)> {
         self.disconnect_sync();
+        crate::win_native::invalidate_physical_egress_cache();
 
         let mode = match req.mode.trim().to_ascii_lowercase().as_str() {
             "tun" => "tun".to_string(),
@@ -1025,6 +1027,34 @@ async fn probe_controller_delay(
     val.get("delay").and_then(|v| v.as_u64()).filter(|&d| d > 0)
 }
 
+pub async fn find_fastest_delay_urls(
+    client: &reqwest::Client,
+    targets: Vec<(String, String)>,
+) -> Option<(String, u64)> {
+    let mut set = tokio::task::JoinSet::new();
+    for (name, url) in targets {
+        let c = client.clone();
+        set.spawn(async move {
+            let resp = c.get(&url).send().await.ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let val = resp.json::<Value>().await.ok()?;
+            let ms = val.get("delay").and_then(|v| v.as_u64()).filter(|&d| d > 0)?;
+            Some((name, ms))
+        });
+    }
+    let mut best: Option<(String, u64)> = None;
+    while let Some(res) = set.join_next().await {
+        if let Ok(Some((name, ms))) = res {
+            if best.as_ref().map(|(_, b)| ms < *b).unwrap_or(true) {
+                best = Some((name, ms));
+            }
+        }
+    }
+    best
+}
+
 async fn find_fastest_live_proxy(
     client: &reqwest::Client,
     ctrl_base: &str,
@@ -1032,11 +1062,22 @@ async fn find_fastest_live_proxy(
     servers: &[VpnServerOption],
     exclude_name: &str,
 ) -> Option<(String, u64)> {
-    let mut best: Option<(String, u64)> = None;
+    let mut set = tokio::task::JoinSet::new();
     for srv in servers.iter().filter(|s| s.name != exclude_name).take(8) {
-        if let Some(ms) = probe_controller_delay(client, ctrl_base, secret, &srv.name).await {
+        let c = client.clone();
+        let base = ctrl_base.to_string();
+        let sec = secret.to_string();
+        let name = srv.name.clone();
+        set.spawn(async move {
+            let ms = probe_controller_delay(&c, &base, &sec, &name).await?;
+            Some((name, ms))
+        });
+    }
+    let mut best: Option<(String, u64)> = None;
+    while let Some(res) = set.join_next().await {
+        if let Ok(Some((name, ms))) = res {
             if best.as_ref().map(|(_, b)| ms < *b).unwrap_or(true) {
-                best = Some((srv.name.clone(), ms));
+                best = Some((name, ms));
             }
         }
     }
@@ -1117,42 +1158,62 @@ async fn resolve_group_now(
         .filter(|s| !s.is_empty())
 }
 
-async fn fetch_exit_ip_via_proxy(pc: &reqwest::Client) -> Option<(String, Option<String>, Option<String>)> {
-    if let Ok(resp) = pc.get("https://www.cloudflare.com/cdn-cgi/trace").send().await {
-        if let Ok(txt) = resp.text().await {
-            let mut ip = None;
-            let mut loc = None;
-            let mut warp = None;
-            for line in txt.lines() {
-                if let Some(v) = line.strip_prefix("ip=") {
-                    ip = Some(v.trim().to_string());
-                } else if let Some(v) = line.strip_prefix("loc=") {
-                    loc = Some(v.trim().to_string());
-                } else if let Some(v) = line.strip_prefix("warp=") {
-                    warp = Some(v.trim().to_string());
+pub async fn fetch_exit_ip_from_urls(
+    pc: &reqwest::Client,
+    urls: &[String],
+) -> Option<(String, Option<String>, Option<String>)> {
+    let mut set = tokio::task::JoinSet::new();
+    for u in urls {
+        let c = pc.clone();
+        let url = u.clone();
+        set.spawn(async move {
+            let resp = c.get(&url).send().await.ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let txt = resp.text().await.ok()?;
+            if txt.contains("ip=") && txt.contains("loc=") {
+                let mut ip = None;
+                let mut loc = None;
+                let mut warp = None;
+                for line in txt.lines() {
+                    if let Some(v) = line.strip_prefix("ip=") {
+                        ip = Some(v.trim().to_string());
+                    } else if let Some(v) = line.strip_prefix("loc=") {
+                        loc = Some(v.trim().to_string());
+                    } else if let Some(v) = line.strip_prefix("warp=") {
+                        warp = Some(v.trim().to_string());
+                    }
+                }
+                if let Some(ip_val) = ip.filter(|s| !s.is_empty()) {
+                    return Some((ip_val, loc, warp));
                 }
             }
-            if let Some(ip_val) = ip.filter(|s| !s.is_empty()) {
-                return Some((ip_val, loc, warp));
+            if let Ok(val) = serde_json::from_str::<Value>(&txt) {
+                if let Some(ip_val) = val.get("ip").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                    let cc = val.get("country_code").and_then(|v| v.as_str()).map(|s| s.to_string());
+                    return Some((ip_val.to_string(), cc, None));
+                }
             }
-        }
+            None
+        });
     }
-    if let Ok(resp) = pc.get("https://ipwho.is/").send().await {
-        if let Ok(val) = resp.json::<Value>().await {
-            if let Some(ip_val) = val.get("ip").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                let cc = val.get("country_code").and_then(|v| v.as_str()).map(|s| s.to_string());
-                return Some((ip_val.to_string(), cc, None));
-            }
-        }
-    }
-    if let Ok(resp) = pc.get("https://api.ipify.org?format=json").send().await {
-        if let Ok(val) = resp.json::<Value>().await {
-            if let Some(ip_val) = val.get("ip").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                return Some((ip_val.to_string(), None, None));
-            }
+    while let Some(res) = set.join_next().await {
+        if let Ok(Some(found)) = res {
+            set.abort_all();
+            return Some(found);
         }
     }
     None
+}
+
+async fn fetch_exit_ip_via_proxy(pc: &reqwest::Client) -> Option<(String, Option<String>, Option<String>)> {
+    let urls = vec![
+        "https://www.cloudflare.com/cdn-cgi/trace".to_string(),
+        "https://ipwho.is/".to_string(),
+        "https://api.ipify.org?format=json".to_string(),
+    ];
+    fetch_exit_ip_from_urls(pc, &urls).await
 }
 
 async fn poll_vpn_telemetry(

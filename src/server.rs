@@ -52,7 +52,7 @@ use axum::{
     extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State},
     http::{header, HeaderMap, HeaderValue, Method, Request, StatusCode},
     middleware::{self, Next},
-    response::{Html, IntoResponse, Response},
+    response::{IntoResponse, Response},
     routing::{delete, get, post},
     Json, Router,
 };
@@ -63,13 +63,86 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
 pub const UI_HTML: &str = include_str!("ui/index.html");
 pub const UI_CSS: &str = include_str!("ui/styles.css");
 pub const UI_JS: &str = include_str!("ui/app.js");
+
+struct CompressedAsset {
+    gzip: Vec<u8>,
+    etag: String,
+}
+
+fn build_compressed_asset(raw: &str) -> CompressedAsset {
+    use flate2::{write::GzEncoder, Compression};
+    use std::io::Write;
+    let mut enc = GzEncoder::new(Vec::with_capacity(raw.len() / 3), Compression::best());
+    let _ = enc.write_all(raw.as_bytes());
+    let gzip = enc.finish().unwrap_or_else(|_| raw.as_bytes().to_vec());
+    let hash = crate::security::sha256_hex(raw.as_bytes());
+    let etag = format!("\"{}\"", &hash[..24]);
+    CompressedAsset { gzip, etag }
+}
+
+fn serve_cached_asset(
+    headers: &HeaderMap,
+    raw: &'static str,
+    content_type: &'static str,
+    cell: &OnceLock<CompressedAsset>,
+) -> Response {
+    let asset = cell.get_or_init(|| build_compressed_asset(raw));
+    if let Some(inm) = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) {
+        if inm.trim() == asset.etag {
+            return (
+                StatusCode::NOT_MODIFIED,
+                [
+                    (header::ETAG, asset.etag.as_str()),
+                    (header::VARY, "Accept-Encoding"),
+                    (header::CACHE_CONTROL, "no-cache"),
+                ],
+            )
+                .into_response();
+        }
+    }
+    let accepts_gzip = headers
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_ascii_lowercase().contains("gzip"))
+        .unwrap_or(false);
+    if accepts_gzip {
+        return (
+            [
+                (header::CONTENT_TYPE, content_type),
+                (header::CONTENT_ENCODING, "gzip"),
+                (header::VARY, "Accept-Encoding"),
+                (header::ETAG, asset.etag.as_str()),
+                (header::CACHE_CONTROL, "no-cache"),
+            ],
+            asset.gzip.clone(),
+        )
+            .into_response();
+    }
+    (
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::VARY, "Accept-Encoding"),
+            (header::ETAG, asset.etag.as_str()),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        raw,
+    )
+        .into_response()
+}
+
+static GZIP_HTML: OnceLock<CompressedAsset> = OnceLock::new();
+static GZIP_CSS: OnceLock<CompressedAsset> = OnceLock::new();
+static GZIP_JS: OnceLock<CompressedAsset> = OnceLock::new();
+
+type CompiledCacheMap =
+    std::collections::HashMap<String, (Instant, crate::models::GeneratedOutput, Vec<crate::models::CompiledServerItem>)>;
 
 /// Lock acquisition order (strictly obey to prevent deadlocks):
 /// identities -> vault -> custom_nodes -> profiles -> snapshots -> last_mixed_settings -> last_masque_settings -> settings
@@ -87,6 +160,7 @@ pub struct AppState {
     pub identities: Mutex<Vec<UserIdentity>>,
     pub last_masque_settings: Mutex<MasqueSettings>,
     pub last_mixed_settings: Mutex<MixedSettings>,
+    pub compiled_cache: RwLock<CompiledCacheMap>,
     pub runtime_port: AtomicU16,
     pub rate_limiter: AuthRateLimiter,
     pub metrics: RuntimeMetrics,
@@ -146,6 +220,7 @@ impl AppState {
             identities: Mutex::new(identities),
             last_masque_settings: Mutex::new(MasqueSettings::default()),
             last_mixed_settings: Mutex::new(mixed_settings),
+            compiled_cache: RwLock::new(std::collections::HashMap::new()),
             runtime_port: AtomicU16::new(initial_port),
             rate_limiter: AuthRateLimiter::default_limiter(),
             metrics: RuntimeMetrics::default(),
@@ -161,6 +236,12 @@ impl AppState {
 
     pub fn set_quit_callback(&self, cb: Arc<dyn Fn() + Send + Sync>) {
         *lock_unpoison(&self.quit_cb) = Some(cb);
+    }
+
+    pub fn invalidate_compiled_cache(&self) {
+        if let Ok(mut w) = self.compiled_cache.write() {
+            w.clear();
+        }
     }
 
     pub fn combined_custom_nodes(&self) -> Vec<CustomNode> {
@@ -476,27 +557,21 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
-async fn serve_index() -> Html<&'static str> {
-    Html(UI_HTML)
+async fn serve_index(headers: HeaderMap) -> Response {
+    serve_cached_asset(&headers, UI_HTML, "text/html; charset=utf-8", &GZIP_HTML)
 }
 
-async fn serve_css() -> Response {
-    (
-        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
-        UI_CSS,
-    )
-        .into_response()
+async fn serve_css(headers: HeaderMap) -> Response {
+    serve_cached_asset(&headers, UI_CSS, "text/css; charset=utf-8", &GZIP_CSS)
 }
 
-async fn serve_js() -> Response {
-    (
-        [(
-            header::CONTENT_TYPE,
-            "application/javascript; charset=utf-8",
-        )],
+async fn serve_js(headers: HeaderMap) -> Response {
+    serve_cached_asset(
+        &headers,
         UI_JS,
+        "application/javascript; charset=utf-8",
+        &GZIP_JS,
     )
-        .into_response()
 }
 
 async fn serve_logo_png() -> Response {
@@ -997,12 +1072,39 @@ async fn get_sub(
                 }
             };
             mixed_settings.output_format = eff_fmt.clone();
-            let mut out = generate_mixed_config(
-                active_key.as_ref(),
-                &lantern,
-                &custom_nodes,
-                &mixed_settings,
+            let cache_key = format!(
+                "sub|{}|{}|{}|{}|{}",
+                eff_fmt,
+                active_key.as_ref().map(|k| k.id.as_str()).unwrap_or(""),
+                lantern.fetched_at,
+                custom_nodes.len(),
+                serde_json::to_string(&mixed_settings).unwrap_or_default()
             );
+            let mut cached_hit = None;
+            if let Ok(r) = state.compiled_cache.read() {
+                if let Some((ts, out, _)) = r.get(&cache_key) {
+                    if ts.elapsed() < Duration::from_secs(60) {
+                        cached_hit = Some(out.clone());
+                    }
+                }
+            }
+            let mut out = if let Some(hit) = cached_hit {
+                hit
+            } else {
+                let generated = generate_mixed_config(
+                    active_key.as_ref(),
+                    &lantern,
+                    &custom_nodes,
+                    &mixed_settings,
+                );
+                if let Ok(mut w) = state.compiled_cache.write() {
+                    if w.len() >= 64 {
+                        w.clear();
+                    }
+                    w.insert(cache_key.clone(), (Instant::now(), generated.clone(), Vec::new()));
+                }
+                generated
+            };
             // If UA selected links_std_b64 / singbox_std but user disabled Lantern/Custom (0 standard nodes),
             // fall back so client doesn't receive 0 bytes when MASQUE is available.
             if out.validation.node_count == 0 && eff_fmt == "links_std_b64" {
@@ -1469,8 +1571,20 @@ async fn post_mixed_generate(
     Json(req): Json<MixedGenerateReq>,
 ) -> Response {
     let t0 = Instant::now();
-    *lock_unpoison(&state.last_mixed_settings) = req.settings.clone();
-    let _ = state.storage.save_mixed_settings(&req.settings);
+    let settings_json = serde_json::to_string(&req.settings).unwrap_or_default();
+    let settings_changed = {
+        let mut guard = lock_unpoison(&state.last_mixed_settings);
+        let prev_json = serde_json::to_string(&*guard).unwrap_or_default();
+        if prev_json != settings_json {
+            *guard = req.settings.clone();
+            true
+        } else {
+            false
+        }
+    };
+    if settings_changed {
+        let _ = state.storage.save_mixed_settings(&req.settings);
+    }
     let key = req
         .key
         .or_else(|| state.active_key())
@@ -1490,8 +1604,34 @@ async fn post_mixed_generate(
     };
     let lantern = state.combined_lantern_payload(lantern_raw);
     let custom_nodes = state.combined_custom_nodes();
-    let out = generate_mixed_config(key.as_ref(), &lantern, &custom_nodes, &req.settings);
-    let server_links = collect_mixed_server_items(key.as_ref(), &lantern, &custom_nodes, &req.settings);
+    let cache_key = format!(
+        "gen|{}|{}|{}|{}",
+        key.as_ref().map(|k| k.id.as_str()).unwrap_or(""),
+        lantern.fetched_at,
+        custom_nodes.len(),
+        settings_json
+    );
+    let mut cached_pair = None;
+    if let Ok(r) = state.compiled_cache.read() {
+        if let Some((ts, out, items)) = r.get(&cache_key) {
+            if ts.elapsed() < Duration::from_secs(60) && !items.is_empty() {
+                cached_pair = Some((out.clone(), items.clone()));
+            }
+        }
+    }
+    let (out, server_links) = if let Some(pair) = cached_pair {
+        pair
+    } else {
+        let out = generate_mixed_config(key.as_ref(), &lantern, &custom_nodes, &req.settings);
+        let server_links = collect_mixed_server_items(key.as_ref(), &lantern, &custom_nodes, &req.settings);
+        if let Ok(mut w) = state.compiled_cache.write() {
+            if w.len() >= 64 {
+                w.clear();
+            }
+            w.insert(cache_key, (Instant::now(), out.clone(), server_links.clone()));
+        }
+        (out, server_links)
+    };
     state.metrics.configs_generated.fetch_add(1, Ordering::Relaxed);
     state
         .metrics
@@ -2037,6 +2177,7 @@ async fn post_custom(
         nodes.insert(0, n.clone());
     }
     let _ = state.storage.save_custom_nodes(&nodes);
+    state.invalidate_compiled_cache();
     Json(json!({ "ok": true, "added": added.len(), "errors": errors, "nodes": nodes.clone() })).into_response()
 }
 
@@ -2044,6 +2185,7 @@ async fn delete_custom(State(state): State<Arc<AppState>>, Path(id): Path<String
     let mut nodes = lock_unpoison(&state.custom_nodes);
     nodes.retain(|n| n.id != id);
     let _ = state.storage.save_custom_nodes(&nodes);
+    state.invalidate_compiled_cache();
     Json(json!({ "ok": true, "nodes": nodes.clone() }))
 }
 
@@ -2435,6 +2577,7 @@ async fn post_custom_import_sub(
                 }
             }
             let _ = state.storage.save_custom_nodes(&nodes);
+    state.invalidate_compiled_cache();
             let nodes_out = nodes.clone();
             drop(nodes);
             state.storage.append_audit(
@@ -2467,6 +2610,7 @@ async fn post_custom_toggle(
         n.enabled = !n.enabled;
     }
     let _ = state.storage.save_custom_nodes(&nodes);
+    state.invalidate_compiled_cache();
     Json(json!({ "ok": true, "nodes": nodes.clone() }))
 }
 
@@ -2725,6 +2869,7 @@ async fn post_builder_add(
             nodes.retain(|n| n.link != node.link);
             nodes.insert(0, node.clone());
             let _ = state.storage.save_custom_nodes(&nodes);
+    state.invalidate_compiled_cache();
             let nodes_out = nodes.clone();
             drop(nodes);
             state.storage.append_audit(
@@ -4508,6 +4653,7 @@ async fn post_regions_discover(
         });
         merged.truncate(120);
         let _ = state.storage.save_regional_nodes(&merged);
+        state.invalidate_compiled_cache();
         *stored = merged;
     }
 
@@ -4527,6 +4673,7 @@ async fn delete_regions_nodes(State(state): State<Arc<AppState>>) -> Json<Value>
         let mut stored = lock_unpoison(&state.regional_nodes);
         stored.clear();
         let _ = state.storage.save_regional_nodes(&stored);
+        state.invalidate_compiled_cache();
     }
     let sync_res = post_vpn_sync(State(state.clone()), None).await;
     Json(json!({
@@ -4588,6 +4735,8 @@ async fn post_probe_mode(
     }
     let _ = state.storage.save_settings(&settings);
     *lock_unpoison(&state.settings) = settings;
+    crate::win_native::invalidate_physical_egress_cache();
+    state.invalidate_compiled_cache();
     Json(json!({
         "ok": true,
         "direct_probe_bypass": is_direct_probe_bypass(),
@@ -4803,6 +4952,7 @@ async fn delete_subscription(
         let mut nodes = lock_unpoison(&state.custom_nodes);
         nodes.retain(|n| n.sub_id.as_deref() != Some(id.as_str()));
         let _ = state.storage.save_custom_nodes(&nodes);
+    state.invalidate_compiled_cache();
     }
     let sync_res = post_vpn_sync(State(state.clone()), None).await;
     let subs = lock_unpoison(&state.subscriptions).clone();
@@ -4919,6 +5069,7 @@ async fn post_subscription_update(
                     nodes.insert(0, n);
                 }
                 let _ = state.storage.save_custom_nodes(&nodes);
+    state.invalidate_compiled_cache();
             }
             sub.last_updated = Utc::now().to_rfc3339();
             sub.last_url_used = used_url.clone();

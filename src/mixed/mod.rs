@@ -2634,7 +2634,7 @@ pub fn apply_sni_spoof_clash(yaml: String, spoof: &SniSpoofSettings) -> String {
     let clean_sni = spoof.spoof_sni.trim();
     let fp = spoof.utls_fingerprint.trim();
 
-    let mut out_lines: Vec<String> = Vec::new();
+    let mut out_lines: Vec<String> = Vec::with_capacity((yaml.len() / 24).max(32));
     let mut in_proxies = false;
     let mut current_block: Vec<String> = Vec::new();
 
@@ -2673,27 +2673,26 @@ pub fn apply_sni_spoof_clash(yaml: String, spoof: &SniSpoofSettings) -> String {
         let mut saw_rec_frag = false;
 
         for line in block.iter_mut() {
-            let trimmed = line.trim().to_string();
+            let trimmed = line.trim();
             if spoof.replace_sni && !clean_sni.is_empty() {
                 if trimmed.starts_with("sni:") {
                     *line = format!("    sni: {}", yaml_quote(clean_sni));
+                    continue;
                 } else if trimmed.starts_with("servername:") {
                     *line = format!("    servername: {}", yaml_quote(clean_sni));
+                    continue;
                 }
             }
             if is_tcp_tls && !fp.is_empty() && fp != "none" && trimmed.starts_with("client-fingerprint:") {
                 *line = format!("    client-fingerprint: {}", yaml_quote(fp));
                 saw_fp = true;
-            }
-            if has_tls_or_quic && spoof.allow_insecure && trimmed.starts_with("skip-cert-verify:") {
+            } else if has_tls_or_quic && spoof.allow_insecure && trimmed.starts_with("skip-cert-verify:") {
                 *line = "    skip-cert-verify: true".to_string();
                 saw_skip = true;
-            }
-            if is_tcp_tls && spoof.tls_fragment && trimmed.starts_with("tls-fragment:") {
+            } else if is_tcp_tls && spoof.tls_fragment && trimmed.starts_with("tls-fragment:") {
                 *line = "    tls-fragment: true".to_string();
                 saw_tls_frag = true;
-            }
-            if is_tcp_tls && spoof.record_fragment && trimmed.starts_with("record-fragment:") {
+            } else if is_tcp_tls && spoof.record_fragment && trimmed.starts_with("record-fragment:") {
                 *line = "    record-fragment: true".to_string();
                 saw_rec_frag = true;
             }

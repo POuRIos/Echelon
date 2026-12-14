@@ -914,7 +914,7 @@ fn check_clash_doc(
 
     let mut rule_seeds: Vec<String> = vec!["Proxy-Select".into()];
     let mut seen_rules: HashSet<String> = HashSet::new();
-    let mut seen_suffixes: Vec<(String, String)> = Vec::new();
+    let mut seen_suffixes: HashMap<String, String> = HashMap::new();
     let mut saw_match = false;
 
     if let Some(rules) = doc.get("rules").and_then(|r| r.as_sequence()) {
@@ -945,17 +945,20 @@ fn check_clash_doc(
             };
             if parts[0].eq_ignore_ascii_case("DOMAIN-SUFFIX") {
                 let dom = parts[1].to_ascii_lowercase();
-                if let Some((broader, b_target)) = seen_suffixes
-                    .iter()
-                    .find(|(b, bt)| dom != *b && dom.ends_with(&format!(".{b}")) && bt != target)
-                {
-                    let msg = format!(
-                        "Clash rules[{idx}] '{dom}' -> '{target}' shadowed by earlier DOMAIN-SUFFIX,{broader},{b_target}"
-                    );
-                    shadowed_rules.push(msg.clone());
-                    warnings.push(msg);
+                for (dot_idx, _) in dom.match_indices('.') {
+                    let parent = &dom[dot_idx + 1..];
+                    if let Some(b_target) = seen_suffixes.get(parent) {
+                        if b_target != target {
+                            let msg = format!(
+                                "Clash rules[{idx}] '{dom}' -> '{target}' shadowed by earlier DOMAIN-SUFFIX,{parent},{b_target}"
+                            );
+                            shadowed_rules.push(msg.clone());
+                            warnings.push(msg);
+                            break;
+                        }
+                    }
                 }
-                seen_suffixes.push((dom, target.to_string()));
+                seen_suffixes.entry(dom).or_insert_with(|| target.to_string());
             }
             if !target.is_empty() {
                 if !valid_targets.contains(target) {
@@ -998,16 +1001,18 @@ pub fn validate_output(format: &str, text: &str, expected_nodes: usize) -> Valid
         errors.push("Generated output is empty".into());
     }
 
-    for marker in [
-        "__HEADER__",
-        "__NODES__",
-        "__PROXY_GROUPS__",
-        "__GEOX_URL_BLOCK__",
-        "__MASQUE_OUTBOUND__",
-    ] {
-        if text.contains(marker) {
-            syntax_ok = false;
-            errors.push(format!("Unresolved template placeholder: {marker}"));
+    if text.contains("__") {
+        for marker in [
+            "__HEADER__",
+            "__NODES__",
+            "__PROXY_GROUPS__",
+            "__GEOX_URL_BLOCK__",
+            "__MASQUE_OUTBOUND__",
+        ] {
+            if text.contains(marker) {
+                syntax_ok = false;
+                errors.push(format!("Unresolved template placeholder: {marker}"));
+            }
         }
     }
 
