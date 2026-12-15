@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <strong>Native Rust Windows VPN Engine, Direct-Socket Prober &amp; Multi-Protocol Anti-DPI Studio</strong>
+  <strong>Native Rust Windows VPN Engine, Multi-Protocol Anti-DPI Studio, Direct-Socket Prober &amp; Subscription Compiler</strong>
 </p>
 
 <p align="center">
@@ -26,15 +26,36 @@
 
 ---
 
+## Table of Contents
+
+- [Why Echelon](#why-echelon)
+- [Architecture Overview](#architecture-overview)
+- [Verified Performance](#verified-performance---release-thin-lto)
+- [Complete Feature Reference](#complete-feature-reference)
+  - [1. Native VPN Cockpit (`Connection`, `Ctrl+1`)](#1-native-vpn-cockpit-connection-ctrl1)
+  - [2. Routing & Mixed Subscription Studio (`Routing & Chains`, `Ctrl+2`)](#2-routing--mixed-subscription-studio-routing--chains-ctrl2)
+  - [3. Multi-User Identities & Private Subscriptions (`Users & Profiles`, `Ctrl+3`)](#3-multi-user-identities--private-subscriptions-users--profiles-ctrl3)
+  - [4. WARP MASQUE Key Vault & Cross-Platform Studio (`MASQUE Tunnel`, `Ctrl+4`)](#4-warp-masque-key-vault--cross-platform-studio-masque-tunnel-ctrl4)
+  - [5. Lantern Live Node Engine (`Lantern Nodes`, `Ctrl+5`)](#5-lantern-live-node-engine-lantern-nodes-ctrl5)
+  - [6. UDP Protocol Builder Studio (`UDP Configs`, `Ctrl+6`)](#6-udp-protocol-builder-studio-udp-configs-ctrl6)
+  - [7. Network Diagnostics, Clean-IP Scanner & Leak Audit (`Network & IP Tests`, `Ctrl+7`)](#7-network-diagnostics-clean-ip-scanner--leak-audit-network--ip-tests-ctrl7)
+  - [8. Windows Native Shell, Visual Engine, Settings & R7 Self-Test (`Settings`, `Ctrl+8`)](#8-windows-native-shell-visual-engine-settings--r7-self-test-settings-ctrl8)
+- [Security Model](#security-model)
+- [Quick Start (Windows 10 / 11 x64)](#quick-start-windows-10--11-x64)
+- [Build from Source](#build-from-source)
+- [Documentation](#documentation)
+
+---
+
 ## Why Echelon
 
-Most desktop proxy and VPN clients either wrap heavyweight browser runtimes around thin config files or expose raw developer knobs with little regard for daily usability, physical-NIC probe accuracy, or Windows security hygiene.
+Most desktop proxy and VPN tools either bundle heavyweight browser runtimes around thin config templates or expose raw developer knobs without daily ergonomics, physical-NIC probe isolation, or Windows security hygiene.
 
-**Echelon** is engineered in **Rust (Edition 2021)** as a single ~10 MB native Windows binary (`Echelon.exe`) powered by `tokio`, `axum`, `wry`/`WebView2`, `windows-sys`, and a supervised `mihomo` + `WinTun` data plane:
+**Echelon** is engineered in **Rust (Edition 2021)** as a ~10 MB native Windows executable (`Echelon.exe`) powered by `tokio`, `axum`, `wry`/`WebView2`, `windows-sys`, and a supervised `mihomo` + `WinTun` data plane:
 
-- **Zero Electron / Node.js Overhead:** Compiles with Thin LTO and `windows_subsystem = "windows"` into a compact native executable with Per-Monitor DPI v2 support and clean `WM_CLOSE` teardown (`0` orphaned background processes).
-- **Calm, Progressive-Disclosure UX (`v2.1.0-pre`):** Separates daily connection controls (`Connect & Servers`) from advanced multi-hop/anti-DPI workflows (`Chains, Bypass & Regions`) and live diagnostics (`Connections, Logs & Tuning`) with WCAG 2.2 AA contrast, `:focus-visible` keyboard navigation, `aria-live` status regions, and bilingual English / Persian (RTL) parity.
-- **Physical-NIC Probe Isolation:** Binds diagnostic sockets directly to the physical Ethernet/Wi-Fi interface via `IP_UNICAST_IF`, preventing active TUN adapters or system proxies from skewing latency scans or regional server discovery.
+- **Zero Electron / Node.js Overhead:** Compiles with Thin LTO and `windows_subsystem = "windows"` into a compact native binary with Per-Monitor DPI v2 scaling, system-tray integration, single-instance focus handoff, and clean `WM_CLOSE` teardown (`0` orphaned background processes).
+- **Calm, Progressive-Disclosure UX (`v2.1.0-pre`):** Separates daily connection controls (`Connect & Servers`) from advanced multi-hop/anti-DPI workflows (`Chains, Bypass & Regions`) and live diagnostics (`Connections, Logs & Tuning`) with WCAG 2.2 AA contrast, `:focus-visible` keyboard navigation, `aria-live` status regions, and bilingual **English (LTR) / Persian (RTL)** parity.
+- **Physical-NIC Probe Isolation (`IP_UNICAST_IF`):** Binds diagnostic sockets directly to the physical Ethernet/Wi-Fi adapter so active TUN adapters or system proxies never skew latency scans, Clean-IP discovery, or regional server probing.
 
 ---
 
@@ -62,7 +83,7 @@ Most desktop proxy and VPN clients either wrap heavyweight browser runtimes arou
 +-----------------------------------+ +-----------------------------------+
 ```
 
-For module-level responsibilities, concurrency primitives, and lifecycle invariants, see [ARCHITECTURE.md](ARCHITECTURE.md).
+For module-level responsibilities across all 15 Rust source files, concurrency primitives, and lifecycle invariants, see [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ---
 
@@ -85,36 +106,110 @@ All measurements were recorded in `--release` builds and against the live headle
 
 ---
 
-## Core Capabilities
+## Complete Feature Reference
 
-### 1. Native VPN Cockpit (`Connection`)
-- **Three Isolation Modes:**
+### 1. Native VPN Cockpit (`Connection`, `Ctrl+1`)
+
+Organized into three progressive-disclosure sub-views (**Connect & Servers**, **Chains, Bypass & Regions**, **Connections, Logs & Tuning**):
+
+- **Three Windows Tunnel Modes:**
   - **System Proxy:** Native Win32 Registry configuration backed by a crash-resilient `proxy_guard.json` snapshot and automatic orphan cleanup on startup.
-  - **TUN Mode (System-Wide):** Full-system Layer 3 tunneling via `wintun.dll` with selectable `mixed` / `gvisor` / `system` stacks, configurable `MTU`, `Strict Route`, encrypted DoH/DoT DNS (`fake-ip-filter`), traffic sniffing, and 1-click UAC elevation.
-  - **Local Port Only:** Loopback `HTTP` & `SOCKS5` mixed listener (`17890` default) with 1-click HTTP, SOCKS5, and PowerShell environment export.
-- **Self-Healing & Multi-Hop Chaining:**
-  - `Rule`, `Global`, and `Direct` live routing modes; `Auto-Best` (`url-test`) and `Auto-Fallback` groups; post-connect HTTP `204` verification; parallel **Auto-Failover Watchdog**; **Pinned Exit Country** isolation; and `pre_chain` / `post_chain` / `custom_2hop` / `custom_3hop` `dialer-proxy` chains with cycle & loopback guards.
-  - Real-time throughput sparkline, latency quality indicators, Active Connections Inspector (search, per-row/bulk close, Fake-IP DNS flush), Quick-Add node drawer, and `Ctrl+K` keyboard-navigable Command Palette.
+  - **TUN Mode (System-Wide):** Full-system Layer 3 tunneling via `wintun.dll` with selectable `mixed` / `gvisor` / `system` stacks, configurable `MTU` (`1280–9000`), `Strict Route`, encrypted DoH/DoT DNS (`fake-ip-filter`), traffic sniffing, and 1-click UAC elevation (`Relaunch as Admin (TUN)`).
+  - **Local Port Only:** Loopback `HTTP` & `SOCKS5` mixed listener (`17890` default) with 1-click `Copy HTTP`, `Copy SOCKS5`, and `PowerShell ENV` export.
+- **Live Routing & Self-Healing Watchdog:**
+  - Instant switching between `Rule`, `Global`, and `Direct` routing modes.
+  - `Auto-Best` (`url-test`) and `Auto-Fallback` groups, post-connect HTTP `204` verification, parallel **Auto-Failover Watchdog** with live failover counter, and connection health grade badge (`S`–`F`).
+  - **Pinned Exit Country** selector (`QA`, `OM`, `AE`, `SA`, `DE`, `NL`, `GB`, `US`, `CH`, `JP`, `SG`) with automatic regional discovery fallback prompt if no matching node is cached.
+  - Real-time download/upload throughput sparkline and 4-card KPI strip (Rates + Totals, live `204` Ping + re-check, Exit IP/Country/WARP + re-check, Uptime & Port).
+- **Unified 6-Source Server Pool & Quick-Add:**
+  - Aggregates `MASQUE`, `Lantern`, `Regional`, `Custom`, `SubChain`, and `Psiphon` nodes with source-type chips, regional filter chips (`Middle East`, `Europe`, `Americas`, `Asia-Pacific`), instant search, sort-by-ping, color-coded latency quality dots (`good` / `mid` / `bad`), batch `Ping All`, and an actionable empty state (`Reset Filters` + `Sync Pool`).
+  - **Quick-Add Drawer:** Paste raw node URIs (`vless://`, `vmess://`, `trojan://`, `ss://`, `hy2://`, `tuic://`, `http://`) or external subscription URLs directly into the pool.
+- **Multi-Hop Chain Builder & Managed Psiphon Bridge:**
+  - Build **2-Hop Custom**, **Pre-Chain (`MASQUE → Exit`)**, **Post-Chain (`Entry → MASQUE`)**, or **3-Hop Onion (`Hop 1 → Relay → Exit`)** `dialer-proxy` chains with a live path visualizer, Hop Swap, Chain Ping, cycle/loopback prevention, and 1-click **Apply Chain & Reconnect**.
+  - Integrated **Psiphon Bridge** controller (`Auto-Detect`, `Probe 204`, `Start Bridge`, `Stop`).
+- **Live Regional Server Discovery:**
+  - Discover and GeoIP-verify live servers across **12 countries** (`AE`, `QA`, `OM`, `SA`, `BH`, `TR`, `DE`, `NL`, `GB`, `US`, `SG`, `JP`) plus a 1-click **Scan Gulf / MENA** sweep using concurrent 4-CDN mirror racing, TCP/QUIC probing, batch GeoIP verification (`ip-api.com/batch` + `ipwho.is`), and ephemeral `local_only` tunnel bootstrapping when direct feeds are blackholed.
+- **Adaptive H2-Stealth Bypass & Chained Upstream Subscriptions:**
+  - Live IPv6 connectivity check, 1-click `chatgpt.com + Firefox` preset, 30+ curated bypass SNIs, and `AUTO:MASQUE-H2` chained external subscription manager with comma-separated mirror failover.
+- **Active Connections Inspector & Live Core Logs:**
+  - Real-time connection table with count badge, host/proxy search filter, per-row or bulk `Close All`, `Flush DNS` (Fake-IP cache), and copyable live `mihomo` engine logs.
 
-### 2. Direct Physical-NIC Probe Bypass (`direct_probe_bypass`)
-- Enumerates Windows interfaces, filters out virtual TUN/VPN adapters (`WinTun`, `mihomo`, `warp`, `cloudflare`, `psiphon`, `v2ray`, `hiddify`, `nekobox`, `outline`, `sing`), and resolves the physical Ethernet/Wi-Fi adapter IPv4 + `GetBestInterface` index.
-- Binds outbound TCP, UDP/QUIC, TLS SNI, SOCKS5, HTTP proxy, and `reqwest` probes directly to the physical interface via `IP_UNICAST_IF` and `.no_proxy()`.
+---
 
-### 3. Harsh-Network Resilience (`harsh_network_mode`)
-- **Sinkhole-Resistant DNS:** Automatically rejects ISP DNS sinkholes (`10.10.34.34–36`, loopback, and private hijacks) and races numeric **DoH JSON** resolvers (`1.1.1.1`, `1.0.0.1`, `9.9.9.9:5053`) concurrently via `JoinSet`.
-- **Multi-CDN Regional Discovery:** Fetches and verifies regional servers across `AE`, `QA`, `OM`, `SA`, `BH`, `KW`, `JO`, `TR`, Europe, Americas, and Asia-Pacific using concurrent 4-CDN mirror racing, GeoIP confirmation (`ip-api.com/batch` + `ipwho.is`), and ephemeral `local_only` tunnel bootstrapping when direct feeds are blackholed.
-- **Adaptive H2-Stealth SNI Matrix & Chained Upstream Subscriptions:** Curated bypass SNIs (`chatgpt.com`, `openai.com`, `ws.chatgpt.com`, `grok.com`, `chess.com`, `cloudflareinsights.com`, `github.com`, `elsevier.com`, etc.), `firefox` uTLS fingerprinting, `aether://` URI import/export, live IPv6 detection, and `AUTO:MASQUE-H2` chained external subscription fetching with mirror failover.
+### 2. Routing & Mixed Subscription Studio (`Routing & Chains`, `Ctrl+2`)
 
-### 4. Routing & Subscription Compiler (`Routing & Chains`)
-- Compiles **MASQUE**, **Lantern**, **Custom**, **Regional**, and **Psiphon** nodes into **Clash/Mihomo YAML**, **sing-box Standard JSON (`v1.12+`)**, **Xray/V2Ray JSON**, **Share Links**, and **Base64** subscriptions.
-- Includes Smart User-Agent auto-routing (`/sub`), **Stealth Anti-Detection AdBlock** (`REJECT-DROP` + DNS `NoError` + anti-adblock bait bypass), Custom Rules, Interactive Route Simulator, LCS Diff Viewer, Named Profiles, and Content-Hashed Snapshots.
+Four sub-views (**Overview & Share**, **SNI & Anti-DPI**, **Exit Pin & AdBlock**, **Rules, Tunnel & Output**) for compiling multi-protocol routing profiles:
 
-### 5. Multi-User Profiles, MASQUE Engine, Lantern Feed, Builder & Diagnostics
-- **Users & Profiles:** DPAPI-encrypted `/u/<token>/sub` endpoints with expiration, rotation, LAN QR codes, and live verification.
-- **MASQUE Tunnel:** Automated WARP/MASQUE registration, DPAPI key vault, **2-stage Clean-IP Discovery** (TLS `ServerHello` / RFC 9000 QUIC Stage 1 + 4-sample jitter/loss grading `S`–`F` Stage 2), White-Port (`443, 8443, 2053, 2083, 2087, 2096, 4443, 8095`) scanner, and unified **SNI Spoofing** (`tls-fragment`, `record-fragment`, `dialerProxy`, UDP noise padding).
-- **Lantern Radiance Feed:** Native device provisioning with DPAPI-encrypted `pro_token`, 1-click identity rotation, persistent multi-country cache, and Edge Worker mirror merging.
-- **UDP Config Builder:** Hysteria v1, Hysteria2 (Port Hopping + `salamander`), and TUIC v5 (`bbr`/`cubic`, `0-RTT`).
-- **Network & IP Tests:** Concurrent 48-worker TCP/QUIC/204 latency matrix, Psiphon auto-discovery & managed dual-protocol bridge, Multi-Checker IP-Leak & Dual-Hop Hygiene Audit, 204 Connectivity Suite, Deep TLS/QUIC Check, and Trace.
+- **Live Topology, Auto-Optimize & Scenario Presets:**
+  - Animated SVG traffic topology diagram, **Auto-Optimize for My ISP**, **1-Click Auto Setup (Key + Lantern + Mix)**, **5 Scenario Presets** (`Iran Anti-DPI`, `Google & Antigravity`, `Low-Latency Gaming H3-L4`, `Universal Mobile`, `Double-Hop Privacy`), and **Named Profiles** (Save / Load / Delete + per-profile subscription URL).
+- **Multi-Format Compiler & Smart `/sub` Endpoint:**
+  - Compiles **MASQUE**, **Lantern**, **Regional**, **Custom**, and **Psiphon** sources into **Clash/Mihomo YAML**, **sing-box Standard JSON (`v1.12+`)**, **Xray/V2Ray JSON**, **Share Links**, and **Base64** subscriptions, plus **Export All Formats Bundle**.
+  - Smart User-Agent auto-routing on `/sub`, Client Compatibility Strip, LAN QR code + 1-click LAN sharing toggle, **Live Subscription Verification**, **Local Core Verification (`mihomo` / `sing-box` / `xray`)**, and **Live Tunnel `204` Test**.
+- **SNI Spoofing & Anti-DPI Engine:**
+  - Unified uTLS fingerprint selector (`firefox`, `chrome`, `safari`, `randomized`), `tls-fragment`, `record-fragment`, UDP noise padding, and a **Live Cloudflare White-SNI & White-Port Scanner** (`443, 8443, 2053, 2083, 2087, 2096, 4443, 8095`) with TLS `ServerHello` + QUIC verification.
+- **Pinned Static Exit IP & Strict Exit DNS:**
+  - Pin traffic to a dedicated exit node or country with **Strict Exit DNS** so Google, Gemini, Antigravity, and geo-sensitive services resolve cleanly through the pinned exit.
+- **Stealth Anti-AdBlock Shield (`100/100`):**
+  - Combines **9 filter engines** (`MetaCubeX Ads`, `AdGuard DNS`, `OISD Big`, `HaGeZi PRO`, `Iran/Persian Ads`, `Telemetry / Spy`, `Malware & Phishing`, `Cryptominers`, `Loyalsoldier`) with **Silent Drop (`REJECT-DROP`)**, **Anti-AdBlock Trap Bypass**, **DNS `NOERROR` Masking**, custom Whitelist/Blacklist/HTTPS Blocklists, and a built-in AdBlock Rule Tester.
+- **Core Tuning, Custom Rules, Route Simulator, Snapshots & Diff:**
+  - Configure TUN stack, Clash/sing-box ports, DNS strategy, URL-test intervals, and Clash Dashboard UI (`MetaCubeXD`, `Zashboard`, `Yacd-Meta`).
+  - Add custom `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `DOMAIN`, and `IP-CIDR` rules (`Pinned Exit`, `Proxy Pool`, `DIRECT`, `BLOCK`), test them in the **Bitwise IPv4/IPv6 CIDR Route Simulator** (with a 1-click Google & Antigravity Suite), inspect changes in the **LCS Diff Viewer**, and restore **Content-Hashed Snapshots** with 1-click rollback.
+  - Integrated **O(N) Config Validator** scoring every generated config `0–100` with rule-shadowing and reachability checks.
+
+---
+
+### 3. Multi-User Identities & Private Subscriptions (`Users & Profiles`, `Ctrl+3`)
+
+- Create isolated per-user profiles with optional dedicated WARP MASQUE keys, notes, and configurable expiration (days or unlimited).
+- Generates unique DPAPI-encrypted `/u/<slug>` and `/u/<slug>/download` subscription URLs with **Token Rotation**, **Enable/Disable Toggle**, **Live Recompile**, LAN QR codes, and direct 1-click assignment from Mixed Studio.
+
+---
+
+### 4. WARP MASQUE Key Vault & Cross-Platform Studio (`MASQUE Tunnel`, `Ctrl+4`)
+
+- **Key Acquisition & DPAPI Vault:** 4-API automated WARP/MASQUE registration pool, public list import, `usque` JSON import/export, paste-JSON import, and **DPAPI-Encrypted Key Vault** (save, rename, switch, export, delete).
+- **Cross-Platform Client Generator:** Tailored outputs for **Windows**, **Android**, and **iOS** (Clash/Mihomo with `H3-L4` & 6 GeoIP/MRS sources, Hiddify `H3+H2 Auto`, MahsaNG `masque://` links or JSON with `wnoise`, Shadowrocket, sing-box, and `aether://` URI export).
+- **Fine-Grained Transport Controls:** `H2` (TCP + TLS 1.2) / `H3` (QUIC + TLS 1.3), 1–10 endpoint generation, IPv6 toggle, Fragment Masking, MTU & Keep-Alive, Clean-IP pinning + Random Reroll, and a Recommended Clients Directory.
+
+---
+
+### 5. Lantern Live Node Engine (`Lantern Nodes`, `Ctrl+5`)
+
+- Native Lantern Radiance device provisioning with DPAPI-encrypted `pro_token`, 1-click identity/account rotation, **Multi-Source Merging** (`Official Radiance` + `Worker Mirror` + custom Worker URL), and configurable auto-refresh interval.
+- Reconstructs **VLESS Reality**, **Shadowsocks 2022**, and **Hysteria2** nodes with 12 quick country chips + city search, selective inclusion checkboxes for Mixed Studio, live latency testing, and 1-click export/deep-links for **v2rayNG, Hiddify, Happ, Karing, and sing-box**.
+
+---
+
+### 6. UDP Protocol Builder Studio (`UDP Configs`, `Ctrl+6`)
+
+- Precision builder and URI importer (`hysteria2://`, `hysteria://`, `tuic://`) supporting:
+  - **Hysteria2 (QUIC):** Port Hopping (`mport`), `salamander` obfuscation, Up/Down bandwidth shaping.
+  - **Hysteria v1 (UDP):** Legacy obfs and fast-open tuning.
+  - **TUIC v5 (QUIC):** Congestion control (`bbr`, `cubic`, `new_reno`), UDP relay mode (`native` / `quic`), and **Zero-RTT Handshake**.
+- Cloudflare White-Port quick chips (`443, 2053, 2083, 2087, 2096, 8443`), ALPN/SNI controls, simultaneous 4-format output (**Share URI**, **Clash YAML**, **sing-box JSON**, **Native Client YAML**), QR code, and 1-click **Add & Enable in Studio**.
+
+---
+
+### 7. Network Diagnostics, Clean-IP Scanner & Leak Audit (`Network & IP Tests`, `Ctrl+7`)
+
+- **Global Probe Modes:** Synced **Direct Test (`IP_UNICAST_IF` physical NIC bypass)** and **Restricted Network Mode (Sinkhole-Resistant Hedged DoH)** toggles with live physical NIC indicator.
+- **2-Stage Cloudflare Clean-IP Scanner:** Stage 1 TLS `ServerHello` / RFC 9000 QUIC handshake across configurable pool sizes, followed by Stage 2 4-sample jitter/loss grading (`S`–`F`), protocol filters (`All`, `Reachable`, `UDP/QUIC`, `MASQUE`, `Lantern`, `Psiphon`), CSV export, and 1-click **Pin Top 3 IPs to MASQUE**.
+- **48-Worker Latency Matrix & HTTP `204` Suite:** Concurrent TCP/UDP/QUIC RTT matrix and real HTTP `204` delay check via `Direct ISP`, `Active Echelon VPN`, or `Psiphon Bridge`.
+- **Dual-Hop IP-Leak & IPv6 Audit:** Multi-checker consensus (`Direct vs Hop-1 vs Hop-2`) detecting DNS, IPv6, and WebRTC/egress leaks.
+- **Cloudflare Trace & Deep Check:** Live ISP / Google / QUIC / Antigravity reachability diagnostics.
+- **Custom Nodes & External Subscription Importer:** Import `VLESS`, `VMess`, `Trojan`, `Shadowsocks`, `Hysteria2`, `TUIC`, `WireGuard`, Clash YAML, or Base64 subscriptions (with optional **Fetch via Active VPN** toggle) plus a local subscription endpoint directory.
+
+---
+
+### 8. Windows Native Shell, Visual Engine, Settings & R7 Self-Test (`Settings`, `Ctrl+8`)
+
+- **Visual & Accessibility Engine:**
+  - **Liquid Glass** (SVG optical prism refraction, cursor lens, 3D keycap icons, card tilt) + crisp **Static** mode.
+  - **3 Color Themes** (`Dark`, `AMOLED True Black`, `Light`) + System sync, **Per-Monitor DPI v2** + UI Scale (`Auto`, `90%–125%`), WCAG 2.2 AA contrast, `:focus-visible` outlines, `prefers-reduced-motion`, and instant **English (LTR) / Persian (RTL)** switching.
+- **Desktop Productivity:**
+  - **`Ctrl+K` Command Palette** (27 keyboard-navigable commands), global shortcuts (`Ctrl+1`..`8`, `Ctrl+G`, `Ctrl+R`, `Ctrl+T`, `Ctrl+S`), **Drag-and-Drop** JSON/proxy file import, **System Tray**, **Windows Autostart**, **Single-Instance Focus Handoff**, native Win32 file save/open dialogs, and clean `WM_CLOSE` exit (`0` leftover processes).
+- **Backup, Audit & R7 Engineering Self-Test:**
+  - Atomic Full Backup Export/Import, Diagnostics Bundle Export, **SHA-256 Hash-Chained Audit Log** with integrity verification, Local Core Auto-Detection (`mihomo` / `sing-box` / `xray`), and a live **10-Point R7 Engineering Self-Test** suite.
 
 ---
 
@@ -122,7 +217,7 @@ All measurements were recorded in `--release` builds and against the live headle
 
 - **Windows DPAPI At-Rest Encryption:** Private keys, access tokens, Lantern `pro_token`, and user subscription tokens are encrypted via `CryptProtectData` with application-scoped entropy.
 - **Ephemeral Controller Secret:** Every VPN session generates a fresh 256-bit random Bearer secret for the local Clash API controller and zeroizes it on disconnect.
-- **Anti-CSRF & LAN Isolation:** Strict `Sec-Fetch-Site` and exact-port `Origin` checks protect all mutating routes; LAN access is restricted strictly to `/sub` and `/u/<token>/sub`.
+- **Anti-CSRF & LAN Isolation:** Strict `Sec-Fetch-Site`, `Host`, and exact-port `Origin` checks protect all mutating routes; LAN access is restricted strictly to `/sub` and `/u/<slug>`.
 - **Hash-Chained Audit Log:** Tamper-evident local audit trail with SHA-256 chain verification.
 
 Full threat model and disclosure policy: [SECURITY.md](SECURITY.md).
