@@ -45,6 +45,33 @@ fn is_forbidden_ip(ip: IpAddr) -> bool {
                 return is_forbidden_ip(IpAddr::V4(v4));
             }
             let seg = v6.segments();
+            // Deprecated IPv4-compatible IPv6 (::a.b.c.d)
+            if seg[0] == 0 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0 {
+                if seg[6] == 0 && seg[7] <= 1 {
+                    return true;
+                }
+                let embedded = std::net::Ipv4Addr::new(
+                    (seg[6] >> 8) as u8,
+                    (seg[6] & 0xff) as u8,
+                    (seg[7] >> 8) as u8,
+                    (seg[7] & 0xff) as u8,
+                );
+                return is_forbidden_ip(IpAddr::V4(embedded));
+            }
+            // 6to4 (2002::/16) wrapping IPv4 in segments 1..3
+            if seg[0] == 0x2002 {
+                let embedded = std::net::Ipv4Addr::new(
+                    (seg[1] >> 8) as u8,
+                    (seg[1] & 0xff) as u8,
+                    (seg[2] >> 8) as u8,
+                    (seg[2] & 0xff) as u8,
+                );
+                return is_forbidden_ip(IpAddr::V4(embedded));
+            }
+            // Teredo (2001:0000::/32)
+            if seg[0] == 0x2001 && seg[1] == 0x0000 {
+                return true;
+            }
             // Documentation prefix 2001:db8::/32
             if seg[0] == 0x2001 && seg[1] == 0x0db8 {
                 return true;
@@ -79,21 +106,42 @@ pub fn validate_external_url_syntax(raw: &str) -> Result<reqwest::Url, String> {
         return Err("Embedded credentials in external URL are not allowed".into());
     }
     let host = url.host_str().ok_or("URL missing host")?.trim();
-    let lower = host.to_ascii_lowercase();
-    if lower == "localhost"
+    if host.contains('%') {
+        return Err(format!("Blocked IPv6 zone identifier in host '{host}'"));
+    }
+    // Strip trailing DNS root dot(s) so `localhost.` cannot bypass checks
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if lower.is_empty()
+        || lower == "localhost"
         || lower.ends_with(".localhost")
         || lower.ends_with(".local")
         || lower.ends_with(".localdomain")
         || lower.ends_with(".internal")
+        || lower.ends_with(".intranet")
+        || lower.ends_with(".corp")
         || lower.ends_with(".lan")
         || lower.ends_with(".home.arpa")
+        || lower == "nip.io"
+        || lower.ends_with(".nip.io")
+        || lower == "sslip.io"
+        || lower.ends_with(".sslip.io")
+        || lower == "xip.io"
+        || lower.ends_with(".xip.io")
+        || lower == "localtest.me"
+        || lower.ends_with(".localtest.me")
+        || lower == "lvh.me"
+        || lower.ends_with(".lvh.me")
+        || lower == "vcap.me"
+        || lower.ends_with(".vcap.me")
         || lower == "metadata"
         || lower == "instance-data"
         || lower == "metadata.google.internal"
         || lower == "metadata.azure.com"
     {
-        return Err(format!("Blocked internal host '{host}'"));
+        return Err(format!("Blocked internal or rebinding host '{host}'"));
     }
+    // reqwest::Url::parse canonicalizes decimal/hex/octal/shorthand IPv4 in url.host_str()
+    // which is validated below via clean_host.parse::<IpAddr>().
     if let Some(port) = url.port() {
         if matches!(
             port,
@@ -142,10 +190,14 @@ pub async fn validate_and_resolve_external_url(raw: &str) -> Result<(reqwest::Ur
     if let Ok(ip) = clean_host.parse::<IpAddr>() {
         return Ok((url, vec![SocketAddr::new(ip, port)]));
     }
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((clean_host, port))
-        .await
-        .map_err(|e| format!("DNS resolution failed for '{host}': {e}"))?
-        .collect();
+    let addrs: Vec<SocketAddr> = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::net::lookup_host((clean_host, port)),
+    )
+    .await
+    .map_err(|_| format!("DNS resolution timed out for '{host}'"))?
+    .map_err(|e| format!("DNS resolution failed for '{host}': {e}"))?
+    .collect();
     if addrs.is_empty() {
         return Err(format!("Host '{host}' resolved to no addresses"));
     }
@@ -265,7 +317,7 @@ impl LanternClient {
     pub fn set_custom_worker_url(&self, url: Option<String>) {
         let clean = url
             .map(|s| s.trim().trim_end_matches('/').to_string())
-            .filter(|s| s.starts_with("https://") || s.starts_with("http://"));
+            .filter(|s| !s.is_empty() && validate_external_url_syntax(s).is_ok());
         *write_unpoison(&self.custom_worker_url) = clean;
     }
 
@@ -647,6 +699,16 @@ impl LanternClient {
         url: &str,
         proxy_url: Option<&str>,
     ) -> Result<Vec<CustomNode>, String> {
+        static SUB_FETCH_SEMAPHORE: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+            std::sync::OnceLock::new();
+        let sem = SUB_FETCH_SEMAPHORE
+            .get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(6)))
+            .clone();
+        let _permit = sem
+            .acquire_owned()
+            .await
+            .map_err(|_| "Subscription fetch semaphore closed".to_string())?;
+
         let proxy_clean = proxy_url.map(str::trim).filter(|s| !s.is_empty());
         if let Some(p_url) = proxy_clean {
             validate_local_proxy_url(p_url)?;
@@ -659,7 +721,33 @@ impl LanternClient {
         let fetch_res = tokio::time::timeout(Duration::from_secs(30), async {
             for hop in 0..=5 {
                 let (validated, addrs) = if proxy_clean.is_some() {
-                    (validate_external_url_syntax(&current)?, Vec::new())
+                    let v = validate_external_url_syntax(&current)?;
+                    // Pre-flight local DNS check (fail-closed if it resolves to a forbidden IP)
+                    let host_for_dns = v
+                        .host_str()
+                        .unwrap_or("")
+                        .trim_start_matches('[')
+                        .trim_end_matches(']')
+                        .to_string();
+                    let port_for_dns = v.port_or_known_default().unwrap_or(443);
+                    if !host_for_dns.is_empty() && host_for_dns.parse::<IpAddr>().is_err() {
+                        if let Ok(Ok(resolved)) = tokio::time::timeout(
+                            Duration::from_secs(3),
+                            tokio::net::lookup_host((host_for_dns.as_str(), port_for_dns)),
+                        )
+                        .await
+                        {
+                            for addr in resolved {
+                                if is_forbidden_ip(addr.ip()) {
+                                    return Err(format!(
+                                        "Blocked proxied fetch to host '{host_for_dns}' resolving to private IP {}",
+                                        addr.ip()
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    (v, Vec::new())
                 } else {
                     validate_and_resolve_external_url(&current).await?
                 };
@@ -772,18 +860,44 @@ impl LanternClient {
     }
 
     async fn fetch_remote(&self, url: &str) -> Result<LanternPayload, String> {
-        let resp = self
-            .http
-            .get(url)
+        let (validated, addrs) = validate_and_resolve_external_url(url).await?;
+        let host = validated
+            .host_str()
+            .ok_or("URL missing host")?
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_string();
+        let mut builder = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(6))
+            .timeout(Duration::from_secs(12))
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(concat!("Echelon/", env!("CARGO_PKG_VERSION")));
+        if host.parse::<IpAddr>().is_err() && !addrs.is_empty() {
+            builder = builder.resolve_to_addrs(&host, &addrs);
+        }
+        let client = builder
+            .build()
+            .map_err(|e| format!("Failed to build Lantern HTTP client: {e}"))?;
+        let mut resp = client
+            .get(validated)
             .send()
             .await
             .map_err(|e| format!("Failed to reach Lantern worker: {e}"))?;
         if !resp.status().is_success() {
             return Err(format!("Lantern worker returned HTTP {}", resp.status().as_u16()));
         }
-        let raw: Value = resp
-            .json()
+        let mut bytes = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
             .await
+            .map_err(|e| format!("Failed reading Lantern response stream: {e}"))?
+        {
+            if bytes.len() + chunk.len() > MAX_SUB_BYTES {
+                return Err("Lantern worker response exceeded 5 MB limit".into());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let raw: Value = serde_json::from_slice(&bytes)
             .map_err(|e| format!("Invalid JSON from Lantern worker: {e}"))?;
         parse_lantern_config_json(&raw)
     }

@@ -182,7 +182,10 @@ pub fn redact_secrets(input: &str) -> String {
         "wireguard://",
         "wg://",
         "socks5://",
+        "socks5h://",
         "socks://",
+        "http://",
+        "https://",
     ] {
         let mut rebuilt = String::with_capacity(out.len());
         let mut rest = out.as_str();
@@ -260,7 +263,35 @@ pub fn redact_secrets(input: &str) -> String {
         out = rebuilt;
     }
 
-    // 4. JSON fields: "private_key":"...", "password":"...", etc.
+    // 4. Sensitive HTTP header values
+    for hdr in [
+        "x-echelon-token:",
+        "x-echelon-focus-token:",
+        "x-lantern-pro-token:",
+    ] {
+        let mut rebuilt = String::with_capacity(out.len());
+        let mut rest = out.as_str();
+        while let Some(pos) = rest.to_ascii_lowercase().find(hdr) {
+            rebuilt.push_str(&rest[..pos + hdr.len()]);
+            let after = &rest[pos + hdr.len()..];
+            let ws_len = after.bytes().take_while(|b| matches!(b, b' ' | b'\t')).count();
+            rebuilt.push_str(&after[..ws_len]);
+            let val_start = &after[ws_len..];
+            let end_val = val_start
+                .find(|c: char| matches!(c, '\r' | '\n' | ',' | ';' | '"' | '\''))
+                .unwrap_or(val_start.len());
+            if end_val > 0 {
+                rebuilt.push_str("[REDACTED]");
+                rest = &val_start[end_val..];
+            } else {
+                rest = val_start;
+            }
+        }
+        rebuilt.push_str(rest);
+        out = rebuilt;
+    }
+
+    // 5. JSON fields: "private_key":"...", "password":"...", etc.
     for field in [
         "private_key",
         "private-key",
@@ -269,6 +300,11 @@ pub fn redact_secrets(input: &str) -> String {
         "sub_token",
         "obfs_password",
         "auth_str",
+        "pro_token",
+        "controller_secret",
+        "focus_token",
+        "session_csrf_token",
+        "hmac_key",
         "password",
         "token",
     ] {

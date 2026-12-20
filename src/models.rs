@@ -1097,6 +1097,10 @@ pub struct AuditEvent {
     pub prev_hash: String,
     #[serde(default)]
     pub entry_hash: String,
+    #[serde(default)]
+    pub key_id: String,
+    #[serde(default)]
+    pub hmac: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1208,6 +1212,8 @@ pub struct StorageHealth {
     pub backup_recoveries: u64,
     pub quarantined_files: Vec<String>,
     pub orphan_tmps_cleaned: u64,
+    #[serde(default)]
+    pub audit_write_failures: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1215,7 +1221,15 @@ pub struct AuditChainStatus {
     pub valid: bool,
     pub total_entries: usize,
     pub verified_entries: usize,
+    #[serde(default)]
+    pub hmac_verified_entries: usize,
+    #[serde(default)]
+    pub hash_only_entries: usize,
     pub legacy_entries: usize,
+    #[serde(default)]
+    pub active_key_id: String,
+    #[serde(default)]
+    pub corrupted_log_quarantined: bool,
     pub broken_at_id: Option<String>,
     pub reason: Option<String>,
 }

@@ -20,6 +20,7 @@ pub struct PsiphonBridgeStatus {
 
 struct PsiphonRuntime {
     child: Option<Child>,
+    job_object: Option<crate::win_native::ChildJobObject>,
     status: PsiphonBridgeStatus,
 }
 
@@ -27,6 +28,7 @@ impl Default for PsiphonRuntime {
     fn default() -> Self {
         Self {
             child: None,
+            job_object: None,
             status: PsiphonBridgeStatus {
                 host: "127.0.0.1".into(),
                 port: 1080,
@@ -41,6 +43,7 @@ impl Default for PsiphonRuntime {
 
 pub struct PsiphonManager {
     runtime: Arc<Mutex<PsiphonRuntime>>,
+    start_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Default for PsiphonManager {
@@ -59,6 +62,7 @@ impl PsiphonManager {
     pub fn new() -> Self {
         Self {
             runtime: Arc::new(Mutex::new(PsiphonRuntime::default())),
+            start_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -76,17 +80,22 @@ impl PsiphonManager {
     }
 
     pub fn stop_sync(&self) -> PsiphonBridgeStatus {
-        let child = {
+        let (child, job_obj) = {
             let mut rt = self.runtime.lock().unwrap_or_else(|p| p.into_inner());
             let c = rt.child.take();
+            let j = rt.job_object.take();
             rt.status.running = false;
             rt.status.pid = None;
             rt.status.detail = "Stopped".into();
-            c
+            (c, j)
         };
         if let Some(mut c) = child {
             let _ = c.kill();
             let _ = c.wait();
+        }
+        if let Some(j) = job_obj {
+            let _ = j.terminate(0);
+            drop(j);
         }
         self.status()
     }
@@ -99,6 +108,7 @@ impl PsiphonManager {
         preferred_port: u16,
         data_dir: &Path,
     ) -> Result<PsiphonBridgeStatus, String> {
+        let _guard = self.start_lock.lock().await;
         self.stop_sync();
 
         let (kind, bin_path) = if let Some(p) = binary_path.map(str::trim).filter(|s| !s.is_empty()) {
@@ -172,14 +182,24 @@ impl PsiphonManager {
             }
         }
 
-        let child = cmd
+        let job_obj = crate::win_native::ChildJobObject::new_kill_on_close().ok();
+        let mut child = cmd
             .spawn()
             .map_err(|e| format!("Failed to launch {kind}: {e}"))?;
         let pid = child.id();
+        #[cfg(windows)]
+        if let Some(ref j) = job_obj {
+            if let Err(e) = j.assign_child(&child) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("Failed to assign {kind} to Win32 Job Object: {e}"));
+            }
+        }
 
         {
             let mut rt = self.runtime.lock().unwrap_or_else(|p| p.into_inner());
             rt.child = Some(child);
+            rt.job_object = job_obj;
             rt.status = PsiphonBridgeStatus {
                 running: true,
                 pid: Some(pid),

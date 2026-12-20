@@ -727,6 +727,17 @@ fn check_clash_doc(
             if p.get("skip-cert-verify").and_then(|v| v.as_bool()) == Some(true) {
                 security_warnings.push(format!("Clash proxy '{name}' has skip-cert-verify: true"));
             }
+            if p.get("tls").and_then(|v| v.as_bool()) == Some(true) {
+                for sni_key in ["sni", "servername"] {
+                    if let Some(sv) = p.get(sni_key) {
+                        if sv.as_str().map(|s| s.trim().is_empty()).unwrap_or(false) {
+                            errors.push(format!(
+                                "Clash proxy '{name}' has tls: true with empty '{sni_key}'"
+                            ));
+                        }
+                    }
+                }
+            }
             if typ == "socks5"
                 && p.get("tls").and_then(|v| v.as_bool()) != Some(true)
                 && !crate::mixed::exit_pin::is_loopback_host(server)

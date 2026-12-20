@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 jobs:
-  test:
+  windows-msvc:
     runs-on: windows-latest
     steps:
       - name: Checkout
@@ -22,5 +22,46 @@ jobs:
       - name: Run full test suite (locked)
         run: cargo test --locked --no-fail-fast
 
-      - name: Check release build (locked)
+      - name: Build release binary (locked)
         run: cargo build --release --locked --bin Echelon
+
+      - name: Headless /health smoke test
+        shell: pwsh
+        run: |
+          $port = 18991
+          $proc = Start-Process -FilePath "target\release\Echelon.exe" -ArgumentList "--headless","--port","$port","--no-browser" -PassThru
+          try {
+            $ok = $false
+            for ($i = 0; $i -lt 30; $i++) {
+              Start-Sleep -Milliseconds 300
+              try {
+                $resp = Invoke-RestMethod -Uri "http://127.0.0.1:$port/health" -TimeoutSec 2
+                if ($resp.status -eq "ok") { $ok = $true; break }
+              } catch {}
+            }
+            if (-not $ok) { throw "Headless /health smoke test failed." }
+            Write-Host "Headless /health OK on port $port"
+          } finally {
+            if ($proc -and -not $proc.HasExited) { Stop-Process -Id $proc.Id -Force }
+          }
+
+  static-and-doc-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify Cargo.lock, portability, and ignored tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f Cargo.lock
+          if grep -rnE 'C:\\Users\\Public\\llvm-mingw|D:\\Program Files\\' .cargo build.rs src .github/workflows; then
+            echo "ERROR: Hardcoded developer machine path detected."
+            exit 1
+          fi
+          ignored_count=$(grep -rn '#\[ignore' tests src | wc -l | tr -d ' ')
+          echo "Found $ignored_count #[ignore] test annotation(s)."
+          grep -rn '#\[ignore' tests src || true
+          grep -q 'bench_echelon_suite' BENCHMARKS.md
+          echo "Static portability and doc audit passed."

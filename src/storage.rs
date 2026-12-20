@@ -2,14 +2,14 @@ use crate::models::{
     AppSettings, AuditChainStatus, AuditEvent, ConfigSnapshot, CustomNode, MasqueKey,
     MixedSettings, StorageHealth, UserIdentity, WorkspaceProfile,
 };
-use crate::security::{redact_secrets, sha256_hex};
+use crate::security::{ct_eq_hmac, hex_lower, hmac_sha256_hex, redact_secrets, sha256_hex};
 use crate::sync_util::lock_unpoison;
 use crate::win_native::{
     acquire_cross_process_lock, atomic_replace_file, dpapi_decrypt_string, dpapi_encrypt_string,
-    is_dpapi_available, is_dpapi_ciphertext,
+    is_dpapi_available, is_dpapi_ciphertext, restrict_path_to_current_user,
 };
 use chrono::Utc;
-use serde::{de::DeserializeOwned, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -21,6 +21,12 @@ pub struct AppStorage {
     io_lock: Mutex<()>,
     process_lock_name: String,
     health: Mutex<StorageHealth>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AuditKeyRing {
+    active_key_id: String,
+    keys: std::collections::HashMap<String, String>,
 }
 
 fn compute_audit_hash(
@@ -39,6 +45,11 @@ fn compute_audit_hash(
         "{prev_hash}|{id}|{timestamp}|{level}|{event_type}|{summary}|{dur}|{det}"
     );
     sha256_hex(payload.as_bytes())
+}
+
+fn compute_audit_hmac(key_hex: &str, key_id: &str, entry_hash: &str, prev_hash: &str) -> String {
+    let msg = format!("{key_id}|{prev_hash}|{entry_hash}");
+    hmac_sha256_hex(key_hex.as_bytes(), msg.as_bytes())
 }
 
 impl AppStorage {
@@ -105,6 +116,7 @@ impl AppStorage {
                 backup_recoveries: 0,
                 quarantined_files: Vec::new(),
                 orphan_tmps_cleaned: orphan_cleaned,
+                audit_write_failures: 0,
             }),
         }
     }
@@ -208,6 +220,17 @@ impl AppStorage {
         if let Err(e) = atomic_replace_file(&tmp, &target) {
             let _ = fs::remove_file(&tmp);
             return Err(e);
+        }
+        if matches!(
+            file,
+            "audit_hmac.key"
+                | "key_vault.json"
+                | "identities.json"
+                | "settings.json"
+                | "subscriptions.json"
+                | "lantern_account.json"
+        ) {
+            let _ = restrict_path_to_current_user(&target);
         }
         Ok(())
     }
@@ -514,7 +537,10 @@ impl AppStorage {
         let _guard = lock_unpoison(&self.io_lock);
         let _xproc = acquire_cross_process_lock(&self.process_lock_name);
         let _ = fs::create_dir_all(&self.dir);
-        let _ = fs::write(self.dir.join("runtime.token"), token.trim());
+        let _ = restrict_path_to_current_user(&self.dir);
+        let p = self.dir.join("runtime.token");
+        let _ = fs::write(&p, token.trim());
+        let _ = restrict_path_to_current_user(&p);
     }
 
     pub fn load_runtime_token(&self) -> Option<String> {
@@ -528,6 +554,73 @@ impl AppStorage {
         let _guard = lock_unpoison(&self.io_lock);
         let _xproc = acquire_cross_process_lock(&self.process_lock_name);
         let _ = fs::remove_file(self.dir.join("runtime.token"));
+    }
+
+    fn load_audit_keyring_unlocked(&self) -> Option<AuditKeyRing> {
+        let key_path = self.dir.join("audit_hmac.key");
+        let raw = fs::read_to_string(&key_path).ok()?;
+        let decoded = if is_dpapi_ciphertext(raw.trim()) {
+            dpapi_decrypt_string(raw.trim()).ok()?
+        } else {
+            raw
+        };
+        let ring = serde_json::from_str::<AuditKeyRing>(&decoded).ok()?;
+        if !ring.active_key_id.is_empty() && ring.keys.contains_key(&ring.active_key_id) {
+            Some(ring)
+        } else {
+            None
+        }
+    }
+
+    fn load_or_create_audit_keyring_unlocked(&self) -> Result<AuditKeyRing, String> {
+        if let Some(ring) = self.load_audit_keyring_unlocked() {
+            return Ok(ring);
+        }
+        let mut raw_key = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut raw_key);
+        let key_id = format!("k-{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let mut keys = std::collections::HashMap::new();
+        keys.insert(key_id.clone(), hex_lower(&raw_key));
+        let ring = AuditKeyRing {
+            active_key_id: key_id,
+            keys,
+        };
+        self.save_audit_keyring_unlocked(&ring)?;
+        Ok(ring)
+    }
+
+    fn save_audit_keyring_unlocked(&self, ring: &AuditKeyRing) -> Result<(), String> {
+        let _ = fs::create_dir_all(&self.dir);
+        let plain = serde_json::to_string_pretty(ring).map_err(|e| e.to_string())?;
+        let to_store = if is_dpapi_available() {
+            dpapi_encrypt_string(&plain)?
+        } else {
+            plain
+        };
+        let target = self.dir.join("audit_hmac.key");
+        let tmp = self.dir.join(format!("audit_hmac.key.{}.tmp", Uuid::new_v4()));
+        {
+            let mut f = fs::File::create(&tmp).map_err(|e| e.to_string())?;
+            f.write_all(to_store.as_bytes()).map_err(|e| e.to_string())?;
+            f.sync_all().map_err(|e| e.to_string())?;
+        }
+        let _ = restrict_path_to_current_user(&tmp);
+        atomic_replace_file(&tmp, &target)?;
+        let _ = restrict_path_to_current_user(&target);
+        Ok(())
+    }
+
+    pub fn rotate_audit_key(&self) -> Result<String, String> {
+        let _guard = lock_unpoison(&self.io_lock);
+        let _xproc = acquire_cross_process_lock(&self.process_lock_name);
+        let mut ring = self.load_or_create_audit_keyring_unlocked()?;
+        let mut raw_key = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut raw_key);
+        let new_id = format!("k-{}", &Uuid::new_v4().simple().to_string()[..8]);
+        ring.keys.insert(new_id.clone(), hex_lower(&raw_key));
+        ring.active_key_id = new_id.clone();
+        self.save_audit_keyring_unlocked(&ring)?;
+        Ok(new_id)
     }
 
     pub fn append_audit(
@@ -566,6 +659,18 @@ impl AppStorage {
             duration_ms,
             details_clean.as_deref(),
         );
+        let (key_id, hmac) = match self.load_or_create_audit_keyring_unlocked() {
+            Ok(ring) => {
+                let k = ring.keys.get(&ring.active_key_id).map(|s| s.as_str()).unwrap_or("");
+                let mac = compute_audit_hmac(k, &ring.active_key_id, &entry_hash, &prev_hash);
+                (ring.active_key_id, mac)
+            }
+            Err(_) => {
+                let mut h = lock_unpoison(&self.health);
+                h.audit_write_failures += 1;
+                (String::new(), String::new())
+            }
+        };
 
         logs.insert(
             0,
@@ -579,16 +684,75 @@ impl AppStorage {
                 details: details_clean,
                 prev_hash,
                 entry_hash,
+                key_id,
+                hmac,
             },
         );
         logs.truncate(200);
-        let _ = self.write_json_atomic_unlocked("audit_log.json", &logs);
+        if self.write_json_atomic_unlocked("audit_log.json", &logs).is_err() {
+            let mut h = lock_unpoison(&self.health);
+            h.audit_write_failures += 1;
+        }
     }
 
     pub fn verify_audit_chain(&self) -> AuditChainStatus {
-        let logs = self.load_audit_log();
+        let audit_path = self.dir.join("audit_log.json");
+        let mut corrupted_log_quarantined = false;
+        let logs: Vec<AuditEvent> = if audit_path.is_file() {
+            match fs::read_to_string(&audit_path) {
+                Ok(raw) => match serde_json::from_str::<Vec<AuditEvent>>(&raw) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        corrupted_log_quarantined = true;
+                        let q_path = self.dir.join("audit_log.json.corrupt");
+                        let _ = fs::rename(&audit_path, &q_path);
+                        return AuditChainStatus {
+                            valid: false,
+                            total_entries: 0,
+                            verified_entries: 0,
+                            hmac_verified_entries: 0,
+                            hash_only_entries: 0,
+                            legacy_entries: 0,
+                            active_key_id: String::new(),
+                            corrupted_log_quarantined,
+                            broken_at_id: None,
+                            reason: Some("audit_log.json was corrupted and quarantined".into()),
+                        };
+                    }
+                },
+                Err(e) => {
+                    return AuditChainStatus {
+                        valid: false,
+                        total_entries: 0,
+                        verified_entries: 0,
+                        hmac_verified_entries: 0,
+                        hash_only_entries: 0,
+                        legacy_entries: 0,
+                        active_key_id: String::new(),
+                        corrupted_log_quarantined: false,
+                        broken_at_id: None,
+                        reason: Some(format!("Failed reading audit_log.json: {e}")),
+                    };
+                }
+            }
+        } else {
+            Vec::new()
+        };
+
+        let keyring = {
+            let _guard = lock_unpoison(&self.io_lock);
+            let _xproc = acquire_cross_process_lock(&self.process_lock_name);
+            self.load_audit_keyring_unlocked()
+        };
+        let active_key_id = keyring
+            .as_ref()
+            .map(|r| r.active_key_id.clone())
+            .unwrap_or_default();
+
         let total = logs.len();
         let mut verified = 0usize;
+        let mut hmac_verified = 0usize;
+        let mut hash_only = 0usize;
         let mut legacy = 0usize;
         let mut expected_prev: Option<String> = None;
 
@@ -599,7 +763,11 @@ impl AppStorage {
                         valid: false,
                         total_entries: total,
                         verified_entries: verified,
+                        hmac_verified_entries: hmac_verified,
+                        hash_only_entries: hash_only,
                         legacy_entries: legacy,
+                        active_key_id,
+                        corrupted_log_quarantined,
                         broken_at_id: Some(e.id.clone()),
                         reason: Some("Unchained legacy entry found after chained entries".into()),
                     };
@@ -614,7 +782,11 @@ impl AppStorage {
                         valid: false,
                         total_entries: total,
                         verified_entries: verified,
+                        hmac_verified_entries: hmac_verified,
+                        hash_only_entries: hash_only,
                         legacy_entries: legacy,
+                        active_key_id,
+                        corrupted_log_quarantined,
                         broken_at_id: Some(e.id.clone()),
                         reason: Some("Audit prev_hash mismatch (chain broken or reordered)".into()),
                     };
@@ -629,7 +801,11 @@ impl AppStorage {
                         valid: false,
                         total_entries: total,
                         verified_entries: verified,
+                        hmac_verified_entries: hmac_verified,
+                        hash_only_entries: hash_only,
                         legacy_entries: legacy,
+                        active_key_id,
+                        corrupted_log_quarantined,
                         broken_at_id: Some(e.id.clone()),
                         reason: Some("Invalid genesis/anchor prev_hash".into()),
                     };
@@ -651,10 +827,65 @@ impl AppStorage {
                     valid: false,
                     total_entries: total,
                     verified_entries: verified,
+                    hmac_verified_entries: hmac_verified,
+                    hash_only_entries: hash_only,
                     legacy_entries: legacy,
+                    active_key_id,
+                    corrupted_log_quarantined,
                     broken_at_id: Some(e.id.clone()),
                     reason: Some("Audit entry_hash mismatch (tampering detected)".into()),
                 };
+            }
+
+            if !e.hmac.is_empty() && !e.key_id.is_empty() {
+                if let Some(ref ring) = keyring {
+                    if let Some(k) = ring.keys.get(&e.key_id) {
+                        let expected_mac = compute_audit_hmac(k, &e.key_id, &e.entry_hash, &e.prev_hash);
+                        if !ct_eq_hmac(e.hmac.as_bytes(), expected_mac.as_bytes()) {
+                            return AuditChainStatus {
+                                valid: false,
+                                total_entries: total,
+                                verified_entries: verified,
+                                hmac_verified_entries: hmac_verified,
+                                hash_only_entries: hash_only,
+                                legacy_entries: legacy,
+                                active_key_id,
+                                corrupted_log_quarantined,
+                                broken_at_id: Some(e.id.clone()),
+                                reason: Some("Audit HMAC mismatch (forged or tampered entry)".into()),
+                            };
+                        }
+                        hmac_verified += 1;
+                    } else {
+                        return AuditChainStatus {
+                            valid: false,
+                            total_entries: total,
+                            verified_entries: verified,
+                            hmac_verified_entries: hmac_verified,
+                            hash_only_entries: hash_only,
+                            legacy_entries: legacy,
+                            active_key_id,
+                            corrupted_log_quarantined,
+                            broken_at_id: Some(e.id.clone()),
+                            reason: Some(format!("Unknown audit HMAC key_id '{}'", e.key_id)),
+                        };
+                    }
+                } else {
+                    return AuditChainStatus {
+                        valid: false,
+                        total_entries: total,
+                        verified_entries: verified,
+                        hmac_verified_entries: hmac_verified,
+                        hash_only_entries: hash_only,
+                        legacy_entries: legacy,
+                        active_key_id,
+                        corrupted_log_quarantined,
+                        broken_at_id: Some(e.id.clone()),
+                        reason: Some("Audit HMAC key ring missing or unreadable".into()),
+                    };
+                }
+            } else {
+                hash_only += 1;
             }
 
             expected_prev = Some(e.entry_hash.clone());
@@ -665,7 +896,11 @@ impl AppStorage {
             valid: true,
             total_entries: total,
             verified_entries: verified,
+            hmac_verified_entries: hmac_verified,
+            hash_only_entries: hash_only,
             legacy_entries: legacy,
+            active_key_id,
+            corrupted_log_quarantined,
             broken_at_id: None,
             reason: None,
         }

@@ -180,7 +180,7 @@ async fn test_v1_3_api_regions_status_and_app_exit_route() {
         .unwrap();
     assert_eq!(res_csrf.status(), StatusCode::FORBIDDEN);
 
-    let csrf_tok = state.session_csrf_token.clone();
+    let csrf_tok = state.current_csrf_token();
     // Same-origin POST /api/app/exit must succeed and trigger quit_cb
     let res_exit = app
         .oneshot(

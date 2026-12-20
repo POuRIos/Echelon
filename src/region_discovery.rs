@@ -222,13 +222,28 @@ pub async fn fetch_first_working_text(client: &reqwest::Client, urls: &[String])
     }
     let mut set = JoinSet::new();
     for u in urls {
-        if crate::lantern::validate_external_url_syntax(u).is_err() {
-            continue;
-        }
+        let u_owned = u.clone();
         let c = client.clone();
-        let url = u.clone();
         set.spawn(async move {
-            let mut resp = c.get(&url).send().await.ok()?;
+            let (validated, addrs) = crate::lantern::validate_and_resolve_external_url(&u_owned).await.ok()?;
+            let host = validated
+                .host_str()?
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .to_string();
+            let req_client = if host.parse::<std::net::IpAddr>().is_err() && !addrs.is_empty() {
+                reqwest::Client::builder()
+                    .connect_timeout(Duration::from_secs(6))
+                    .timeout(Duration::from_secs(12))
+                    .redirect(reqwest::redirect::Policy::none())
+                    .resolve_to_addrs(&host, &addrs)
+                    .user_agent(concat!("Echelon/", env!("CARGO_PKG_VERSION")))
+                    .build()
+                    .ok()?
+            } else {
+                c
+            };
+            let mut resp = req_client.get(validated).send().await.ok()?;
             if !resp.status().is_success() {
                 return None;
             }
@@ -729,9 +744,12 @@ pub async fn discover_regional_servers_with_feed_proxy(
     let client = if let Some(p_url) = feed_proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
         let mut b = reqwest::Client::builder()
             .timeout(Duration::from_secs(12))
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("Echelon/", env!("CARGO_PKG_VERSION")));
-        if let Ok(px) = reqwest::Proxy::all(p_url) {
-            b = b.proxy(px);
+        if crate::lantern::validate_local_proxy_url(p_url).is_ok() {
+            if let Ok(px) = reqwest::Proxy::all(p_url) {
+                b = b.proxy(px);
+            }
         }
         b.build().unwrap_or_else(|_| reqwest::Client::new())
     } else {

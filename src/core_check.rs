@@ -35,6 +35,23 @@ fn candidate_dirs(custom_dir: Option<&str>) -> Vec<PathBuf> {
     if let Some(d) = custom_dir.map(str::trim).filter(|s| !s.is_empty()) {
         return vec![PathBuf::from(d)];
     }
+    if let Ok(env_dir) = std::env::var("ECHELON_CORE_DIR") {
+        let trimmed = env_dir.trim();
+        if !trimmed.is_empty() {
+            dirs.push(PathBuf::from(trimmed));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            dirs.push(exe_dir.to_path_buf());
+            dirs.push(exe_dir.join("core"));
+            dirs.push(exe_dir.join("bin"));
+            for bin_sub in ["mihomo", "sing_box", "Xray", "clash_meta", "clash"] {
+                dirs.push(exe_dir.join("bin").join(bin_sub));
+                dirs.push(exe_dir.join("core").join(bin_sub));
+            }
+        }
+    }
     if let Ok(path_var) = std::env::var("PATH") {
         for p in std::env::split_paths(&path_var) {
             dirs.push(p);
@@ -67,26 +84,6 @@ fn candidate_dirs(custom_dir: Option<&str>) -> Vec<PathBuf> {
     if let Ok(home) = std::env::var("USERPROFILE") {
         for sub in ["Downloads", "Desktop", "Psiphon"] {
             dirs.push(Path::new(&home).join(sub));
-        }
-    }
-    for sub in [
-        "v2rayN",
-        "V2RayN",
-        "Clash Verge",
-        "Hiddify",
-        "Throne",
-        "mihomo",
-        "sing-box",
-        "Aethon",
-        "Psiphon",
-        "warp-plus",
-        "nekoray",
-        "NekoBox",
-    ] {
-        dirs.push(Path::new("D:\\Program Files").join(sub));
-        dirs.push(Path::new("D:\\Program Files").join(sub).join("bin"));
-        for bin_sub in ["mihomo", "sing_box", "Xray", "clash_meta", "clash"] {
-            dirs.push(Path::new("D:\\Program Files").join(sub).join("bin").join(bin_sub));
         }
     }
     dirs

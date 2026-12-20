@@ -90,7 +90,11 @@ async fn test_v10_tls_client_hello_and_mock_sni_probe() {
         if let Ok((mut sock, _)) = listener_ok.accept().await {
             let mut buf = [0u8; 512];
             let _ = sock.read(&mut buf).await;
-            let _ = sock.write_all(&[0x16, 0x03, 0x03, 0x00, 0x04, 0x02, 0x00, 0x00, 0x00]).await;
+            // Valid RFC 8446 TLS 1.3 ServerHello frame
+            let mut sh = vec![0x16, 0x03, 0x03, 0x00, 0x36, 0x02, 0x00, 0x00, 0x32, 0x03, 0x03];
+            sh.extend_from_slice(&[0x42; 32]);
+            sh.extend_from_slice(&[0x04, 0xaa, 0xaa, 0xaa, 0xaa, 0x13, 0x01, 0x00, 0x00, 0x06, 0x00, 0x2b, 0x00, 0x02, 0x03, 0x04]);
+            let _ = sock.write_all(&sh).await;
         }
     });
     let res_ok = probe_tls_sni_handshake("127.0.0.1", port_ok, "digikala.com", 2000).await;

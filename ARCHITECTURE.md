@@ -31,12 +31,12 @@ Echelon splits cleanly into three planes:
 | Module | Responsibility |
 | --- | --- |
 | `src/main.rs` | Single-instance mutex guard, `X-Echelon-Focus-Token` handoff, Per-Monitor DPI v2, `tao`/`wry` window, tray menu, `--headless` / `--minimized` / `--port` |
-| `src/lib.rs` | Public library crate exports shared by `Echelon.exe` and all 23 integration test targets |
+| `src/lib.rs` | Public library crate exports shared by `Echelon.exe` and all 24 integration test targets |
 | `src/server.rs` | `axum` HTTP/JSON API, per-session CSRF & exact-port Host/Origin/CORS middleware, `GET /api/security/posture`, `POST /api/vpn/recover-network`, `POST /api/wizard/synthesize`, pre-gzipped asset serving |
 | `src/vpn.rs` | Dual-engine VPN manager (`Mihomo` & `Xray-core v26`), `connect_lock`, `ChildJobObject` assignment, `child.try_wait()` truth sync, Xray crash supervisor, multi-hop chains, Auto-Failover Watchdog |
-| `src/win_native.rs` | Direct Win32 FFI (`windows-sys`): `ChildJobObject`, `QueryFullProcessImageNameW` PID verification, `recover_network_state` / `NetworkRecoveryReport`, Registry System Proxy + `proxy_guard.json`, `IP_UNICAST_IF`, DPAPI, DWM dark frame, UAC elevation |
-| `src/storage.rs` | Atomic JSON persistence, corruption recovery, encrypted token/key vault, `runtime.port` / `runtime.token`, named profiles, snapshots, SHA-256 hash-chained audit log |
-| `src/security.rs` | Pure-Rust SHA-256 & HMAC-SHA256, `ct_eq_hmac`, `zeroize_bytes`, secret redaction, `AuthRateLimiter`, runtime metrics |
+| `src/win_native.rs` | Direct Win32 FFI (`windows-sys`): mandatory `ChildJobObject` (`Result`), single-handle race-free `verify_and_terminate_engine_process`, exact `image_path_matches_expected`, `restrict_path_to_current_user` DACLs, `install_console_ctrl_handler`, fail-closed `proxy_guard.json` v2, `recover_network_state`, Registry System Proxy, `IP_UNICAST_IF`, DPAPI, DWM dark frame, UAC elevation |
+| `src/storage.rs` | Atomic JSON persistence, corruption recovery, DPAPI vault + Win32 DACLs, `runtime.port` / `runtime.token`, named profiles, snapshots, keyed HMAC-SHA256 hash-chained audit log (`audit_hmac.key` key ring + rotation) |
+| `src/security.rs` | Pure-Rust SHA-256 & HMAC-SHA256, `ct_eq_hmac`, `zeroize_bytes`, extended secret redaction (URIs, headers, JSON keys), `AuthRateLimiter`, runtime metrics |
 | `src/models.rs` | Strongly-typed `serde` schemas shared across API routes, storage, VPN state, Goal Composer, and config compilers |
 | `src/latency.rs` | 48-worker TCP/UDP/QUIC/HTTP `204` latency matrix, 2-stage Clean-IP scanner, White-SNI/White-Port scanner, ISP Censorship Forensics + offline HTML report, hedged DoH resolver |
 | `src/validator.rs` | `O(N)` Clash/sing-box/Xray v26 configuration validator (0–100 score, including Hysteria2 v2 checks), cycle/shadowing checks |

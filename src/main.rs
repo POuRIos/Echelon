@@ -116,12 +116,21 @@ fn main() {
                 .runtime_port
                 .store(actual_addr.port(), std::sync::atomic::Ordering::Relaxed);
             println!("Echelon headless listening on http://{actual_addr}");
+            let shutdown_state = state.clone();
             axum::serve(
                 listener,
                 build_router(state).into_make_service_with_connect_info::<SocketAddr>(),
             )
+            .with_graceful_shutdown(async move {
+                let _ = tokio::signal::ctrl_c().await;
+            })
             .await
             .expect("serve");
+            shutdown_state.vpn.disconnect_sync();
+            shutdown_state.psiphon.stop_sync();
+            shutdown_state.flush_dirty_identities();
+            shutdown_state.storage.remove_runtime_port();
+            shutdown_state.storage.remove_runtime_token();
         });
         return;
     }
@@ -142,6 +151,25 @@ fn main() {
     state.set_quit_callback(Arc::new(move || {
         let _ = proxy_quit.send_event(UserEvent::QuitApp);
     }));
+    // Best-effort cleanup on unexpected panics and console/shutdown signals
+    {
+        let panic_state = state.clone();
+        let prev_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            panic_state.vpn.disconnect_sync();
+            panic_state.psiphon.stop_sync();
+            panic_state.storage.remove_runtime_port();
+            panic_state.storage.remove_runtime_token();
+            prev_hook(info);
+        }));
+        let ctrl_state = state.clone();
+        masque_lantern_studio::win_native::install_console_ctrl_handler(move || {
+            ctrl_state.vpn.disconnect_sync();
+            ctrl_state.psiphon.stop_sync();
+            ctrl_state.storage.remove_runtime_port();
+            ctrl_state.storage.remove_runtime_token();
+        });
+    }
     state
         .runtime_port
         .store(port, std::sync::atomic::Ordering::Relaxed);
@@ -173,22 +201,33 @@ fn main() {
             };
             server_state.storage.save_runtime_port(bound_port);
             server_state.storage.save_runtime_token(&server_state.focus_token);
+            let (bg_stop_tx, bg_stop_rx) = tokio::sync::watch::channel(false);
             let bg_state = server_state.clone();
+            let mut bg_rx1 = bg_stop_rx.clone();
             tokio::spawn(async move {
                 loop {
                     let mins = lock_unpoison(&bg_state.settings).auto_refresh_mins;
                     let sleep_secs = if mins == 0 { 60 } else { mins.max(1) * 60 };
-                    tokio::time::sleep(std::time::Duration::from_secs(sleep_secs)).await;
-                    if lock_unpoison(&bg_state.settings).auto_refresh_mins > 0 {
-                        let _ = bg_state.lantern_client.fetch(None, None, true).await;
+                    tokio::select! {
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(sleep_secs)) => {
+                            if lock_unpoison(&bg_state.settings).auto_refresh_mins > 0 {
+                                let _ = bg_state.lantern_client.fetch(None, None, true).await;
+                            }
+                        }
+                        _ = bg_rx1.changed() => break,
                     }
                 }
             });
             let flush_state = server_state.clone();
+            let mut bg_rx2 = bg_stop_rx;
             tokio::spawn(async move {
                 loop {
-                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-                    flush_state.flush_dirty_identities();
+                    tokio::select! {
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {
+                            flush_state.flush_dirty_identities();
+                        }
+                        _ = bg_rx2.changed() => break,
+                    }
                 }
             });
             let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
@@ -199,6 +238,7 @@ fn main() {
             )
             .with_graceful_shutdown(async move {
                 let _ = shutdown_rx.await;
+                let _ = bg_stop_tx.send(true);
             })
             .await;
         });
@@ -243,8 +283,56 @@ fn main() {
         apply_windows_dwm(window.hwnd() as isize, dark);
     }
 
+    let allowed_origin_prefix = format!("http://127.0.0.1:{actual_port}");
+    let allowed_origin_localhost = format!("http://localhost:{actual_port}");
+    let nav_prefix = allowed_origin_prefix.clone();
+    let nav_localhost = allowed_origin_localhost.clone();
+    let win_prefix = allowed_origin_prefix;
+    let win_localhost = allowed_origin_localhost;
     let _webview = WebViewBuilder::new()
         .with_url(&url)
+        .with_navigation_handler(move |target| {
+            let trimmed = target.trim();
+            if trimmed == "about:blank"
+                || trimmed.starts_with(&format!("{nav_prefix}/"))
+                || trimmed == nav_prefix
+                || trimmed.starts_with(&format!("{nav_localhost}/"))
+                || trimmed == nav_localhost
+            {
+                return true;
+            }
+            if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+                // Open external links in the OS browser without passing any local session token
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    let _ = std::process::Command::new("cmd")
+                        .args(["/C", "start", "", trimmed])
+                        .creation_flags(0x0800_0000)
+                        .spawn();
+                }
+            }
+            false
+        })
+        .with_new_window_req_handler(move |target| {
+            let trimmed = target.trim();
+            let is_local = trimmed.starts_with(&format!("{win_prefix}/"))
+                || trimmed == win_prefix
+                || trimmed.starts_with(&format!("{win_localhost}/"))
+                || trimmed == win_localhost;
+            if !is_local && (trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    let _ = std::process::Command::new("cmd")
+                        .args(["/C", "start", "", trimmed])
+                        .creation_flags(0x0800_0000)
+                        .spawn();
+                }
+                return false;
+            }
+            is_local
+        })
         .build(&window)
         .expect("build webview2");
 
@@ -392,6 +480,7 @@ fn perform_clean_shutdown(
     save_window_geometry(window, state);
     state.flush_dirty_identities();
     state.storage.remove_runtime_port();
+    state.storage.remove_runtime_token();
     window.set_visible(false);
     tray_slot.take();
     if let Some(tx) = shutdown_tx.take() {

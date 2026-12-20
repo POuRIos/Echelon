@@ -1,6 +1,7 @@
 use crate::models::WindowGeometry;
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
+#[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
 
 #[cfg(windows)]
@@ -39,18 +40,24 @@ extern "system" {
         cb_job_object_information_length: u32,
     ) -> i32;
     fn AssignProcessToJobObject(h_job: HANDLE, h_process: HANDLE) -> i32;
+    fn TerminateJobObject(h_job: HANDLE, u_exit_code: u32) -> i32;
     fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> HANDLE;
+    fn TerminateProcess(h_process: HANDLE, u_exit_code: u32) -> i32;
     fn QueryFullProcessImageNameW(
         h_process: HANDLE,
         dw_flags: u32,
         lp_exe_name: *mut u16,
         lpdw_size: *mut u32,
     ) -> i32;
+    fn SetConsoleCtrlHandler(
+        handler_routine: Option<unsafe extern "system" fn(u32) -> i32>,
+        add: i32,
+    ) -> i32;
 }
 
 /// Win32 Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
-/// Guarantees supervised `mihomo.exe` / `xray.exe` child processes are terminated by the OS
-/// kernel immediately if Echelon crashes or exits abruptly.
+/// Guarantees supervised `mihomo.exe` / `xray.exe` / `psiphon` child processes (and indirect
+/// descendants) are terminated by the OS kernel immediately if Echelon crashes or exits abruptly.
 pub struct ChildJobObject {
     #[cfg(windows)]
     handle: HANDLE,
@@ -62,7 +69,7 @@ unsafe impl Send for ChildJobObject {}
 unsafe impl Sync for ChildJobObject {}
 
 impl ChildJobObject {
-    pub fn new_kill_on_close() -> Option<Self> {
+    pub fn new_kill_on_close() -> Result<Self, String> {
         #[cfg(windows)]
         unsafe {
             #[repr(C)]
@@ -103,7 +110,10 @@ impl ChildJobObject {
 
             let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
             if handle.is_null() {
-                return None;
+                return Err(format!(
+                    "CreateJobObjectW failed: {}",
+                    std::io::Error::last_os_error()
+                ));
             }
             let mut info = JobObjectExtendedLimitInformation::default();
             info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -114,31 +124,59 @@ impl ChildJobObject {
                 std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
             );
             if ok == 0 {
+                let err = std::io::Error::last_os_error();
                 CloseHandle(handle);
-                return None;
+                return Err(format!("SetInformationJobObject failed: {err}"));
             }
-            Some(Self { handle })
+            Ok(Self { handle })
         }
         #[cfg(not(windows))]
         {
-            None
+            Err("Win32 Job Objects are not available on this platform".into())
         }
     }
 
-    pub fn assign_child(&self, child: &std::process::Child) -> bool {
+    pub fn assign_child(&self, child: &std::process::Child) -> Result<(), String> {
         #[cfg(windows)]
         unsafe {
             use std::os::windows::io::AsRawHandle;
             if self.handle.is_null() {
-                return false;
+                return Err("Job Object handle is null".into());
             }
             let proc_handle = child.as_raw_handle() as HANDLE;
-            AssignProcessToJobObject(self.handle, proc_handle) != 0
+            if AssignProcessToJobObject(self.handle, proc_handle) == 0 {
+                return Err(format!(
+                    "AssignProcessToJobObject failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            Ok(())
         }
         #[cfg(not(windows))]
         {
             let _ = child;
-            false
+            Err("Win32 Job Objects are not available on this platform".into())
+        }
+    }
+
+    pub fn terminate(&self, exit_code: u32) -> Result<(), String> {
+        #[cfg(windows)]
+        unsafe {
+            if self.handle.is_null() {
+                return Err("Job Object handle is null".into());
+            }
+            if TerminateJobObject(self.handle, exit_code) == 0 {
+                return Err(format!(
+                    "TerminateJobObject failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = exit_code;
+            Err("Win32 Job Objects are not available on this platform".into())
         }
     }
 }
@@ -155,8 +193,67 @@ impl Drop for ChildJobObject {
     }
 }
 
-/// Verifies that a live OS PID still belongs to the expected VPN engine (`mihomo` or `xray`)
-/// before sending a termination signal, preventing accidental termination of recycled PIDs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProcessTerminationOutcome {
+    NotChecked,
+    NotRunningOrInaccessible,
+    SkippedIdentityMismatch,
+    Terminated,
+    TerminateFailed,
+}
+
+impl Default for ProcessTerminationOutcome {
+    fn default() -> Self {
+        Self::NotChecked
+    }
+}
+
+/// Strictly compares an executable path against the expected engine identity and/or full path.
+/// Never uses substring matching (`contains`), preventing accidental termination of unrelated
+/// binaries such as `my-xray-viewer.exe`.
+pub fn image_path_matches_expected(
+    image_path: &str,
+    expected_engine: &str,
+    expected_exe_path: &str,
+) -> bool {
+    let norm_img = image_path.trim().replace('/', "\\").to_ascii_lowercase();
+    if norm_img.is_empty() {
+        return false;
+    }
+    let norm_exp_path = expected_exe_path.trim().replace('/', "\\").to_ascii_lowercase();
+    if !norm_exp_path.is_empty() {
+        return norm_img == norm_exp_path;
+    }
+    let base = std::path::Path::new(&norm_img)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let exp = expected_engine.trim().to_ascii_lowercase();
+    match exp.as_str() {
+        "mihomo" => matches!(base, "mihomo.exe" | "mihomo" | "clash-meta.exe" | "clash-meta"),
+        "xray" => matches!(base, "xray.exe" | "xray"),
+        "sing-box" | "singbox" => matches!(base, "sing-box.exe" | "sing-box"),
+        "psiphon" => matches!(
+            base,
+            "psiphon3.exe" | "psiphon-tunnel-core.exe" | "warp-plus.exe"
+        ),
+        "" => matches!(
+            base,
+            "mihomo.exe"
+                | "mihomo"
+                | "clash-meta.exe"
+                | "clash-meta"
+                | "xray.exe"
+                | "xray"
+                | "sing-box.exe"
+                | "sing-box"
+        ),
+        other => base == other || base == format!("{other}.exe"),
+    }
+}
+
+/// Verifies that a live OS PID still belongs to the expected VPN engine using exact image matching.
 pub fn process_image_matches_engine(pid: u32, expected_engine: &str) -> bool {
     if pid == 0 {
         return false;
@@ -176,17 +273,7 @@ pub fn process_image_matches_engine(pid: u32, expected_engine: &str) -> bool {
             return false;
         }
         let path_str = String::from_utf16_lossy(&buf[..len as usize]);
-        let base = std::path::Path::new(&path_str)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let exp = expected_engine.trim().to_ascii_lowercase();
-        if exp.is_empty() {
-            base.contains("mihomo") || base.contains("xray") || base.contains("sing-box")
-        } else {
-            base.contains(&exp)
-        }
+        image_path_matches_expected(&path_str, expected_engine, "")
     }
     #[cfg(not(windows))]
     {
@@ -195,6 +282,105 @@ pub fn process_image_matches_engine(pid: u32, expected_engine: &str) -> bool {
     }
 }
 
+/// Race-free PID verification and termination using a SINGLE Win32 process handle.
+/// Avoids the TOCTOU PID-reuse window between querying the image name and calling `taskkill`.
+pub fn verify_and_terminate_engine_process(
+    pid: u32,
+    expected_engine: &str,
+    expected_exe_path: &str,
+) -> (ProcessTerminationOutcome, Option<String>) {
+    if pid == 0 {
+        return (ProcessTerminationOutcome::NotChecked, None);
+    }
+    #[cfg(windows)]
+    unsafe {
+        const PROCESS_TERMINATE: u32 = 0x0001;
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        let h = OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE,
+            0,
+            pid,
+        );
+        if h.is_null() {
+            let err = std::io::Error::last_os_error();
+            return (
+                ProcessTerminationOutcome::NotRunningOrInaccessible,
+                Some(format!("OpenProcess({pid}) failed: {err}")),
+            );
+        }
+        let mut buf = vec![0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len);
+        if ok == 0 || len == 0 {
+            let err = std::io::Error::last_os_error();
+            CloseHandle(h);
+            return (
+                ProcessTerminationOutcome::NotRunningOrInaccessible,
+                Some(format!("QueryFullProcessImageNameW({pid}) failed: {err}")),
+            );
+        }
+        let path_str = String::from_utf16_lossy(&buf[..len as usize]);
+        if !image_path_matches_expected(&path_str, expected_engine, expected_exe_path) {
+            CloseHandle(h);
+            return (ProcessTerminationOutcome::SkippedIdentityMismatch, None);
+        }
+        let term_ok = TerminateProcess(h, 1);
+        if term_ok == 0 {
+            let err = std::io::Error::last_os_error();
+            CloseHandle(h);
+            return (
+                ProcessTerminationOutcome::TerminateFailed,
+                Some(format!("TerminateProcess({pid}) failed: {err}")),
+            );
+        }
+        let _ = WaitForSingleObject(h, 3000);
+        CloseHandle(h);
+        (ProcessTerminationOutcome::Terminated, None)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (pid, expected_engine, expected_exe_path);
+        (ProcessTerminationOutcome::NotRunningOrInaccessible, None)
+    }
+}
+
+/// Registers a Windows console control handler (CTRL_C, CTRL_BREAK, CTRL_CLOSE, CTRL_SHUTDOWN)
+/// that invokes `on_ctrl` once before exiting.
+#[cfg(windows)]
+static CONSOLE_CTRL_CB: std::sync::OnceLock<std::sync::Mutex<Option<Box<dyn Fn() + Send + Sync>>>> =
+    std::sync::OnceLock::new();
+
+#[cfg(windows)]
+unsafe extern "system" fn console_ctrl_trampoline(_ctrl_type: u32) -> i32 {
+    if let Some(m) = CONSOLE_CTRL_CB.get() {
+        if let Ok(mut guard) = m.lock() {
+            if let Some(cb) = guard.take() {
+                cb();
+            }
+        }
+    }
+    0 // allow default termination after cleanup
+}
+
+pub fn install_console_ctrl_handler(cb: impl Fn() + Send + Sync + 'static) {
+    #[cfg(windows)]
+    {
+        let slot = CONSOLE_CTRL_CB.get_or_init(|| std::sync::Mutex::new(None));
+        if let Ok(mut guard) = slot.lock() {
+            *guard = Some(Box::new(cb));
+        }
+        unsafe {
+            let _ = SetConsoleCtrlHandler(Some(console_ctrl_trampoline), 1);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cb;
+    }
+}
+
+#[cfg(windows)]
 fn to_wide(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
 }
@@ -546,6 +732,7 @@ pub fn invalidate_physical_egress_cache() {
             *w = None;
         }
     }
+    crate::latency::clear_dns_cache();
 }
 
 pub fn detect_physical_egress() -> PhysicalEgressInfo {
@@ -923,10 +1110,18 @@ pub struct SystemProxySnapshot {
     pub proxy_override: String,
 }
 
+fn default_guard_schema() -> u32 {
+    2
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProxyGuardRecord {
+    #[serde(default = "default_guard_schema")]
+    pub schema_version: u32,
     pub pid: u32,
     pub snapshot: SystemProxySnapshot,
+    #[serde(default)]
+    pub applied_proxy_server: Option<String>,
     #[serde(default)]
     pub engine_name: String,
     #[serde(default)]
@@ -942,16 +1137,148 @@ pub struct ProxyGuardRecord {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NetworkRecoveryReport {
     pub proxy_guard_found: bool,
+    #[serde(default)]
+    pub proxy_guard_corrupted: bool,
     pub pid_checked: Option<u32>,
     pub pid_terminated: bool,
     pub pid_skipped_mismatch: bool,
+    #[serde(default)]
+    pub pid_termination_outcome: ProcessTerminationOutcome,
     pub proxy_restored: bool,
+    #[serde(default)]
+    pub proxy_restore_skipped_user_modified: bool,
     pub stale_configs_removed: usize,
     pub egress_cache_invalidated: bool,
+    #[serde(default)]
+    pub degraded: bool,
+    #[serde(default)]
+    pub errors: Vec<String>,
 }
 
 fn proxy_guard_path(data_dir: &std::path::Path) -> std::path::PathBuf {
     data_dir.join("vpn_runtime").join("proxy_guard.json")
+}
+
+/// Restricts a file or directory DACL on Windows to the current user SID and SYSTEM only.
+pub fn restrict_path_to_current_user(path: &std::path::Path) -> Result<(), String> {
+    #[cfg(windows)]
+    unsafe {
+        #[link(name = "advapi32")]
+        extern "system" {
+            fn ConvertSidToStringSidW(
+                sid: *const core::ffi::c_void,
+                string_sid: *mut *mut u16,
+            ) -> i32;
+            fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                string_sd: *const u16,
+                string_sd_revision: u32,
+                security_descriptor: *mut *mut core::ffi::c_void,
+                security_descriptor_size: *mut u32,
+            ) -> i32;
+            fn GetSecurityDescriptorDacl(
+                sd: *const core::ffi::c_void,
+                dacl_present: *mut i32,
+                dacl: *mut *mut core::ffi::c_void,
+                dacl_defaulted: *mut i32,
+            ) -> i32;
+            fn SetNamedSecurityInfoW(
+                object_name: *mut u16,
+                object_type: u32,
+                security_info: u32,
+                owner: *mut core::ffi::c_void,
+                group: *mut core::ffi::c_void,
+                dacl: *mut core::ffi::c_void,
+                sacl: *mut core::ffi::c_void,
+            ) -> u32;
+        }
+        const TOKEN_QUERY: u32 = 0x0008;
+        const TOKEN_USER_CLASS: u32 = 1;
+        const SDDL_REVISION_1: u32 = 1;
+        const SE_FILE_OBJECT: u32 = 1;
+        const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+        const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+
+        let mut token: isize = 0;
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return Err("OpenProcessToken failed".into());
+        }
+        let mut needed: u32 = 0;
+        let _ = GetTokenInformation(token, TOKEN_USER_CLASS, std::ptr::null_mut(), 0, &mut needed);
+        if needed == 0 {
+            CloseHandle(token as HANDLE);
+            return Err("GetTokenInformation size query failed".into());
+        }
+        let mut buf = vec![0u8; needed as usize];
+        let ok = GetTokenInformation(
+            token,
+            TOKEN_USER_CLASS,
+            buf.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        );
+        CloseHandle(token as HANDLE);
+        if ok == 0 {
+            return Err("GetTokenInformation(TokenUser) failed".into());
+        }
+        // TOKEN_USER starts with SID_AND_ATTRIBUTES { PSID Sid; DWORD Attributes; }
+        let psid = *(buf.as_ptr() as *const *const core::ffi::c_void);
+        if psid.is_null() {
+            return Err("Current user SID pointer is null".into());
+        }
+        let mut sid_str_ptr: *mut u16 = std::ptr::null_mut();
+        if ConvertSidToStringSidW(psid, &mut sid_str_ptr) == 0 || sid_str_ptr.is_null() {
+            return Err("ConvertSidToStringSidW failed".into());
+        }
+        let mut sid_len = 0usize;
+        while *sid_str_ptr.add(sid_len) != 0 {
+            sid_len += 1;
+        }
+        let user_sid = String::from_utf16_lossy(std::slice::from_raw_parts(sid_str_ptr, sid_len));
+        LocalFree(sid_str_ptr.cast());
+
+        let sddl = format!("D:P(A;OICI;FA;;;{user_sid})(A;OICI;FA;;;SY)");
+        let w_sddl = to_wide(&sddl);
+        let mut sd_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            w_sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd_ptr,
+            std::ptr::null_mut(),
+        ) == 0
+            || sd_ptr.is_null()
+        {
+            return Err("ConvertStringSecurityDescriptorToSecurityDescriptorW failed".into());
+        }
+        let mut dacl_present: i32 = 0;
+        let mut dacl_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+        let mut dacl_defaulted: i32 = 0;
+        let dacl_ok =
+            GetSecurityDescriptorDacl(sd_ptr, &mut dacl_present, &mut dacl_ptr, &mut dacl_defaulted);
+        if dacl_ok == 0 || dacl_present == 0 || dacl_ptr.is_null() {
+            LocalFree(sd_ptr);
+            return Err("GetSecurityDescriptorDacl failed".into());
+        }
+        let mut w_path = to_wide(&path.to_string_lossy());
+        let rc = SetNamedSecurityInfoW(
+            w_path.as_mut_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            dacl_ptr,
+            std::ptr::null_mut(),
+        );
+        LocalFree(sd_ptr);
+        if rc != 0 {
+            return Err(format!("SetNamedSecurityInfoW failed (code {rc})"));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Ok(())
+    }
 }
 
 pub fn save_proxy_guard(
@@ -971,17 +1298,48 @@ pub fn save_proxy_guard_detailed(
     mode: &str,
     listen_port: u16,
 ) -> Result<(), String> {
+    let applied_proxy_server = if mode == "system_proxy" && listen_port > 0 {
+        Some(format!("127.0.0.1:{listen_port}"))
+    } else {
+        None
+    };
+    save_proxy_guard_with_applied(
+        data_dir,
+        snapshot,
+        applied_proxy_server,
+        pid,
+        engine_name,
+        exe_path,
+        mode,
+        listen_port,
+    )
+}
+
+pub fn save_proxy_guard_with_applied(
+    data_dir: &std::path::Path,
+    snapshot: &SystemProxySnapshot,
+    applied_proxy_server: Option<String>,
+    pid: u32,
+    engine_name: &str,
+    exe_path: &str,
+    mode: &str,
+    listen_port: u16,
+) -> Result<(), String> {
     let path = proxy_guard_path(data_dir);
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create vpn_runtime dir: {e}"))?;
+        let _ = restrict_path_to_current_user(parent);
     }
     let created_at_unix = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let rec = ProxyGuardRecord {
+        schema_version: 2,
         pid,
         snapshot: snapshot.clone(),
+        applied_proxy_server,
         engine_name: engine_name.to_string(),
         exe_path: exe_path.to_string(),
         mode: mode.to_string(),
@@ -990,48 +1348,111 @@ pub fn save_proxy_guard_detailed(
     };
     let bytes = serde_json::to_vec_pretty(&rec).map_err(|e| e.to_string())?;
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
-    atomic_replace_file(&tmp, &path)
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+        f.write_all(&bytes).map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())?;
+    }
+    let _ = restrict_path_to_current_user(&tmp);
+    atomic_replace_file(&tmp, &path)?;
+    let _ = restrict_path_to_current_user(&path);
+    Ok(())
 }
 
 pub fn clear_proxy_guard(data_dir: &std::path::Path) {
     let _ = std::fs::remove_file(proxy_guard_path(data_dir));
 }
 
+pub fn should_restore_proxy_guard(
+    rec: &ProxyGuardRecord,
+    current: &SystemProxySnapshot,
+) -> bool {
+    if let Some(ref applied) = rec.applied_proxy_server {
+        let applied_norm = applied.trim().to_ascii_lowercase();
+        let cur_norm = current.proxy_server.trim().to_ascii_lowercase();
+        if !applied_norm.is_empty() && current.proxy_enable == 1 {
+            return cur_norm == applied_norm;
+        }
+        // User already disabled proxy or cleared server
+        return false;
+    }
+    // Legacy v1 guard record: restore only if proxy is still pointing at loopback listen_port
+    if rec.listen_port > 0 && current.proxy_enable == 1 {
+        let expected = format!("127.0.0.1:{}", rec.listen_port);
+        return current.proxy_server.trim().eq_ignore_ascii_case(&expected);
+    }
+    rec.mode.is_empty() || rec.mode == "system_proxy" || rec.snapshot.proxy_enable != 0
+}
+
 pub fn recover_network_state(data_dir: &std::path::Path) -> NetworkRecoveryReport {
     let mut report = NetworkRecoveryReport::default();
     let path = proxy_guard_path(data_dir);
+    let mut keep_guard_file = false;
     if path.is_file() {
         report.proxy_guard_found = true;
-        if let Ok(raw) = std::fs::read_to_string(&path) {
-            if let Ok(rec) = serde_json::from_str::<ProxyGuardRecord>(&raw) {
-                if rec.pid > 0 {
-                    report.pid_checked = Some(rec.pid);
-                    if process_image_matches_engine(rec.pid, &rec.engine_name) {
-                        #[cfg(windows)]
-                        {
-                            use std::os::windows::process::CommandExt;
-                            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                            let out = std::process::Command::new("taskkill")
-                                .args(["/F", "/PID", &rec.pid.to_string()])
-                                .creation_flags(CREATE_NO_WINDOW)
-                                .output();
-                            if out.map(|o| o.status.success()).unwrap_or(false) {
-                                report.pid_terminated = true;
-                            }
+        match std::fs::read_to_string(&path) {
+            Ok(raw) => match serde_json::from_str::<ProxyGuardRecord>(&raw) {
+                Ok(rec) => {
+                    if rec.pid > 0 {
+                        report.pid_checked = Some(rec.pid);
+                        let (outcome, err) = verify_and_terminate_engine_process(
+                            rec.pid,
+                            &rec.engine_name,
+                            &rec.exe_path,
+                        );
+                        report.pid_terminated = outcome == ProcessTerminationOutcome::Terminated;
+                        report.pid_skipped_mismatch =
+                            outcome == ProcessTerminationOutcome::SkippedIdentityMismatch;
+                        if outcome == ProcessTerminationOutcome::TerminateFailed {
+                            report.degraded = true;
                         }
-                    } else {
-                        report.pid_skipped_mismatch = true;
+                        report.pid_termination_outcome = outcome;
+                        if let Some(e) = err {
+                            report.errors.push(e);
+                        }
+                    }
+                    if rec.mode.is_empty()
+                        || rec.mode == "system_proxy"
+                        || rec.applied_proxy_server.is_some()
+                    {
+                        let current = read_windows_system_proxy_snapshot();
+                        if should_restore_proxy_guard(&rec, &current) {
+                            match restore_windows_system_proxy(&rec.snapshot) {
+                                Ok(()) => {
+                                    report.proxy_restored = true;
+                                }
+                                Err(e) => {
+                                    report.degraded = true;
+                                    report.errors.push(format!("Proxy restore failed: {e}"));
+                                    keep_guard_file = true;
+                                }
+                            }
+                        } else if current.proxy_enable == 1
+                            && current.proxy_server != rec.snapshot.proxy_server
+                        {
+                            report.proxy_restore_skipped_user_modified = true;
+                        }
                     }
                 }
-                if rec.mode.is_empty() || rec.mode == "system_proxy" || rec.snapshot.proxy_enable != 0 {
-                    if restore_windows_system_proxy(&rec.snapshot).is_ok() {
-                        report.proxy_restored = true;
-                    }
+                Err(e) => {
+                    report.proxy_guard_corrupted = true;
+                    report.degraded = true;
+                    report.errors.push(format!("Corrupt proxy_guard.json: {e}"));
+                    let corrupt_dst = path.with_extension("json.corrupt");
+                    let _ = std::fs::rename(&path, &corrupt_dst);
+                    keep_guard_file = true;
                 }
+            },
+            Err(e) => {
+                report.degraded = true;
+                report.errors.push(format!("Failed reading proxy_guard.json: {e}"));
+                keep_guard_file = true;
             }
         }
-        let _ = std::fs::remove_file(&path);
+        if !keep_guard_file {
+            let _ = std::fs::remove_file(&path);
+        }
     }
 
     let rt_dir = data_dir.join("vpn_runtime");
@@ -1359,9 +1780,18 @@ pub fn restore_windows_system_proxy(snapshot: &SystemProxySnapshot) -> Result<()
 
 pub fn find_wintun_dll() -> Option<std::path::PathBuf> {
     let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(env_dir) = std::env::var("ECHELON_CORE_DIR") {
+        let trimmed = env_dir.trim();
+        if !trimmed.is_empty() {
+            let p = std::path::PathBuf::from(trimmed);
+            candidates.push(p.join("wintun.dll"));
+            candidates.push(p.join("bin").join("wintun.dll"));
+        }
+    }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             candidates.push(dir.join("wintun.dll"));
+            candidates.push(dir.join("bin").join("wintun.dll"));
             candidates.push(dir.join("core").join("wintun.dll"));
             candidates.push(dir.join("data").join("wintun.dll"));
         }
@@ -1370,8 +1800,10 @@ pub fn find_wintun_dll() -> Option<std::path::PathBuf> {
         candidates.push(cwd.join("wintun.dll"));
         candidates.push(cwd.join("data").join("wintun.dll"));
     }
-    candidates.push(std::path::PathBuf::from(r"D:\Program Files\V2RayN\bin\Xray\wintun.dll"));
-    candidates.push(std::path::PathBuf::from(r"D:\Program Files\V2RayN\bin\mihomo\wintun.dll"));
-    candidates.push(std::path::PathBuf::from(r"D:\Program Files\V2RayN\bin\sing_box\wintun.dll"));
+    if let Ok(path_var) = std::env::var("PATH") {
+        for p in std::env::split_paths(&path_var) {
+            candidates.push(p.join("wintun.dll"));
+        }
+    }
     candidates.into_iter().find(|p| p.is_file())
 }

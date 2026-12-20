@@ -21,13 +21,14 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Run full test suite
+      - name: Run full test suite (locked)
         run: cargo test --locked --no-fail-fast
 
-      - name: Build release binary
+      - name: Build release binary (locked)
         run: cargo build --release --locked --bin Echelon
 
-      - name: Optional Authenticode signing
+      - name: Optional Authenticode signing & verification
+        id: sign
         env:
           WINDOWS_CERT_PFX: ${{ secrets.WINDOWS_CERT_PFX }}
           WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
@@ -35,33 +36,71 @@ jobs:
         run: |
           if ([string]::IsNullOrEmpty($env:WINDOWS_CERT_PFX)) {
             Write-Host "No WINDOWS_CERT_PFX configured; skipping Authenticode signing."
+            "signed=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
             exit 0
           }
           $pfxPath = Join-Path $env:RUNNER_TEMP "codesign.pfx"
-          [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX))
-          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter "signtool.exe" |
-            Where-Object { $_.FullName -like "*x64*" } | Select-Object -First 1 -ExpandProperty FullName
-          & $signtool sign /f $pfxPath /p $env:WINDOWS_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 "target\release\Echelon.exe"
-          Remove-Item -Force $pfxPath
+          try {
+            [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX))
+            $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter "signtool.exe" |
+              Where-Object { $_.FullName -like "*x64*" } | Select-Object -First 1 -ExpandProperty FullName
+            if (-not $signtool) { throw "signtool.exe not found" }
+            & $signtool sign /f $pfxPath /p $env:WINDOWS_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 "target\release\Echelon.exe"
+            if ($LASTEXITCODE -ne 0) { throw "signtool sign failed with exit code $LASTEXITCODE" }
+            & $signtool verify /pa /v "target\release\Echelon.exe"
+            if ($LASTEXITCODE -ne 0) { throw "signtool verify failed with exit code $LASTEXITCODE" }
+            "signed=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          } finally {
+            if (Test-Path $pfxPath) { Remove-Item -Force $pfxPath }
+          }
 
-      - name: Package release archive & provenance
+      - name: Bundle runtime DLLs, archive & provenance
         shell: pwsh
+        env:
+          SIGNED: ${{ steps.sign.outputs.signed }}
         run: |
+          $ErrorActionPreference = "Stop"
           $tag = "${{ github.ref_name }}"
           $stage = Join-Path $env:RUNNER_TEMP "echelon_stage"
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "target\release\Echelon.exe" $stage
+
+          $wv2 = Get-ChildItem "target\release\build\webview2-com-sys-*" -Recurse -Filter "WebView2Loader.dll" |
+            Where-Object { $_.FullName -like "*x64*" } | Select-Object -First 1
+          if ($wv2) {
+            Copy-Item $wv2.FullName $stage
+          } else {
+            throw "WebView2Loader.dll (x64) not found in target\release\build\webview2-com-sys-*"
+          }
+
+          $wintunZip = Join-Path $env:RUNNER_TEMP "wintun-0.14.1.zip"
+          $wintunExtract = Join-Path $env:RUNNER_TEMP "wintun_extract"
+          Invoke-WebRequest -Uri "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile $wintunZip -UseBasicParsing
+          $expectedWintunSha = "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51"
+          $actualWintunSha = (Get-FileHash $wintunZip -Algorithm SHA256).Hash.ToLower()
+          if ($actualWintunSha -ne $expectedWintunSha) {
+            throw "wintun-0.14.1.zip SHA-256 mismatch: expected $expectedWintunSha, got $actualWintunSha"
+          }
+          Expand-Archive -Path $wintunZip -DestinationPath $wintunExtract -Force
+          Copy-Item (Join-Path $wintunExtract "wintun\bin\amd64\wintun.dll") $stage
+
           foreach ($doc in @("README.md","SECURITY.md","BENCHMARKS.md","CHANGELOG.md","LICENSE")) {
             if (Test-Path $doc) { Copy-Item $doc $stage }
           }
           $zip = "Echelon-$tag-win64.zip"
+          if (Test-Path $zip) { Remove-Item -Force $zip }
           Compress-Archive -Path "$stage\*" -DestinationPath $zip -CompressionLevel Optimal
           $zipHash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
           $exeHash = (Get-FileHash "target\release\Echelon.exe" -Algorithm SHA256).Hash.ToLower()
+          $wv2Hash = (Get-FileHash (Join-Path $stage "WebView2Loader.dll") -Algorithm SHA256).Hash.ToLower()
+          $wtHash = (Get-FileHash (Join-Path $stage "wintun.dll") -Algorithm SHA256).Hash.ToLower()
           $lockHash = (Get-FileHash "Cargo.lock" -Algorithm SHA256).Hash.ToLower()
           @(
             "$zipHash  $zip",
-            "$exeHash  Echelon.exe"
+            "$exeHash  Echelon.exe",
+            "$wv2Hash  WebView2Loader.dll",
+            "$wtHash  wintun.dll"
           ) | Set-Content -Path "SHA256SUMS.txt" -Encoding ascii
           $prov = [ordered]@{
             product = "Echelon"
@@ -70,15 +109,16 @@ jobs:
             cargo_lock_sha256 = $lockHash
             rustc_version = (rustc --version)
             cargo_version = (cargo --version)
-            authenticode_signed = ($env:HAS_CERT -eq "true")
+            target = "x86_64-pc-windows-msvc"
+            authenticode_signed = ($env:SIGNED -eq "true")
             artifacts = @(
               @{ name = $zip; sha256 = $zipHash; size = (Get-Item $zip).Length },
-              @{ name = "Echelon.exe"; sha256 = $exeHash; size = (Get-Item "target\release\Echelon.exe").Length }
+              @{ name = "Echelon.exe"; sha256 = $exeHash; size = (Get-Item "target\release\Echelon.exe").Length },
+              @{ name = "WebView2Loader.dll"; sha256 = $wv2Hash; size = (Get-Item (Join-Path $stage "WebView2Loader.dll")).Length },
+              @{ name = "wintun.dll"; sha256 = $wtHash; size = (Get-Item (Join-Path $stage "wintun.dll")).Length }
             )
           }
           $prov | ConvertTo-Json -Depth 5 | Set-Content -Path "PROVENANCE.json" -Encoding utf8
-        env:
-          HAS_CERT: ${{ secrets.WINDOWS_CERT_PFX != '' }}
 
       - name: Generate build provenance attestation
         uses: actions/attest-build-provenance@v2
@@ -88,7 +128,7 @@ jobs:
             SHA256SUMS.txt
             PROVENANCE.json
 
-      - name: Publish GitHub Release
+      - name: Publish or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         shell: pwsh
@@ -96,7 +136,17 @@ jobs:
           $tag = "${{ github.ref_name }}"
           gh release view $tag 2>$null | Out-Null
           if ($LASTEXITCODE -eq 0) {
-            Write-Host "Release $tag already exists; skipping duplicate creation."
+            gh release upload $tag "Echelon-$tag-win64.zip" "SHA256SUMS.txt" "PROVENANCE.json" --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload failed" }
+            if (Test-Path "RELEASE_NOTES_$tag.md") {
+              gh release edit $tag --notes-file "RELEASE_NOTES_$tag.md"
+              if ($LASTEXITCODE -ne 0) { throw "gh release edit failed" }
+            }
           } else {
-            gh release create $tag "Echelon-$tag-win64.zip" "SHA256SUMS.txt" "PROVENANCE.json" --title "Echelon $tag" --generate-notes
+            if (Test-Path "RELEASE_NOTES_$tag.md") {
+              gh release create $tag "Echelon-$tag-win64.zip" "SHA256SUMS.txt" "PROVENANCE.json" --title "Echelon $tag" --notes-file "RELEASE_NOTES_$tag.md"
+            } else {
+              gh release create $tag "Echelon-$tag-win64.zip" "SHA256SUMS.txt" "PROVENANCE.json" --title "Echelon $tag" --generate-notes
+            }
+            if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
           }

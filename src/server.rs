@@ -42,7 +42,7 @@ use crate::security::{
     RuntimeMetrics,
 };
 use crate::storage::AppStorage;
-use crate::sync_util::{ct_eq, fnv1a_128_hex, lock_unpoison};
+use crate::sync_util::{ct_eq, fnv1a_128_hex, lock_unpoison, read_unpoison, write_unpoison};
 use crate::validator::validate_output;
 use crate::vpn::{build_vpn_clash_config, VpnConnectRequest, VpnManager};
 use crate::win_native::{
@@ -165,7 +165,7 @@ pub struct AppState {
     pub last_forensics: Mutex<Option<crate::models::IspForensicsReport>>,
     pub compiled_cache: RwLock<CompiledCacheMap>,
     pub runtime_port: AtomicU16,
-    pub session_csrf_token: String,
+    pub session_csrf_token: RwLock<String>,
     pub focus_token: String,
     pub rate_limiter: AuthRateLimiter,
     pub api_rate_limiter: AuthRateLimiter,
@@ -235,7 +235,7 @@ impl AppState {
             last_forensics: Mutex::new(None),
             compiled_cache: RwLock::new(std::collections::HashMap::new()),
             runtime_port: AtomicU16::new(initial_port),
-            session_csrf_token,
+            session_csrf_token: RwLock::new(session_csrf_token),
             focus_token,
             rate_limiter: AuthRateLimiter::default_limiter(),
             api_rate_limiter: AuthRateLimiter::new(20, 60),
@@ -248,6 +248,18 @@ impl AppState {
             theme_tx,
             quit_cb: Mutex::new(None),
         })
+    }
+
+    pub fn current_csrf_token(&self) -> String {
+        read_unpoison(&self.session_csrf_token).clone()
+    }
+
+    pub fn rotate_csrf_token(&self) -> String {
+        let mut bytes = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut bytes);
+        let next = hex_lower(&bytes);
+        *write_unpoison(&self.session_csrf_token) = next.clone();
+        next
     }
 
     pub fn set_quit_callback(&self, cb: Arc<dyn Fn() + Send + Sync>) {
@@ -329,26 +341,17 @@ impl AppState {
     }
 }
 
-fn is_sensitive_control_path(path: &str) -> bool {
-    path.starts_with("/api/vpn/")
-        || path.starts_with("/api/settings")
-        || path.starts_with("/api/backup/")
-        || path.starts_with("/api/vault")
-        || path == "/api/audit/clear"
-        || path == "/api/app/exit"
-        || path.starts_with("/api/native/")
-        || path.starts_with("/api/identities")
-        || path.starts_with("/api/psiphon/")
-        || path.starts_with("/api/subscriptions")
-        || path.starts_with("/api/custom")
-}
-
 fn is_sensitive_read_path(path: &str) -> bool {
     path.starts_with("/api/vault")
         || path.starts_with("/api/backup/export")
         || path.starts_with("/api/settings")
         || path.starts_with("/api/identities")
         || path == "/api/diagnostics"
+        || path == "/api/audit/verify"
+        || path == "/api/metrics"
+        || path == "/api/vpn/logs"
+        || path == "/api/vpn/connections"
+        || path == "/api/security/posture"
 }
 
 fn parse_host_and_port(host_raw: &str) -> (String, Option<u16>) {
@@ -370,9 +373,11 @@ fn parse_host_and_port(host_raw: &str) -> (String, Option<u16>) {
 
 fn is_trusted_host_header(host_raw: &str, is_sub_get: bool, runtime_port: u16) -> bool {
     let (lower, parsed_port) = parse_host_and_port(host_raw);
-    if let Some(p) = parsed_port {
-        if runtime_port > 0 && p != runtime_port {
-            return false;
+    if runtime_port > 0 {
+        match parsed_port {
+            Some(p) if p != runtime_port => return false,
+            None if runtime_port != 80 => return false,
+            _ => {}
         }
     }
     if matches!(lower.as_str(), "127.0.0.1" | "localhost" | "::1") {
@@ -488,8 +493,9 @@ async fn security_guard_middleware(
         .get("X-Echelon-Token")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
+    let active_csrf = state.current_csrf_token();
     let csrf_valid = !provided_csrf.is_empty()
-        && ct_eq_hmac(provided_csrf.as_bytes(), state.session_csrf_token.as_bytes());
+        && ct_eq_hmac(provided_csrf.as_bytes(), active_csrf.as_bytes());
 
     let is_mutating = matches!(
         *req.method(),
@@ -538,7 +544,7 @@ async fn security_guard_middleware(
                         .into_response();
                 }
             }
-        } else if is_browser_ctx || (is_live_socket && is_sensitive_control_path(&path)) {
+        } else if is_browser_ctx || is_live_socket {
             let client_ip = peer_addr
                 .map(|a| a.ip())
                 .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
@@ -601,6 +607,9 @@ async fn security_guard_middleware(
     );
     headers.insert("Cross-Origin-Resource-Policy", HeaderValue::from_static("same-origin"));
     headers.insert("Cross-Origin-Opener-Policy", HeaderValue::from_static("same-origin"));
+    if path.starts_with("/api/") {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store, private"));
+    }
     if path == "/" {
         headers.insert(
             "Content-Security-Policy",
@@ -702,6 +711,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/vpn/flush-dns", post(post_vpn_flush_dns))
         .route("/api/vpn/recover-network", post(post_vpn_recover_network))
         .route("/api/security/posture", get(get_security_posture))
+        .route("/api/security/rotate-csrf", post(post_security_rotate_csrf))
         .route("/api/vpn/recheck", post(post_vpn_recheck))
         .route("/api/core/verify", post(post_core_verify))
         .route("/api/core/live-test", post(post_core_live_test))
@@ -749,7 +759,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 async fn serve_index(State(state): State<Arc<AppState>>) -> Response {
     let meta = format!(
         "<meta name=\"echelon-csrf\" content=\"{}\">\n</head>",
-        state.session_csrf_token
+        state.current_csrf_token()
     );
     let injected = UI_HTML.replace("</head>", &meta);
     (
@@ -945,7 +955,7 @@ fn check_sub_auth(
         .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
         .map(str::trim);
     let provided = query_token.or(bearer).unwrap_or("");
-    if !ct_eq(provided.as_bytes(), req_tok.as_bytes()) {
+    if !ct_eq_hmac(provided.as_bytes(), req_tok.as_bytes()) {
         state.metrics.auth_failures.fetch_add(1, Ordering::Relaxed);
         if let Some(ip) = client_ip.filter(|ip| !ip.is_loopback()) {
             state.rate_limiter.record_failure(ip);
@@ -2426,10 +2436,23 @@ async fn post_settings(
         "worker" | "mirror" => "worker".into(),
         _ => "all".into(),
     };
-    new_settings.custom_lantern_url = new_settings
+    new_settings.custom_lantern_url = match new_settings
         .custom_lantern_url
         .map(|s| s.trim().trim_end_matches('/').to_string())
-        .filter(|s| s.starts_with("https://") || s.starts_with("http://"));
+        .filter(|s| !s.is_empty())
+    {
+        None => None,
+        Some(u) => match crate::lantern::validate_external_url_syntax(&u) {
+            Ok(_) => Some(u),
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": format!("Invalid custom_lantern_url: {e}") })),
+                )
+                    .into_response();
+            }
+        },
+    };
     new_settings.ui_scale = match new_settings.ui_scale.trim() {
         "90" | "100" | "110" | "125" => new_settings.ui_scale.trim().to_string(),
         _ => "auto".into(),
@@ -4568,21 +4591,33 @@ async fn post_vpn_recover_network(State(state): State<Arc<AppState>>) -> Json<Va
 
 async fn get_security_posture(State(state): State<Arc<AppState>>) -> Json<Value> {
     let st = state.vpn.status();
+    let audit = state.storage.verify_audit_chain();
     Json(json!({
         "ok": true,
         "version": env!("CARGO_PKG_VERSION"),
-        "csrf_token_active": !state.session_csrf_token.is_empty(),
+        "csrf_token_active": !state.current_csrf_token().is_empty(),
+        "csrf_rotation_supported": true,
         "focus_token_active": !state.focus_token.is_empty(),
         "exact_port_cors": true,
         "host_port_validation": true,
+        "strict_port_required_on_host": true,
         "ssrf_dns_pinning": true,
         "subscription_mime_magic_check": true,
         "job_object_isolation": cfg!(windows),
+        "job_object_active": st.job_object_active,
         "pid_image_verification": cfg!(windows),
         "proxy_guard_active": true,
+        "api_cache_no_store": true,
+        "audit_chain_ok": audit.valid,
         "engine_alive": st.engine_alive,
         "engine_pid": st.engine_pid,
+        "health_state": st.health_state,
     }))
+}
+
+async fn post_security_rotate_csrf(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let next = state.rotate_csrf_token();
+    Json(json!({ "ok": true, "csrf_token": next }))
 }
 
 #[derive(Deserialize)]
@@ -4623,6 +4658,8 @@ async fn post_vpn_select(
 
 async fn post_vpn_elevate(State(state): State<Arc<AppState>>) -> (StatusCode, Json<Value>) {
     state.vpn.disconnect_sync();
+    state.storage.remove_runtime_port();
+    state.storage.remove_runtime_token();
     match relaunch_as_admin() {
         Ok(()) => {
             tokio::spawn(async {
@@ -4974,6 +5011,7 @@ async fn post_app_exit(State(state): State<Arc<AppState>>) -> Json<Value> {
     state.psiphon.stop_sync();
     state.flush_dirty_identities();
     state.storage.remove_runtime_port();
+    state.storage.remove_runtime_token();
 
     let cb = lock_unpoison(&state.quit_cb).clone();
     if let Some(quit_fn) = cb {
@@ -5191,7 +5229,7 @@ async fn post_subscriptions(
         );
     }
     let name = if req.name.trim().is_empty() {
-        "FreeSocks / SubChain".to_string()
+        "Chained Subscription".to_string()
     } else {
         req.name.trim().to_string()
     };

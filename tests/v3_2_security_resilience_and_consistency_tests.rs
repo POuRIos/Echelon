@@ -26,7 +26,7 @@ fn test_state() -> (std::sync::Arc<AppState>, std::path::PathBuf) {
 #[tokio::test]
 async fn v3_2_local_api_csrf_host_port_and_cors_hardening() {
     let (state, dir) = test_state();
-    let token = state.session_csrf_token.clone();
+    let token = state.current_csrf_token();
     let app = build_router(state);
 
     // 1. GET / injects session CSRF meta tag with Cache-Control: no-store
@@ -216,7 +216,7 @@ fn v3_2_ssrf_url_proxy_and_payload_hardening() {
 #[test]
 fn v3_2_job_object_pid_verification_and_crash_recovery() {
     if cfg!(windows) {
-        assert!(ChildJobObject::new_kill_on_close().is_some());
+        assert!(ChildJobObject::new_kill_on_close().is_ok());
         let my_pid = std::process::id();
         // Our own test binary is NOT mihomo.exe, so PID mismatch must protect it
         assert!(!process_image_matches_engine(my_pid, "mihomo"));

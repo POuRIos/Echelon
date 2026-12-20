@@ -98,7 +98,7 @@ For module-level responsibilities across all 23 Rust source files, concurrency p
 | Progressive Disclosure, WCAG 2.2 AA Contrast, `:focus-visible`, Automated UX/A11y Tests | `v2.1.0-pre` | Active & superseded in depth by `v3.0.0` |
 | Win32 Registry FFI, 15s NIC Cache, Hedged DoH, Concurrent Mirror Racing, Gzip/`ETag` Assets | `v2.0.0` | Active & tested |
 | `IP_UNICAST_IF` Direct-Socket Probe Bypass & Restricted Network Mode | `v1.5.0` | Active & tested |
-| Per-Session CSRF Token (`X-Echelon-Token`), Exact-Port Host/CORS, SSRF MIME/Magic Checks, Win32 Job Object & PID-Verified Recovery, `SHA256SUMS.txt` + `PROVENANCE.json` | **`v3.2.0`** | **Active & tested** |
+| Per-Session Rotatable CSRF (`X-Echelon-Token`), Strict Exact-Port Host/CORS, `Cache-Control: no-store` on `/api/*`, SSRF/DNS-Rebinding/Proxy Pre-Flight Hardening, Mandatory Win32 Job Object & Single-Handle PID Verification, Fail-Closed `proxy_guard.json` v2, Keyed HMAC Audit Log + DACLs, Strict RFC 8446 TLS `ServerHello` Parser, Portable CI/CD (`24/24` tests), `SHA256SUMS.txt` + `PROVENANCE.json` | **`v3.2.0`** | **Active & tested** |
 
 ---
 

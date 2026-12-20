@@ -18,7 +18,7 @@ use crate::security::{hex_lower, redact_secrets, zeroize_bytes};
 use crate::win_native::{
     clear_proxy_guard, enable_windows_system_proxy, find_wintun_dll, is_elevated_admin,
     read_windows_system_proxy_snapshot, recover_network_state, restore_windows_system_proxy,
-    save_proxy_guard_detailed, ChildJobObject, SystemProxySnapshot,
+    restrict_path_to_current_user, save_proxy_guard_detailed, ChildJobObject, SystemProxySnapshot,
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -182,6 +182,10 @@ pub struct VpnStatus {
     pub engine_pid: Option<u32>,
     #[serde(default)]
     pub engine_alive: bool,
+    #[serde(default)]
+    pub health_state: String, // disconnected | connecting | active | degraded | recovering | failed
+    #[serde(default)]
+    pub job_object_active: bool,
     pub error: Option<String>,
     pub error_code: Option<String>,
 }
@@ -233,6 +237,8 @@ impl Default for VpnStatus {
             xray_available: false,
             engine_pid: None,
             engine_alive: false,
+            health_state: "disconnected".into(),
+            job_object_active: false,
             error: None,
             error_code: None,
         }
@@ -407,6 +413,8 @@ impl VpnManager {
             }
             rt.connected_instant = None;
             rt.status.state = "disconnected".into();
+            rt.status.health_state = "disconnected".into();
+            rt.status.job_object_active = false;
             rt.status.engine_alive = false;
             rt.status.engine_pid = None;
             rt.status.resolved_server = None;
@@ -432,7 +440,10 @@ impl VpnManager {
             let _ = c.kill();
             let _ = c.wait();
         }
-        drop(job_object);
+        if let Some(job) = job_object {
+            let _ = job.terminate(0);
+            drop(job);
+        }
         if let Some(cfg) = config_path {
             let _ = std::fs::remove_file(cfg);
         }
@@ -521,6 +532,7 @@ impl VpnManager {
             let cfg_path = runtime_dir.join("xray-config.json");
             std::fs::write(&cfg_path, &built_x.json)
                 .map_err(|e| (format!("Failed to write Xray runtime config: {e}"), None))?;
+            let _ = restrict_path_to_current_user(&cfg_path);
 
             let log_path = runtime_dir.join("xray.log");
             let log_file = std::fs::File::create(&log_path).ok();
@@ -539,27 +551,77 @@ impl VpnManager {
                 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
                 cmd.creation_flags(CREATE_NO_WINDOW);
             }
-            let child = cmd
+            let job_obj = match ChildJobObject::new_kill_on_close() {
+                Ok(j) => Some(j),
+                Err(e) => {
+                    #[cfg(windows)]
+                    {
+                        return Err((
+                            format!("Failed to create Win32 Job Object for Xray supervision: {e}"),
+                            Some("JOB_OBJECT_FAILED".into()),
+                        ));
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        let _ = e;
+                        None
+                    }
+                }
+            };
+            let mut child = cmd
                 .spawn()
                 .map_err(|e| (format!("Failed to launch xray: {e}"), None))?;
             let child_pid = child.id();
-            let job_obj = ChildJobObject::new_kill_on_close();
+            #[cfg(windows)]
             if let Some(ref j) = job_obj {
-                let _ = j.assign_child(&child);
+                if let Err(e) = j.assign_child(&child) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    drop(job_obj);
+                    return Err((
+                        format!("Failed to assign Xray child process to Win32 Job Object: {e}"),
+                        Some("JOB_OBJECT_ASSIGN_FAILED".into()),
+                    ));
+                }
             }
             let pre_snap = read_windows_system_proxy_snapshot();
-            let _ = save_proxy_guard_detailed(
-                data_dir,
-                &pre_snap,
-                child_pid,
-                "xray",
-                &xray_info.path,
-                &mode,
-                http_port,
-            );
+            if mode == "system_proxy" {
+                if let Err(e) = save_proxy_guard_detailed(
+                    data_dir,
+                    &pre_snap,
+                    child_pid,
+                    "xray",
+                    &xray_info.path,
+                    &mode,
+                    http_port,
+                ) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    drop(job_obj);
+                    return Err((
+                        format!("Fail-closed: could not persist proxy_guard.json before changing system proxy: {e}"),
+                        Some("PROXY_GUARD_PERSIST_FAILED".into()),
+                    ));
+                }
+            } else {
+                let _ = save_proxy_guard_detailed(
+                    data_dir,
+                    &pre_snap,
+                    child_pid,
+                    "xray",
+                    &xray_info.path,
+                    &mode,
+                    http_port,
+                );
+            }
 
             let mut ready = false;
+            let mut early_exit: Option<String> = None;
             for _ in 0..20 {
+                if let Ok(Some(st)) = child.try_wait() {
+                    early_exit = Some(format!("Xray-core exited prematurely ({st})"));
+                    break;
+                }
                 if tokio::net::TcpStream::connect(("127.0.0.1", http_port)).await.is_ok() {
                     ready = true;
                     break;
@@ -570,11 +632,17 @@ impl VpnManager {
                 let mut c = child;
                 let _ = c.kill();
                 let _ = c.wait();
-                drop(job_obj);
+                if let Some(j) = job_obj {
+                    let _ = j.terminate(0);
+                    drop(j);
+                }
                 clear_proxy_guard(data_dir);
-                let msg = "Xray-core did not open local proxy port in time.".to_string();
+                let msg = early_exit
+                    .unwrap_or_else(|| "Xray-core did not open local proxy port in time.".to_string());
                 let mut rt = self.runtime.lock().unwrap_or_else(|p| p.into_inner());
                 rt.status.state = "error".into();
+                rt.status.health_state = "failed".into();
+                rt.status.job_object_active = false;
                 rt.status.core_engine = "xray".into();
                 rt.status.engine_alive = false;
                 rt.status.engine_pid = None;
@@ -583,6 +651,27 @@ impl VpnManager {
                 return Err((msg, None));
             }
 
+            // Real HTTP 204 health check through the Xray local HTTP proxy
+            let xray_health_ok = if routing_mode == "direct" {
+                true
+            } else if let Ok(px) = reqwest::Proxy::all(format!("http://127.0.0.1:{http_port}")) {
+                if let Ok(c) = reqwest::Client::builder()
+                    .proxy(px)
+                    .timeout(Duration::from_secs(4))
+                    .build()
+                {
+                    c.get("http://www.gstatic.com/generate_204")
+                        .send()
+                        .await
+                        .map(|r| r.status().is_success() || r.status().as_u16() == 204)
+                        .unwrap_or(false)
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
             let snap = if mode == "system_proxy" {
                 match enable_windows_system_proxy(http_port) {
                     Ok(s) => Some(s),
@@ -590,7 +679,10 @@ impl VpnManager {
                         let mut c = child;
                         let _ = c.kill();
                         let _ = c.wait();
-                        drop(job_obj);
+                        if let Some(j) = job_obj {
+                            let _ = j.terminate(0);
+                            drop(j);
+                        }
                         clear_proxy_guard(data_dir);
                         return Err((format!("Failed to enable Windows System Proxy: {e}"), None));
                     }
@@ -600,6 +692,7 @@ impl VpnManager {
             };
 
             let stop_flag = Arc::new(AtomicBool::new(false));
+            let has_job = job_obj.is_some();
             let status_out = {
                 let mut rt = self.runtime.lock().unwrap_or_else(|p| p.into_inner());
                 rt.child = Some(child);
@@ -610,6 +703,12 @@ impl VpnManager {
                 rt.config_path = Some(cfg_path);
                 rt.connected_instant = Some(Instant::now());
                 rt.status.state = "connected".into();
+                rt.status.health_state = if xray_health_ok {
+                    "active".into()
+                } else {
+                    "degraded".into()
+                };
+                rt.status.job_object_active = has_job;
                 rt.status.core_engine = "xray".into();
                 rt.status.xray_available = true;
                 rt.status.engine_alive = true;
@@ -739,6 +838,7 @@ impl VpnManager {
         let cfg_path = runtime_dir.join("config.yaml");
         std::fs::write(&cfg_path, &built.yaml)
             .map_err(|e| (format!("Failed to write VPN runtime config: {e}"), None))?;
+        let _ = restrict_path_to_current_user(&cfg_path);
 
         let log_path = runtime_dir.join("mihomo.log");
         let log_file = std::fs::File::create(&log_path).ok();
@@ -763,34 +863,82 @@ impl VpnManager {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
 
-        let child = cmd
+        let mihomo_job = match ChildJobObject::new_kill_on_close() {
+            Ok(j) => Some(j),
+            Err(e) => {
+                #[cfg(windows)]
+                {
+                    return Err((
+                        format!("Failed to create Win32 Job Object for Mihomo supervision: {e}"),
+                        Some("JOB_OBJECT_FAILED".into()),
+                    ));
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = e;
+                    None
+                }
+            }
+        };
+        let mut child = cmd
             .spawn()
             .map_err(|e| (format!("Failed to launch mihomo: {e}"), None))?;
         let child_pid = child.id();
-        let mihomo_job = ChildJobObject::new_kill_on_close();
+        #[cfg(windows)]
         if let Some(ref j) = mihomo_job {
-            let _ = j.assign_child(&child);
+            if let Err(e) = j.assign_child(&child) {
+                let _ = child.kill();
+                let _ = child.wait();
+                drop(mihomo_job);
+                return Err((
+                    format!("Failed to assign Mihomo child process to Win32 Job Object: {e}"),
+                    Some("JOB_OBJECT_ASSIGN_FAILED".into()),
+                ));
+            }
         }
         let pre_snap = read_windows_system_proxy_snapshot();
-        let _ = save_proxy_guard_detailed(
-            data_dir,
-            &pre_snap,
-            child_pid,
-            "mihomo",
-            &mihomo_info.path,
-            &mode,
-            mixed_port,
-        );
+        if mode == "system_proxy" {
+            if let Err(e) = save_proxy_guard_detailed(
+                data_dir,
+                &pre_snap,
+                child_pid,
+                "mihomo",
+                &mihomo_info.path,
+                &mode,
+                mixed_port,
+            ) {
+                let _ = child.kill();
+                let _ = child.wait();
+                drop(mihomo_job);
+                return Err((
+                    format!("Fail-closed: could not persist proxy_guard.json before changing system proxy: {e}"),
+                    Some("PROXY_GUARD_PERSIST_FAILED".into()),
+                ));
+            }
+        } else {
+            let _ = save_proxy_guard_detailed(
+                data_dir,
+                &pre_snap,
+                child_pid,
+                "mihomo",
+                &mihomo_info.path,
+                &mode,
+                mixed_port,
+            );
+        }
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let force_reprobe = Arc::new(AtomicBool::new(false));
         let ctrl_secret = built.controller_secret.clone();
+        let has_mihomo_job = mihomo_job.is_some();
         {
             let mut rt = self.runtime.lock().unwrap_or_else(|p| p.into_inner());
             rt.child = Some(child);
             rt.job_object = mihomo_job;
             rt.status.engine_alive = true;
             rt.status.engine_pid = Some(child_pid);
+            rt.status.health_state = "connecting".into();
+            rt.status.job_object_active = has_mihomo_job;
             rt.status.core_engine = "mihomo".into();
             rt.stop_flag = stop_flag.clone();
             rt.force_reprobe = force_reprobe.clone();
@@ -847,6 +995,16 @@ impl VpnManager {
         let ctrl_base = format!("http://127.0.0.1:{ctrl_port}");
         let mut ready = false;
         for _ in 0..30 {
+            let exited_early = {
+                let mut rt = self.runtime.lock().unwrap_or_else(|p| p.into_inner());
+                rt.child
+                    .as_mut()
+                    .and_then(|c| c.try_wait().ok().flatten())
+                    .is_some()
+            };
+            if exited_early {
+                break;
+            }
             if let Ok(resp) = client
                 .get(format!("{ctrl_base}/version"))
                 .bearer_auth(&ctrl_secret)
@@ -872,6 +1030,7 @@ impl VpnManager {
             self.disconnect_sync();
             let mut rt = self.runtime.lock().unwrap_or_else(|p| p.into_inner());
             rt.status.state = "error".into();
+            rt.status.health_state = "failed".into();
             rt.status.error = Some(err_line.clone());
             Self::push_log(&mut rt, format!("Startup failed: {err_line}"));
             return Err((err_line, None));
@@ -944,6 +1103,11 @@ impl VpnManager {
             rt.proxy_snapshot = proxy_snapshot;
             rt.connected_instant = Some(Instant::now());
             rt.status.state = "connected".into();
+            rt.status.health_state = if routing_mode == "direct" || initial_ping.is_some() {
+                "active".into()
+            } else {
+                "degraded".into()
+            };
             rt.status.ping_ms = initial_ping;
             rt.status.resolved_server = if rt.status.failover_count == 0 { resolved_init } else { None };
             rt.status.health_grade = compute_health_grade(initial_ping, 0);
@@ -1545,6 +1709,7 @@ async fn poll_vpn_telemetry(
 
     while !stop_flag.load(Ordering::SeqCst) {
         let routing_mode_now: String;
+        let mut exited_cleanup: Option<(Option<SystemProxySnapshot>, Option<PathBuf>)> = None;
         {
             let mut rt = rt_arc.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(child) = rt.child.as_mut() {
@@ -1552,24 +1717,38 @@ async fn poll_vpn_telemetry(
                     let snap = rt.proxy_snapshot.take();
                     let dd = rt.data_dir.take();
                     rt.child = None;
+                    rt.job_object = None;
                     rt.status.state = "error".into();
+                    rt.status.health_state = "failed".into();
+                    rt.status.engine_alive = false;
+                    rt.status.engine_pid = None;
+                    rt.status.job_object_active = false;
                     rt.status.error = Some(format!("Mihomo exited unexpectedly ({exit_st})"));
                     VpnManager::push_log(&mut rt, format!("Mihomo exited unexpectedly ({exit_st})"));
-                    if let Some(s) = snap {
-                        let _ = restore_windows_system_proxy(&s);
-                    }
-                    if let Some(d) = dd {
-                        clear_proxy_guard(&d);
-                    }
-                    break;
+                    exited_cleanup = Some((snap, dd));
                 }
             } else {
                 break;
             }
-            if let Some(srv) = rt.status.server_name.clone() {
-                active_server = srv;
+            if exited_cleanup.is_some() {
+                routing_mode_now = String::new();
+            } else {
+                if let Some(srv) = rt.status.server_name.clone() {
+                    active_server = srv;
+                }
+                routing_mode_now = rt.status.routing_mode.clone();
             }
-            routing_mode_now = rt.status.routing_mode.clone();
+        }
+        // Perform blocking proxy restoration & file cleanup outside the Mutex lock
+        if let Some((snap, dd)) = exited_cleanup {
+            if let Some(s) = snap {
+                let _ = restore_windows_system_proxy(&s);
+            }
+            if let Some(d) = dd {
+                clear_proxy_guard(&d);
+            }
+            crate::win_native::invalidate_physical_egress_cache();
+            break;
         }
 
         let immediate = force_reprobe.swap(false, Ordering::SeqCst);

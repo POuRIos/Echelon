@@ -179,7 +179,10 @@ pub async fn resolve_host_unpoisoned(host: &str, port: u16, direct_bypass: bool)
     if clean.eq_ignore_ascii_case("localhost") {
         return vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)];
     }
-    let cache_key = clean.to_ascii_lowercase();
+    let egress_ip = crate::win_native::detect_physical_egress()
+        .ipv4
+        .unwrap_or_else(|| "default".into());
+    let cache_key = format!("{direct_bypass}:{egress_ip}:{}", clean.to_ascii_lowercase());
     let cache = DNS_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
     if let Ok(r) = cache.read() {
         if let Some((ts, ips)) = r.get(&cache_key) {
@@ -320,7 +323,13 @@ pub async fn connect_tcp_probe(
     tokio::time::timeout(Duration::from_millis(timeout_ms), TcpStream::connect(remote))
         .await
         .map_err(|_| format!("timeout ({timeout_ms}ms)"))?
-        .map_err(|e| e.to_string())
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::ConnectionRefused {
+                format!("connection_refused: {e}")
+            } else {
+                e.to_string()
+            }
+        })
 }
 
 pub async fn bind_udp_probe(target_is_v6: bool, direct_bypass: bool) -> Result<UdpSocket, String> {
@@ -2895,6 +2904,86 @@ pub fn build_tls_client_hello(sni: &str) -> Vec<u8> {
     record
 }
 
+/// Strict RFC 5246 / RFC 8446 TLS ServerHello structural parser.
+/// Rejects truncated stubs, non-TLS records, all-zero server randoms, downgrade sentinels,
+/// invalid cipher suites, and non-null legacy compression methods.
+pub fn parse_tls_server_hello(buf: &[u8]) -> Result<(&'static str, u16), String> {
+    if buf.len() < 47 {
+        return Err("Truncated TLS ServerHello (fewer than 47 bytes)".into());
+    }
+    if buf[0] != 0x16 {
+        return Err(format!("Unexpected TLS record type 0x{:02x}", buf[0]));
+    }
+    if buf[1] != 0x03 || !(0x01..=0x03).contains(&buf[2]) {
+        return Err(format!("Unsupported TLS record version 0x{:02x}{:02x}", buf[1], buf[2]));
+    }
+    let record_len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
+    if record_len < 42 {
+        return Err(format!("TLS record too short ({record_len} bytes)"));
+    }
+    if buf[5] != 0x02 {
+        return Err(format!("Expected ServerHello (0x02), got 0x{:02x}", buf[5]));
+    }
+    let hs_len = ((buf[6] as usize) << 16) | ((buf[7] as usize) << 8) | (buf[8] as usize);
+    if hs_len < 38 || hs_len + 4 > record_len {
+        return Err(format!("Invalid ServerHello handshake length ({hs_len})"));
+    }
+    if buf[9] != 0x03 || buf[10] != 0x03 {
+        return Err(format!(
+            "Unsupported ServerHello legacy version 0x{:02x}{:02x}",
+            buf[9], buf[10]
+        ));
+    }
+    let server_random = &buf[11..43];
+    if server_random.iter().all(|&b| b == 0) {
+        return Err("Invalid all-zero ServerHello random".into());
+    }
+    let tail = &server_random[24..32];
+    if tail == b"DOWNGRD\x01" || tail == b"DOWNGRD\x00" {
+        return Err("TLS downgrade sentinel detected in ServerHello random".into());
+    }
+    let session_id_len = buf[43] as usize;
+    if session_id_len > 32 {
+        return Err(format!("Invalid ServerHello session_id_len ({session_id_len})"));
+    }
+    let cs_pos = 44 + session_id_len;
+    let avail = buf.len().min(5 + 4 + hs_len);
+    if cs_pos + 3 > avail {
+        return Err("Truncated ServerHello cipher suite / compression field".into());
+    }
+    let cipher_suite = u16::from_be_bytes([buf[cs_pos], buf[cs_pos + 1]]);
+    if cipher_suite == 0x0000 {
+        return Err("Invalid TLS_NULL_WITH_NULL_NULL cipher suite".into());
+    }
+    let compression = buf[cs_pos + 2];
+    if compression != 0x00 {
+        return Err(format!("Non-null TLS compression method (0x{compression:02x})"));
+    }
+    let mut tls_ver = "TLS 1.2";
+    let ext_len_pos = cs_pos + 3;
+    if ext_len_pos + 2 <= avail {
+        let ext_len = u16::from_be_bytes([buf[ext_len_pos], buf[ext_len_pos + 1]]) as usize;
+        let mut cursor = ext_len_pos + 2;
+        let ext_end = (cursor + ext_len).min(avail);
+        while cursor + 4 <= ext_end {
+            let ext_type = u16::from_be_bytes([buf[cursor], buf[cursor + 1]]);
+            let e_len = u16::from_be_bytes([buf[cursor + 2], buf[cursor + 3]]) as usize;
+            cursor += 4;
+            if cursor + e_len > ext_end {
+                break;
+            }
+            if ext_type == 0x002b && e_len == 2 {
+                let sv = u16::from_be_bytes([buf[cursor], buf[cursor + 1]]);
+                if sv == 0x0304 {
+                    tls_ver = "TLS 1.3";
+                }
+            }
+            cursor += e_len;
+        }
+    }
+    Ok((tls_ver, cipher_suite))
+}
+
 pub async fn probe_tls_sni_handshake(
     endpoint: &str,
     port: u16,
@@ -2914,7 +3003,7 @@ pub async fn probe_tls_sni_handshake(
             .write_all(&hello)
             .await
             .map_err(|e| format!("TLS write failed: {e}"))?;
-        let mut buf = [0u8; 96];
+        let mut buf = [0u8; 512];
         let n = stream
             .read(&mut buf)
             .await
@@ -2923,19 +3012,12 @@ pub async fn probe_tls_sni_handshake(
             return Err("Empty/truncated TLS response (DPI reset)".to_string());
         }
         let ms = t0.elapsed().as_millis().max(1) as u64;
-        if buf[0] == 0x16 && buf[5] == 0x02 {
-            let ver = if buf[1] == 0x03 && buf[2] >= 0x03 {
-                "TLS 1.3/1.2"
-            } else {
-                "TLS"
-            };
-            Ok((ms, format!("ServerHello OK ({ver})")))
-        } else if buf[0] == 0x15 {
+        if buf[0] == 0x15 {
             let alert_code = if n >= 7 { buf[6] } else { 0 };
-            Err(format!("TLS Alert (code {alert_code})"))
-        } else {
-            Err(format!("Unexpected TLS record 0x{:02x}", buf[0]))
+            return Err(format!("TLS Alert (code {alert_code})"));
         }
+        let (ver, cipher) = parse_tls_server_hello(&buf[..n])?;
+        Ok((ms, format!("ServerHello OK ({ver}, 0x{cipher:04x})")))
     };
 
     match tokio::time::timeout(Duration::from_millis(timeout_ms), fut).await {
@@ -3442,6 +3524,8 @@ pub async fn scan_clean_cloudflare_ips(
         }));
     }
 
+    let verified_dt = chrono::Utc::now();
+    let expires_dt = verified_dt + chrono::Duration::seconds(600);
     json!({
         "ok": true,
         "mode": mode,
@@ -3449,6 +3533,10 @@ pub async fn scan_clean_cloudflare_ips(
         "rescue_pass_used": rescue_pass_used,
         "recommended_sni": recommended_sni,
         "direct_bypass": is_direct_probe_bypass(),
+        "tls_validation": "strict_server_hello_rfc8446",
+        "verified_at": verified_dt.to_rfc3339(),
+        "expires_at": expires_dt.to_rfc3339(),
+        "ttl_secs": 600,
         "scanned_total": scanned_total,
         "stage1_passed": stage1_passed,
         "clean_found": clean_found,
