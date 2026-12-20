@@ -160,6 +160,7 @@ pub struct AppState {
     pub identities: Mutex<Vec<UserIdentity>>,
     pub last_masque_settings: Mutex<MasqueSettings>,
     pub last_mixed_settings: Mutex<MixedSettings>,
+    pub last_forensics: Mutex<Option<crate::models::IspForensicsReport>>,
     pub compiled_cache: RwLock<CompiledCacheMap>,
     pub runtime_port: AtomicU16,
     pub rate_limiter: AuthRateLimiter,
@@ -220,6 +221,7 @@ impl AppState {
             identities: Mutex::new(identities),
             last_masque_settings: Mutex::new(MasqueSettings::default()),
             last_mixed_settings: Mutex::new(mixed_settings),
+            last_forensics: Mutex::new(None),
             compiled_cache: RwLock::new(std::collections::HashMap::new()),
             runtime_port: AtomicU16::new(initial_port),
             rate_limiter: AuthRateLimiter::default_limiter(),
@@ -542,6 +544,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/network/ipv6-check", get(get_ipv6_check))
         .route("/api/network/egress-info", get(get_egress_info))
         .route("/api/network/probe-mode", post(post_probe_mode))
+        .route("/api/network/isp-forensics", post(post_isp_forensics))
+        .route("/api/network/forensics-report", get(get_forensics_report))
         .route("/api/masque/apply-bypass-preset", post(post_masque_apply_bypass_preset))
         .route("/api/subscriptions", get(get_subscriptions).post(post_subscriptions))
         .route("/api/subscriptions/:id", delete(delete_subscription))
@@ -4701,6 +4705,51 @@ async fn post_app_exit(State(state): State<Arc<AppState>>) -> Json<Value> {
 
 async fn get_ipv6_check() -> Json<Value> {
     Json(check_ipv6_availability().await)
+}
+
+async fn post_isp_forensics(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let report = crate::latency::run_isp_forensics_audit().await;
+    *lock_unpoison(&state.last_forensics) = Some(report.clone());
+    Json(json!({
+        "ok": true,
+        "report": report,
+    }))
+}
+
+#[derive(Deserialize, Default)]
+struct ForensicsReportQuery {
+    lang: Option<String>,
+    redact: Option<bool>,
+}
+
+async fn get_forensics_report(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<ForensicsReportQuery>,
+) -> Response {
+    let cached = lock_unpoison(&state.last_forensics).clone();
+    let report = match cached {
+        Some(r) => r,
+        None => {
+            let fresh = crate::latency::run_isp_forensics_audit().await;
+            *lock_unpoison(&state.last_forensics) = Some(fresh.clone());
+            fresh
+        }
+    };
+    let lang = q.lang.as_deref().unwrap_or("en");
+    let redact = q.redact.unwrap_or(true);
+    let html = crate::latency::render_forensics_html_report(&report, lang, redact);
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"echelon-forensics-report.html\"",
+            ),
+        ],
+        html,
+    )
+        .into_response()
 }
 
 async fn get_egress_info() -> Json<Value> {

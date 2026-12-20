@@ -346,6 +346,12 @@
       subLatCustom: "سرورهای شخصی و اشتراک",
       latReloadPingBtn: "↻ پینگ",
       latReloadScanBtn: "↻ اسکن IP",
+      forensicsTitle: "تشخیص فیلترینگ و ممیزی ISP",
+      forensicsDesc: "مقایسه هم‌زمان مسیر داخلی و بین‌المللی، بررسی QUIC/DoT/DNS/IPv6 و تولید گزارش آفلاین HTML با SHA-256",
+      forensicsRedactLbl: "مخفی‌سازی IP",
+      forensicsRunBtn: "اجرای ممیزی ISP",
+      forensicsExportBtn: "خروجی HTML آفلاین",
+      forensicsIdle: "برای دریافت کارت‌های تحلیل سه‌گانه (لینک محلی / داخلی / DPI) ممیزی ISP را اجرا کنید.",
       scanSniBtn: "بررسی SNI و پورت‌های باز",
       scanTotalLbl: "آی‌پی‌های بررسی‌شده",
       scanStage1Lbl: "پاسخ TLS/QUIC",
@@ -612,6 +618,12 @@
       subLatCustom: "Custom Nodes & Subs",
       latReloadPingBtn: "↻ Ping",
       latReloadScanBtn: "↻ Scan IPs",
+      forensicsTitle: "ISP Censorship Forensics & Offline Report",
+      forensicsDesc: "Compare domestic vs. international latency, audit QUIC/DoT/DNS/IPv6, and export a SHA-256 offline HTML report",
+      forensicsRedactLbl: "Redact IP",
+      forensicsRunBtn: "Run ISP Forensics Audit",
+      forensicsExportBtn: "Export Offline HTML Report",
+      forensicsIdle: "Run the ISP Forensics Audit to generate 3-way fault attribution cards (Local Link / Domestic / DPI).",
       scanSniBtn: "Scan Open SNIs & Ports",
       scanTotalLbl: "IPs Scanned",
       scanStage1Lbl: "TLS/QUIC Handshake OK",
@@ -769,6 +781,9 @@
       el.textContent = t(el.getAttribute("data-i18n"));
     });
     if (typeof vpnState !== "undefined" && vpnState.status) applyVpnStatus(vpnState.status);
+    requestAnimationFrame(() => document.querySelectorAll(".sub-nav, .seg-tabs").forEach((c) => {
+      if (typeof updatePillGlide === "function") updatePillGlide(c);
+    }));
   }
 
   let lgEngineState = null;
@@ -1765,6 +1780,8 @@
         allow_insecure: $("spoofAllowInsecure") ? $("spoofAllowInsecure").checked : false,
         apply_to_masque: $("spoofApplyMasque") ? $("spoofApplyMasque").checked : true,
         apply_to_proxies: $("spoofApplyProxies") ? $("spoofApplyProxies").checked : true,
+        ech_enabled: $("sniEchEnabled") ? $("sniEchEnabled").checked : false,
+        ech_config: $("sniEchConfig") ? $("sniEchConfig").value.trim() : "",
       },
     };
   }
@@ -1794,6 +1811,8 @@
       if ($("spoofAllowInsecure")) $("spoofAllowInsecure").checked = !!sp.allow_insecure;
       if ($("spoofApplyMasque")) $("spoofApplyMasque").checked = sp.apply_to_masque !== false;
       if ($("spoofApplyProxies")) $("spoofApplyProxies").checked = sp.apply_to_proxies !== false;
+      if ($("sniEchEnabled")) $("sniEchEnabled").checked = !!sp.ech_enabled;
+      if ($("sniEchConfig")) $("sniEchConfig").value = sp.ech_config || "";
     }
     if (ms.masque) {
       if (ms.masque.os) setOs(ms.masque.os);
@@ -3441,17 +3460,23 @@
     const isTuic = proto === "tuic";
     const isHy2 = proto === "hysteria2";
     const isHy1 = proto === "hysteria";
+    const isAny = proto === "anytls";
+    const isAwg = proto === "amneziawg";
     $("bUuidWrap").hidden = !isTuic;
     $("bHopWrap").hidden = !isHy2;
     $("bObfsWrap").hidden = !isHy2;
-    $("bObfsPwWrap").hidden = isTuic;
-    $("bUpWrap").hidden = isTuic;
-    $("bDownWrap").hidden = isTuic;
+    $("bObfsPwWrap").hidden = isTuic || isAny || isAwg;
+    $("bUpWrap").hidden = isTuic || isAny || isAwg;
+    $("bDownWrap").hidden = isTuic || isAny || isAwg;
     $("bCcWrap").hidden = !isTuic;
     $("bUdpModeWrap").hidden = !isTuic;
     $("bFastOpenWrap").hidden = !isHy2;
     $("bZeroRttWrap").hidden = !isTuic;
-    $("bPassLbl").textContent = isHy1 ? "Auth String (auth)" : "Password / Auth";
+    if ($("bFingerprintWrap")) $("bFingerprintWrap").hidden = !isAny;
+    if ($("bAwgFields")) $("bAwgFields").hidden = !isAwg;
+    if ($("bPassword")?.closest(".field")) $("bPassword").closest(".field").hidden = isAwg;
+    $("bPassLbl").textContent = isHy1 ? "Auth String (auth)" : isAny ? "AnyTLS Password" : "Password / Auth";
+    if ($("bProtoTabs")) updatePillGlide($("bProtoTabs"));
   }
 
   function collectBuilderSpec() {
@@ -3475,6 +3500,20 @@
       congestion_control: $("bCc").value,
       udp_relay_mode: $("bUdpMode").value,
       zero_rtt: $("bZeroRtt").checked,
+      fingerprint: $("bFingerprint") ? $("bFingerprint").value : "chrome",
+      private_key: $("bAwgPrivKey") ? $("bAwgPrivKey").value.trim() : "",
+      public_key: $("bAwgPubKey") ? $("bAwgPubKey").value.trim() : "",
+      local_address: $("bAwgAddr") ? ($("bAwgAddr").value.trim() || "10.8.1.2/32") : "10.8.1.2/32",
+      mtu: $("bAwgMtu") ? (parseInt($("bAwgMtu").value, 10) || 1280) : 1280,
+      awg_jc: $("bAwgJc") ? (parseInt($("bAwgJc").value, 10) || 5) : 5,
+      awg_jmin: $("bAwgJmin") ? (parseInt($("bAwgJmin").value, 10) || 40) : 40,
+      awg_jmax: $("bAwgJmax") ? (parseInt($("bAwgJmax").value, 10) || 70) : 70,
+      awg_s1: $("bAwgS1") ? (parseInt($("bAwgS1").value, 10) || 30) : 30,
+      awg_s2: $("bAwgS2") ? (parseInt($("bAwgS2").value, 10) || 40) : 40,
+      awg_h1: $("bAwgH1") ? (parseInt($("bAwgH1").value, 10) || 104729) : 104729,
+      awg_h2: $("bAwgH2") ? (parseInt($("bAwgH2").value, 10) || 209441) : 209441,
+      awg_h3: $("bAwgH3") ? (parseInt($("bAwgH3").value, 10) || 314159) : 314159,
+      awg_h4: $("bAwgH4") ? (parseInt($("bAwgH4").value, 10) || 418879) : 418879,
     };
   }
 
@@ -3525,7 +3564,9 @@
   ];
 
   function openCmdPalette() {
-    $("cmdModal").hidden = false;
+    const modal = $("cmdModal");
+    modal.hidden = false;
+    openOriginAware(modal.querySelector(".modal-box"), lastMotionTrigger);
     $("cmdSearch").value = "";
     state.cmdIdx = 0;
     renderCmdList("");
@@ -3625,6 +3666,7 @@
     tab.querySelectorAll("[data-subpane]").forEach((el) => {
       el.classList.toggle("sub-hidden", el.dataset.subpane !== pane);
     });
+    requestAnimationFrame(() => updatePillGlide(nav));
   }
 
   function initSubNav(navId, tabId, defaultPane) {
@@ -3749,11 +3791,15 @@
 
     // Update source filter chip counts
     if ($("vpnSrvFilterBar")) {
-      const counts = { all: list.length, MASQUE: 0, Lantern: 0, Regional: 0, Custom: 0, SubChain: 0, Psiphon: 0 };
-      list.forEach((s) => { if (counts[s.group] !== undefined) counts[s.group]++; });
+      const favsNow = loadFavServers();
+      const counts = { all: list.length, MASQUE: 0, Lantern: 0, Regional: 0, Custom: 0, SubChain: 0, Psiphon: 0, Favorites: 0 };
+      list.forEach((s) => {
+        if (counts[s.group] !== undefined) counts[s.group]++;
+        if (favsNow.has(s.name)) counts.Favorites++;
+      });
       $("vpnSrvFilterBar").querySelectorAll("button").forEach((b) => {
         const grp = b.dataset.vsfilter || "all";
-        const lbl = grp === "all" ? "All" : grp;
+        const lbl = grp === "all" ? "All" : grp === "Favorites" ? "♥ Favorites" : grp;
         b.textContent = `${lbl} (${counts[grp] ?? 0})`;
       });
     }
@@ -3819,8 +3865,9 @@
 
     if (!grid) return;
     grid.innerHTML = "";
+    const favs = loadFavServers();
     let filtered = list
-      .filter((srv) => vpnState.filter === "all" || srv.group === vpnState.filter)
+      .filter((srv) => vpnState.filter === "all" || (vpnState.filter === "Favorites" ? favs.has(srv.name) : srv.group === vpnState.filter))
       .filter((srv) => vpnState.regionFilter === "all" || srv.region === vpnState.regionFilter)
       .filter((srv) => !q
         || srv.name.toLowerCase().includes(q)
@@ -3830,10 +3877,15 @@
         || (srv.host || "").toLowerCase().includes(q));
     if (vpnState.sortByPing) {
       filtered = [...filtered].sort((a, b) => {
+        const fa = favs.has(a.name) ? 0 : 1;
+        const fb = favs.has(b.name) ? 0 : 1;
+        if (fa !== fb) return fa - fb;
         const pa = vpnState.pings[a.name]?.ok ? (vpnState.pings[a.name]?.ping_ms || 99999) : 99999;
         const pb = vpnState.pings[b.name]?.ok ? (vpnState.pings[b.name]?.ping_ms || 99999) : 99999;
         return pa - pb;
       });
+    } else {
+      filtered = [...filtered].sort((a, b) => (favs.has(a.name) ? 0 : 1) - (favs.has(b.name) ? 0 : 1));
     }
 
     if (!filtered.length) {
@@ -3870,6 +3922,8 @@
     }
 
     filtered.forEach((srv) => {
+      const row = document.createElement("div");
+      row.className = "vpn-srv-row" + (srv.name === activeName ? " active" : "");
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "vpn-srv-chip" + (srv.name === activeName ? " active" : "");
@@ -3898,8 +3952,11 @@
           renderVpnServers(list, srv.name);
         }
       });
-      grid.appendChild(btn);
+      const heart = createLiquidHeartBtn(srv.name, () => renderVpnServers(list, activeName));
+      row.append(btn, heart);
+      grid.appendChild(row);
     });
+    handoffReveal(grid);
   }
 
   function applyVpnStatus(st) {
@@ -4060,21 +4117,27 @@
   }
 
   async function syncVpnPool(refreshLantern = true) {
-    setBtnLoading($("vpnSyncBtn"), true);
+    const syncBtn = $("vpnSyncBtn");
+    btnProgress.start(syncBtn);
     setBtnLoading($("vpnPoolReloadBtn"), true);
+    renderSkeleton($("vpnServerGrid"), "chip", 6);
+    let ok = false;
     try {
+      btnProgress.update(syncBtn, 45);
       const res = await api("/api/vpn/sync", {
         method: "POST",
         body: JSON.stringify({ refresh_lantern: refreshLantern }),
       });
+      btnProgress.update(syncBtn, 90);
       if (res.status) applyVpnStatus(res.status);
       if (res.counts) {
         toast(`Pool synced: ${res.counts.total} servers (MASQUE ${res.counts.masque} · Lantern ${res.counts.lantern} · Custom ${res.counts.custom})`);
       }
+      ok = true;
     } catch (e) {
       toast(e.message, true);
     } finally {
-      setBtnLoading($("vpnSyncBtn"), false);
+      btnProgress.finish(syncBtn, ok);
       setBtnLoading($("vpnPoolReloadBtn"), false);
     }
   }
@@ -4190,13 +4253,13 @@
       });
     }
     if ($("vpnConnCloseAllBtn")) {
-      $("vpnConnCloseAllBtn").addEventListener("click", async () => {
+      attachHoldToConfirm($("vpnConnCloseAllBtn"), async () => {
         try {
           await api("/api/vpn/connections", { method: "DELETE" });
           await refreshVpnConnections();
           toast("Closed all active connections ✓");
         } catch (e) { toast(e.message, true); }
-      });
+      }, 850);
     }
     if ($("vpnChainPresetBar")) {
       $("vpnChainPresetBar").querySelectorAll("[data-cpreset]").forEach((b) => {
@@ -4239,7 +4302,10 @@
         setSubPane("vpnSubNav", "tab-vpn", "overview");
         const nextHidden = !$("vpnQuickAddBox").hidden;
         $("vpnQuickAddBox").hidden = nextHidden;
-        if (!nextHidden) $("vpnQuickAddInput")?.focus();
+        if (!nextHidden) {
+          openOriginAware($("vpnQuickAddBox"), $("vpnQuickAddToggleBtn"));
+          $("vpnQuickAddInput")?.focus();
+        }
       });
     }
     if ($("vpnQuickAddCancelBtn") && $("vpnQuickAddBox")) {
@@ -4316,20 +4382,25 @@
     }
     if ($("vpnPingAllBtn")) {
       $("vpnPingAllBtn").addEventListener("click", async () => {
-        setBtnLoading($("vpnPingAllBtn"), true);
+        const pBtn = $("vpnPingAllBtn");
+        btnProgress.start(pBtn);
+        let ok = false;
         try {
+          btnProgress.update(pBtn, 45);
           const res = await api("/api/vpn/ping-all", {
             method: "POST",
             body: JSON.stringify(getProbeModeFlags()),
           });
+          btnProgress.update(pBtn, 90);
           (res.results || []).forEach((r) => { vpnState.pings[r.name] = r; });
           if (vpnState.status?.available_servers) {
             renderVpnServers(vpnState.status.available_servers, $("vpnServerSelect")?.value);
           }
           const okCnt = (res.results || []).filter((r) => r.ok).length;
           toast(`Benchmark complete: ${okCnt}/${(res.results || []).length} reachable`);
+          ok = true;
         } catch (e) { toast(e.message, true); }
-        finally { setBtnLoading($("vpnPingAllBtn"), false); }
+        finally { btnProgress.finish(pBtn, ok); }
       });
     }
     if ($("vpnSrvFilterBar")) {
@@ -4682,6 +4753,7 @@
     updateTopology();
     updateSubUrls();
     initVpnPanel();
+    initMotionPhysics();
     loadRegionsStatus();
 
     if ($("vpnCountryCountsBar")) {
@@ -4818,7 +4890,7 @@
     ["mixIncMasque", "mixIncLantern", "mixIncCustom", "mixAdBlock", "mixBlockQuic", "mixChainMode", "mixRoutingMode", "mixFormat",
       "exitEnabled", "exitServer", "exitCountry", "exitViaMasque", "exitStrict", "exitSvcGoogle", "exitSvcAntigravity", "exitSvcGemini", "exitSvcYoutube", "exitCustomDomains",
       "psiphonEnabled", "psiphonUseExit", "psiphonMode", "psiphonHost", "psiphonPort", "psiphonRegion",
-      "spoofEnabled", "spoofSni", "spoofReplaceSni", "spoofTlsFrag", "spoofRecFrag", "spoofPadding", "spoofUtls", "spoofFragLen", "spoofFragInt", "spoofAllowInsecure", "spoofApplyMasque", "spoofApplyProxies",
+      "spoofEnabled", "spoofSni", "spoofReplaceSni", "spoofTlsFrag", "spoofRecFrag", "spoofPadding", "spoofUtls", "spoofFragLen", "spoofFragInt", "spoofAllowInsecure", "spoofApplyMasque", "spoofApplyProxies", "sniEchEnabled", "sniEchConfig",
       "abMode", "abSilentDrop", "abAntiBypass", "abDnsNoError", "abWhitelist", "abBlacklist", "abCustomLists",
       "tunEnabled", "tunStack", "clashPort", "singboxPort", "allowLan", "dnsStrategy", "clashDash", "urlTestInt", "strictExitDns"
     ].forEach((id) => {
@@ -4903,13 +4975,13 @@
       }));
     }
     if ($("profileDeleteBtn")) {
-      $("profileDeleteBtn").addEventListener("click", safeAsync(async () => {
+      attachHoldToConfirm($("profileDeleteBtn"), safeAsync(async () => {
         const id = $("profileSelect").value;
         if (!id) return;
         await api(`/api/profiles/${encodeURIComponent(id)}`, { method: "DELETE" });
         await loadProfiles();
         toast("Profile deleted");
-      }));
+      }), 850);
     }
     if ($("profileCopySubBtn")) {
       $("profileCopySubBtn").addEventListener("click", () => {
@@ -5268,13 +5340,13 @@
       await saveNative(`usque-${id.slice(0, 8)}.json`, JSON.stringify(res.usque, null, 2));
     }));
 
-    $("mVaultDeleteBtn").addEventListener("click", safeAsync(async () => {
+    attachHoldToConfirm($("mVaultDeleteBtn"), safeAsync(async () => {
       const id = $("mVaultSelect").value;
       if (!id) return;
       await api("/api/vault/" + encodeURIComponent(id), { method: "DELETE" });
       await loadVault();
       await generateMasque();
-    }));
+    }), 850);
 
     $("mRerollBtn").addEventListener("click", safeAsync(async () => {
       const res = await api("/api/masque/reroll", { method: "POST", body: "{}" });
@@ -5639,11 +5711,11 @@
 
     $("openDataDirBtn").addEventListener("click", () => api("/api/native/open-data-dir", { method: "POST", body: "{}" }));
     if ($("sRefreshDiagBtn")) $("sRefreshDiagBtn").addEventListener("click", () => loadDiagnostics().then(() => toast("Diagnostics refreshed ✓")));
-    $("clearAuditBtn").addEventListener("click", safeAsync(async () => {
+    attachHoldToConfirm($("clearAuditBtn"), safeAsync(async () => {
       await api("/api/audit/clear", { method: "POST", body: "{}" });
       await loadDiagnostics();
       toast("Audit log cleared");
-    }));
+    }), 850);
     $("backupExportBtn").addEventListener("click", safeAsync(async () => {
       const res = await api("/api/backup/export");
       await saveNative("echelon-backup.json", JSON.stringify(res.backup, null, 2));
@@ -5742,6 +5814,381 @@
       if (e.ctrlKey && e.key.toLowerCase() === "t") { e.preventDefault(); switchTab("latency"); runLatency(); }
       if (e.ctrlKey && e.key.toLowerCase() === "s") { e.preventDefault(); saveNative(`echelon-mixed.${state.mixOut.ext}`, state.mixOut.text); }
     });
+  }
+
+  // ── v2.2.0 Tactile Physics Motion Engine (10 Micro-Interactions) ──────────
+  let lastMotionTrigger = null;
+  const reducedMotionMq = () => window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+  function loadFavServers() {
+    try {
+      const arr = JSON.parse(localStorage.getItem("echelon_fav_servers") || "[]");
+      return new Set(Array.isArray(arr) ? arr : []);
+    } catch {
+      return new Set();
+    }
+  }
+
+  function toggleFavoriteServer(name) {
+    const favs = loadFavServers();
+    let liked = false;
+    if (favs.has(name)) {
+      favs.delete(name);
+    } else {
+      favs.add(name);
+      liked = true;
+    }
+    try {
+      localStorage.setItem("echelon_fav_servers", JSON.stringify([...favs]));
+    } catch {}
+    return liked;
+  }
+
+  function spawnHeartSparks(btn) {
+    if (reducedMotionMq()) return;
+    const angles = [0, 60, 120, 180, 240, 300];
+    angles.forEach((deg) => {
+      const s = document.createElement("span");
+      s.className = "lh-spark";
+      const rad = (deg * Math.PI) / 180;
+      const dist = 14 + Math.random() * 6;
+      s.style.setProperty("--sx", `${Math.cos(rad) * dist}px`);
+      s.style.setProperty("--sy", `${Math.sin(rad) * dist}px`);
+      btn.appendChild(s);
+      setTimeout(() => s.remove(), 500);
+    });
+  }
+
+  function createLiquidHeartBtn(name, onToggle) {
+    const favs = loadFavServers();
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "liquid-heart-btn" + (favs.has(name) ? " liked" : "");
+    btn.setAttribute("aria-label", favs.has(name) ? `Remove ${name} from favorites` : `Favorite ${name}`);
+    btn.innerHTML = `<svg class="lh-svg" viewBox="0 0 24 24" aria-hidden="true"><defs><clipPath id="lhc-${Math.random().toString(36).slice(2, 8)}"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/></clipPath></defs><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z" fill="none" stroke="currentColor" stroke-width="1.9"/><rect class="lh-wave" x="0" y="0" width="24" height="24" fill="currentColor" clip-path="none"/></svg>`;
+    const clip = btn.querySelector("clipPath");
+    const rect = btn.querySelector(".lh-wave");
+    if (clip && rect) rect.setAttribute("clip-path", `url(#${clip.id})`);
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const liked = toggleFavoriteServer(name);
+      btn.classList.toggle("liked", liked);
+      btn.classList.remove("pop");
+      void btn.offsetWidth;
+      if (liked) {
+        btn.classList.add("pop");
+        spawnHeartSparks(btn);
+      }
+      if (onToggle) {
+        const favChip = document.querySelector('#vpnSrvFilterBar button[data-vsfilter="Favorites"]');
+        if (favChip) favChip.textContent = `♥ Favorites (${loadFavServers().size})`;
+        if (vpnState.filter === "Favorites") onToggle();
+      }
+    });
+    return btn;
+  }
+
+  function initToggleSquash() {
+    document.addEventListener("change", (e) => {
+      const inp = e.target;
+      if (!inp || inp.type !== "checkbox" || !inp.closest(".chk")) return;
+      if (reducedMotionMq()) return;
+      inp.classList.remove("toggle-squash-on", "toggle-squash-off");
+      void inp.offsetWidth;
+      inp.classList.add(inp.checked ? "toggle-squash-on" : "toggle-squash-off");
+      setTimeout(() => inp.classList.remove("toggle-squash-on", "toggle-squash-off"), 380);
+    });
+  }
+
+  function attachHoldToConfirm(btn, onConfirm, durationMs = 850) {
+    if (!btn) return;
+    let rafId = 0;
+    let startTs = 0;
+    let fired = false;
+
+    const reset = () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      rafId = 0;
+      startTs = 0;
+      btn.classList.remove("holding");
+      btn.style.setProperty("--hold-p", "0");
+    };
+
+    const tick = (now) => {
+      const p = Math.min(1, (now - startTs) / durationMs);
+      btn.style.setProperty("--hold-p", p.toFixed(3));
+      if (p >= 1 && !fired) {
+        fired = true;
+        reset();
+        btn.classList.add("confirmed");
+        setTimeout(() => btn.classList.remove("confirmed"), 520);
+        onConfirm();
+        return;
+      }
+      rafId = requestAnimationFrame(tick);
+    };
+
+    const begin = (e) => {
+      if (e.button && e.button !== 0) return;
+      fired = false;
+      startTs = performance.now();
+      btn.classList.add("holding");
+      rafId = requestAnimationFrame(tick);
+    };
+
+    btn.addEventListener("pointerdown", begin);
+    btn.addEventListener("pointerup", reset);
+    btn.addEventListener("pointerleave", reset);
+    btn.addEventListener("pointercancel", reset);
+    btn.addEventListener("keydown", (e) => {
+      if ((e.key === " " || e.key === "Enter") && !e.repeat) begin(e);
+    });
+    btn.addEventListener("keyup", (e) => {
+      if (e.key === " " || e.key === "Enter") reset();
+    });
+  }
+
+  function initMagneticButtons() {
+    if (reducedMotionMq()) return;
+    document.addEventListener("pointermove", (e) => {
+      const el = e.target.closest(".btn.magnetic, .btn.primary, .vpn-orb");
+      if (!el) return;
+      const r = el.getBoundingClientRect();
+      const dx = (e.clientX - (r.left + r.width / 2)) * 0.14;
+      const dy = (e.clientY - (r.top + r.height / 2)) * 0.14;
+      el.style.setProperty("--mag-x", `${Math.max(-6, Math.min(6, dx)).toFixed(2)}px`);
+      el.style.setProperty("--mag-y", `${Math.max(-5, Math.min(5, dy)).toFixed(2)}px`);
+    }, { passive: true });
+    document.addEventListener("pointerout", (e) => {
+      const el = e.target.closest(".btn.magnetic, .btn.primary, .vpn-orb");
+      if (el && !el.contains(e.relatedTarget)) {
+        el.style.setProperty("--mag-x", "0px");
+        el.style.setProperty("--mag-y", "0px");
+      }
+    }, { passive: true });
+  }
+
+  function updatePillGlide(container) {
+    if (!container) return;
+    const active = container.querySelector(":scope > button.active");
+    let pill = container.querySelector(":scope > .glide-indicator");
+    if (!pill) {
+      pill = document.createElement("span");
+      pill.className = "glide-indicator";
+      pill.setAttribute("aria-hidden", "true");
+      container.prepend(pill);
+      container.classList.add("has-glide");
+    }
+    if (!active || active.offsetWidth === 0) {
+      pill.classList.remove("ready");
+      return;
+    }
+    pill.style.width = `${active.offsetWidth}px`;
+    pill.style.height = `${active.offsetHeight}px`;
+    pill.style.transform = `translate3d(${active.offsetLeft}px, ${active.offsetTop}px, 0)`;
+    pill.classList.add("ready");
+  }
+
+  function initPillGlide() {
+    const selectors = ".sub-nav, .seg-tabs";
+    document.querySelectorAll(selectors).forEach((c) => updatePillGlide(c));
+    document.addEventListener("click", (e) => {
+      const btn = e.target.closest(".sub-nav > button, .seg-tabs > button");
+      if (!btn) return;
+      const box = btn.parentElement;
+      requestAnimationFrame(() => updatePillGlide(box));
+    });
+    window.addEventListener("resize", () => {
+      document.querySelectorAll(selectors).forEach((c) => updatePillGlide(c));
+    }, { passive: true });
+  }
+
+  function renderSkeleton(container, kind = "chip", count = 6) {
+    if (!container) return;
+    container.innerHTML = "";
+    const wrap = document.createElement("div");
+    wrap.className = "skeleton-group";
+    for (let i = 0; i < count; i++) {
+      const s = document.createElement("div");
+      s.className = kind === "card" ? "skeleton-card" : "skeleton-chip";
+      if (kind === "chip") s.style.width = `${110 + (i % 3) * 38}px`;
+      wrap.appendChild(s);
+    }
+    container.appendChild(wrap);
+  }
+
+  function handoffReveal(container) {
+    if (!container || reducedMotionMq()) return;
+    container.classList.remove("handoff-reveal");
+    void container.offsetWidth;
+    container.classList.add("handoff-reveal");
+  }
+
+  const btnProgress = {
+    start(btn) {
+      if (!btn) return;
+      btn.dataset.origHtml = btn.innerHTML;
+      btn.classList.add("btn-progress-active");
+      btn.classList.remove("btn-prog-done", "btn-prog-err");
+      btn.style.setProperty("--btn-prog", "12");
+      let bar = btn.querySelector(".btn-prog-bar");
+      if (!bar) {
+        bar = document.createElement("span");
+        bar.className = "btn-prog-bar";
+        btn.prepend(bar);
+      }
+      btn.disabled = true;
+    },
+    update(btn, pct) {
+      if (!btn) return;
+      btn.style.setProperty("--btn-prog", String(Math.max(0, Math.min(100, pct))));
+    },
+    finish(btn, ok = true) {
+      if (!btn) return;
+      btn.style.setProperty("--btn-prog", "100");
+      btn.classList.add(ok ? "btn-prog-done" : "btn-prog-err");
+      setTimeout(() => {
+        btn.classList.remove("btn-progress-active", "btn-prog-done", "btn-prog-err");
+        btn.querySelector(".btn-prog-bar")?.remove();
+        btn.style.removeProperty("--btn-prog");
+        btn.disabled = false;
+      }, 650);
+    },
+  };
+
+  function openOriginAware(panelEl, triggerEl) {
+    if (!panelEl || reducedMotionMq()) return;
+    const tr = triggerEl || lastMotionTrigger;
+    if (tr && typeof tr.getBoundingClientRect === "function") {
+      const a = tr.getBoundingClientRect();
+      const b = panelEl.getBoundingClientRect();
+      const ox = Math.max(0, Math.min(100, ((a.left + a.width / 2 - b.left) / Math.max(1, b.width)) * 100));
+      const oy = Math.max(0, Math.min(100, ((a.top + a.height / 2 - b.top) / Math.max(1, b.height)) * 100));
+      panelEl.style.transformOrigin = `${ox.toFixed(1)}% ${oy.toFixed(1)}%`;
+    }
+    panelEl.classList.remove("origin-aware-panel");
+    void panelEl.offsetWidth;
+    panelEl.classList.add("origin-aware-panel");
+  }
+
+  function initSearchExpand() {
+    document.querySelectorAll(".search-expand-wrap input").forEach((inp) => {
+      const wrap = inp.closest(".search-expand-wrap");
+      const sync = () => wrap?.classList.toggle("has-value", !!inp.value.trim());
+      inp.addEventListener("input", sync);
+      sync();
+    });
+    document.querySelectorAll(".search-clear-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const target = $(btn.dataset.clearFor);
+        if (!target) return;
+        target.value = "";
+        target.dispatchEvent(new Event("input", { bubbles: true }));
+        target.focus();
+      });
+    });
+  }
+
+  function initVelocityTilt() {
+    if (reducedMotionMq()) return;
+    let lastX = 0, lastY = 0, lastT = performance.now();
+    document.addEventListener("pointermove", (e) => {
+      const card = e.target.closest(".kpi-card, .forensic-card");
+      if (!card) return;
+      const now = performance.now();
+      const dt = Math.max(8, now - lastT);
+      const vx = Math.max(-2, Math.min(2, (e.clientX - lastX) / dt));
+      const vy = Math.max(-2, Math.min(2, (e.clientY - lastY) / dt));
+      lastX = e.clientX;
+      lastY = e.clientY;
+      lastT = now;
+      const r = card.getBoundingClientRect();
+      const nx = (e.clientX - r.left) / Math.max(1, r.width) - 0.5;
+      const ny = (e.clientY - r.top) / Math.max(1, r.height) - 0.5;
+      card.classList.add("vel-tilt-active");
+      card.style.setProperty("--card-rx", `${(-ny * 4.2 - vy * 2.1).toFixed(2)}deg`);
+      card.style.setProperty("--card-ry", `${(nx * 4.2 + vx * 2.1).toFixed(2)}deg`);
+      card.style.setProperty("--vel-glare-x", `${((nx + 0.5) * 100).toFixed(1)}%`);
+      card.style.setProperty("--vel-glare-y", `${((ny + 0.5) * 100).toFixed(1)}%`);
+      card.style.setProperty("--vel-glare-o", "1");
+    }, { passive: true });
+    document.addEventListener("pointerout", (e) => {
+      const card = e.target.closest(".kpi-card, .forensic-card");
+      if (card && !card.contains(e.relatedTarget)) {
+        card.style.setProperty("--card-rx", "0deg");
+        card.style.setProperty("--card-ry", "0deg");
+        card.style.setProperty("--vel-glare-o", "0");
+      }
+    }, { passive: true });
+  }
+
+  function initForensicsUi() {
+    if ($("forensicsRunBtn")) {
+      $("forensicsRunBtn").addEventListener("click", async () => {
+        const btn = $("forensicsRunBtn");
+        const box = $("forensicsResults");
+        btnProgress.start(btn);
+        renderSkeleton(box, "card", 3);
+        try {
+          btnProgress.update(btn, 45);
+          const res = await api("/api/network/isp-forensics", { method: "POST", body: "{}" });
+          const rep = res.report;
+          btnProgress.update(btn, 92);
+          if (box && rep) {
+            const isFa = state.lang === "fa";
+            const cards = (rep.attributions || []).map((c) => {
+              const title = isFa ? c.title_fa : c.title_en;
+              const sum = isFa ? c.summary_fa : c.summary_en;
+              return `<div class="forensic-card ${esc(c.severity)}"><div class="f-head"><span>${esc(title)}</span><span class="badge subtle">${esc(c.severity.toUpperCase())} · ${c.confidence_pct}%</span></div><div class="muted small">${esc(sum)}</div></div>`;
+            }).join("");
+            const rec = isFa ? rep.recommended_summary_fa : rep.recommended_summary_en;
+            box.innerHTML = `<div class="row" style="gap:10px;flex-wrap:wrap"><span class="badge subtle mono">Domestic: ${rep.domestic_avg_ms ?? "—"} ms</span><span class="badge subtle mono">Intl: ${rep.international_avg_ms ?? "—"} ms</span><span class="badge subtle mono">Ratio: ${rep.throttling_ratio ?? "—"}×</span><span class="badge ${rep.dns_poisoned ? "err" : "ok"}">DNS: ${rep.dns_poisoned ? "Hijacked" : "Clean"}</span><span class="badge ${rep.quic_blocked ? "warn" : "ok"}">QUIC: ${rep.quic_blocked ? "Blocked" : "Open"}</span></div><div class="forensic-grid">${cards}</div><div class="forensic-rec"><strong>${isFa ? "استراتژی پیشنهادی" : "Recommended Strategy"} (${esc(rep.recommended_preset)}):</strong> ${esc(rec)}</div><div class="muted small mono" style="margin-top:6px;word-break:break-all">SHA-256: ${esc(rep.sha256_digest)}</div>`;
+            handoffReveal(box);
+          }
+          btnProgress.finish(btn, true);
+          toast("ISP Forensics audit complete ✓");
+        } catch (e) {
+          btnProgress.finish(btn, false);
+          if (box) box.textContent = e.message;
+          toast(e.message, true);
+        }
+      });
+    }
+    if ($("forensicsExportHtmlBtn")) {
+      $("forensicsExportHtmlBtn").addEventListener("click", () => {
+        const redact = $("forensicsRedactChk") ? $("forensicsRedactChk").checked : true;
+        window.open(`/api/network/forensics-report?lang=${encodeURIComponent(state.lang)}&redact=${redact}`, "_blank");
+      });
+    }
+    if ($("bAwgRandomBtn")) {
+      $("bAwgRandomBtn").addEventListener("click", () => {
+        const rnd = (min, max) => min + Math.floor(Math.random() * (max - min + 1));
+        if ($("bAwgJc")) $("bAwgJc").value = rnd(4, 10);
+        const jmin = rnd(20, 60);
+        if ($("bAwgJmin")) $("bAwgJmin").value = jmin;
+        if ($("bAwgJmax")) $("bAwgJmax").value = jmin + rnd(30, 80);
+        if ($("bAwgS1")) $("bAwgS1").value = rnd(18, 64);
+        if ($("bAwgS2")) $("bAwgS2").value = rnd(24, 96);
+        if ($("bAwgH1")) $("bAwgH1").value = rnd(100000, 900000);
+        if ($("bAwgH2")) $("bAwgH2").value = rnd(1000000, 1900000);
+        if ($("bAwgH3")) $("bAwgH3").value = rnd(2000000, 2900000);
+        if ($("bAwgH4")) $("bAwgH4").value = rnd(3000000, 3900000);
+        toast("Generated fresh AmneziaWG obfuscation parameters ✓");
+      });
+    }
+  }
+
+  function initMotionPhysics() {
+    document.addEventListener("pointerdown", (e) => {
+      const btn = e.target.closest("button, .nav-btn, .chip-btn");
+      if (btn) lastMotionTrigger = btn;
+    }, { passive: true });
+    initToggleSquash();
+    initMagneticButtons();
+    initPillGlide();
+    initSearchExpand();
+    initVelocityTilt();
+    initForensicsUi();
   }
 
   init().catch((e) => {

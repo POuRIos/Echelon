@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>Echelon v2.1.0-pre</title>
+<title>Echelon v2.2.0</title>
 <link rel="icon" href="/favicon.ico">
 <link rel="stylesheet" href="/styles.css">
 </head>
@@ -49,7 +49,7 @@
         <img src="/logo.png" alt="Echelon" class="brand-logo-img">
       </div>
       <div class="brand-text">
-        <div class="brand-title">Echelon <span class="ver-pill">v2.1.0-pre</span></div>
+        <div class="brand-title">Echelon <span class="ver-pill">v2.2.0</span></div>
         <div class="brand-sub" data-i18n="appSub">مدیریت اتصال و تانل شبکه</div>
       </div>
       <button class="icon-btn sidebar-collapse-btn" id="sidebarToggleBtn" type="button" title="Collapse / Expand Sidebar" aria-label="Collapse or expand sidebar">⇄</button>
@@ -145,7 +145,7 @@
     <header class="mobile-topbar" id="mobileTopbar">
       <div class="row" style="gap:8px;min-width:0">
         <button class="icon-btn" id="mobileMenuBtn" type="button" aria-label="Open Navigation Menu">☰</button>
-        <span class="mobile-brand-lbl">Echelon <span class="ver-pill">v2.1.0-pre</span></span>
+        <span class="mobile-brand-lbl">Echelon <span class="ver-pill">v2.2.0</span></span>
         <span class="mobile-tab-lbl muted small" id="mobileTabLbl">VPN</span>
       </div>
       <div class="row" style="gap:6px">
@@ -310,7 +310,11 @@
         <div class="card-head-row">
           <h2 data-i18n="vpnServersTitle">استخر سرورها و انتخاب هوشمند</h2>
           <div class="row">
-            <input type="search" id="vpnServerSearch" class="small-input" placeholder="Search server…" aria-label="Search VPN servers">
+            <div class="search-expand-wrap">
+              <svg class="search-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+              <input type="search" id="vpnServerSearch" class="small-input" placeholder="Search server…" aria-label="Search VPN servers">
+              <button type="button" class="search-clear-btn" data-clear-for="vpnServerSearch" aria-label="Clear search">×</button>
+            </div>
             <button class="btn sm" id="vpnPoolReloadBtn" type="button" title="Reload Server Pool" aria-label="Reload server pool">↻</button>
             <button class="btn sm" id="vpnSortPingBtn" type="button" title="Sort by Ping" aria-label="Sort servers by ping">⇅</button>
             <button class="btn sm primary" id="vpnPingAllBtn" type="button" data-i18n="vpnPingAllBtn">تست پینگ همه</button>
@@ -324,6 +328,7 @@
           <button class="chip-btn" data-vsfilter="Custom" type="button">Custom</button>
           <button class="chip-btn" data-vsfilter="SubChain" type="button">SubChain</button>
           <button class="chip-btn" data-vsfilter="Psiphon" type="button">Psiphon</button>
+          <button class="chip-btn" data-vsfilter="Favorites" type="button">♥ Favorites</button>
         </div>
         <div class="preset-bar" id="vpnRegionFilterBar" style="margin-bottom:8px">
           <button class="chip-btn active" data-vrfilter="all" type="button" data-i18n="vpnRegAll">همه مناطق</button>
@@ -515,10 +520,14 @@
             <span class="badge mono" id="vpnConnCountBadge">0</span>
           </div>
           <div class="row" style="gap:6px;flex-wrap:wrap">
-            <input type="search" id="vpnConnSearch" class="small-input" placeholder="Filter host / proxy…" aria-label="Filter active connections">
+            <div class="search-expand-wrap">
+              <svg class="search-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+              <input type="search" id="vpnConnSearch" class="small-input" placeholder="Filter host / proxy…" aria-label="Filter active connections">
+              <button type="button" class="search-clear-btn" data-clear-for="vpnConnSearch" aria-label="Clear filter">×</button>
+            </div>
             <button class="btn sm" id="vpnConnRefreshBtn" type="button">↻ Refresh</button>
             <button class="btn sm" id="vpnFlushDnsBtn" type="button">Flush DNS</button>
-            <button class="btn sm" id="vpnConnCloseAllBtn" type="button">✕ Close All</button>
+            <button class="btn sm hold-confirm" id="vpnConnCloseAllBtn" type="button" data-hold-confirm="true" title="Hold to close all active connections">✕ Hold: Close All</button>
           </div>
         </div>
         <div id="vpnConnectionsList" class="vpn-conn-table" style="margin-top:8px">
@@ -573,7 +582,7 @@
         </select>
         <button class="btn sm" id="profileSaveBtn" type="button"><span data-i18n="profileSave">ذخیره پروفایل</span></button>
         <button class="btn sm" id="profileCopySubBtn" type="button"><span data-i18n="profileSub">لینک ساب پروفایل</span></button>
-        <button class="btn sm" id="profileDeleteBtn" type="button"></button>
+        <button class="btn sm hold-confirm" id="profileDeleteBtn" type="button" data-hold-confirm="true" title="Hold to delete profile"></button>
       </div>
 
       <!-- 5 One-Click Pro Presets -->
@@ -798,6 +807,11 @@
           <label class="chk"><input type="checkbox" id="spoofAllowInsecure"><span>Allow Insecure TLS</span></label>
           <label class="chk"><input type="checkbox" id="spoofApplyMasque" checked><span>اعمال روی MASQUE</span></label>
           <label class="chk"><input type="checkbox" id="spoofApplyProxies" checked><span>اعمال روی سرورهای دیگر</span></label>
+          <label class="chk"><input type="checkbox" id="sniEchEnabled"><span>ECH (Encrypted Client Hello)</span></label>
+        </div>
+        <div class="field" style="margin-top:8px">
+          <label for="sniEchConfig">ECH Config (Base64 — Optional)</label>
+          <input type="text" id="sniEchConfig" class="mono ltr" placeholder="Optional Base64 ECH config string">
         </div>
       </div>
 
@@ -1063,7 +1077,11 @@
         <div class="card-head-row" style="margin-top:10px">
           <h2 data-i18n="livePreview">پیش‌نمایش زنده</h2>
           <div class="row">
-            <input type="text" id="mixPreviewFilter" class="ltr small-input" placeholder="Search in output…">
+            <div class="search-expand-wrap">
+              <svg class="search-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+              <input type="text" id="mixPreviewFilter" class="ltr small-input" placeholder="Search in output…" aria-label="Search generated config">
+              <button type="button" class="search-clear-btn" data-clear-for="mixPreviewFilter" aria-label="Clear search">×</button>
+            </div>
             <button class="btn sm" id="mixDiffBtn" type="button">⇄ <span data-i18n="diffToggle">Diff</span></button>
             <button class="btn sm" id="mixWrapBtn" type="button" data-i18n="wrapToggle">Wrap</button>
             <button class="btn sm" id="mixBundleBtn" type="button">📦 <span data-i18n="exportBundle">خروجی همه فرمت‌ها…</span></button>
@@ -1143,7 +1161,7 @@
               <button class="btn sm" id="mVaultSaveBtn" type="button" title="Save current fields to Vault"></button>
               <button class="btn sm" id="mVaultRenameBtn" type="button" title="Rename key">✏️</button>
               <button class="btn sm" id="mVaultExportBtn" type="button" title="Export usque JSON"></button>
-              <button class="btn sm" id="mVaultDeleteBtn" type="button" title="Delete key"></button>
+              <button class="btn sm hold-confirm" id="mVaultDeleteBtn" type="button" data-hold-confirm="true" title="Hold to delete key"></button>
             </div>
           </div>
           <div class="field">
@@ -1367,9 +1385,11 @@
             <button type="button" data-proto="hysteria2" class="active">Hysteria2 (QUIC)</button>
             <button type="button" data-proto="hysteria">Hysteria v1 (UDP)</button>
             <button type="button" data-proto="tuic">TUIC v5 (QUIC)</button>
+            <button type="button" data-proto="anytls">AnyTLS</button>
+            <button type="button" data-proto="amneziawg">AmneziaWG (AWG)</button>
           </div>
           <div class="copy-row" style="flex:1; max-width:440px">
-            <input type="text" id="bImportUri" class="mono ltr" placeholder="Paste hysteria2://, hysteria://, or tuic:// to import...">
+            <input type="text" id="bImportUri" class="mono ltr" placeholder="Paste hysteria2://, tuic://, anytls://, or amneziawg://...">
             <button class="btn sm" id="bImportBtn" type="button" data-i18n="bImport">بارگذاری</button>
           </div>
         </div>
@@ -1400,6 +1420,17 @@
           <div class="field" id="bDownWrap"><label for="bDown">Down Bandwidth (Mbps)</label><input type="number" id="bDown" class="mono ltr" value="100" min="0"></div>
           <div class="field" id="bCcWrap" hidden><label for="bCc">Congestion Control</label><select id="bCc"><option value="bbr" selected>bbr</option><option value="cubic">cubic</option><option value="new_reno">new_reno</option></select></div>
           <div class="field" id="bUdpModeWrap" hidden><label for="bUdpMode">UDP Relay Mode</label><select id="bUdpMode"><option value="native" selected>native</option><option value="quic">quic</option></select></div>
+          <div class="field" id="bFingerprintWrap" hidden><label for="bFingerprint">uTLS Fingerprint</label><select id="bFingerprint" class="ltr"><option value="chrome" selected>chrome</option><option value="firefox">firefox</option><option value="safari">safari</option><option value="randomized">randomized</option></select></div>
+        </div>
+        <div id="bAwgFields" class="grid3" style="margin-top:10px" hidden>
+          <div class="field"><label for="bAwgPrivKey">Private Key</label><input type="text" id="bAwgPrivKey" class="mono ltr" placeholder="base64-private-key"></div>
+          <div class="field"><label for="bAwgPubKey">Peer Public Key</label><input type="text" id="bAwgPubKey" class="mono ltr" placeholder="base64-peer-public-key"></div>
+          <div class="field"><label for="bAwgAddr">Local Address</label><input type="text" id="bAwgAddr" class="mono ltr" value="10.8.1.2/32"></div>
+          <div class="field"><label for="bAwgMtu">MTU</label><input type="number" id="bAwgMtu" class="mono ltr" value="1280" min="1200" max="1500"></div>
+          <div class="field"><label for="bAwgJc">Jc / Jmin / Jmax</label><div class="row" style="gap:4px"><input type="number" id="bAwgJc" class="mono ltr" value="5" style="width:62px"><input type="number" id="bAwgJmin" class="mono ltr" value="40" style="width:66px"><input type="number" id="bAwgJmax" class="mono ltr" value="70" style="width:66px"></div></div>
+          <div class="field"><label for="bAwgS1">S1 / S2</label><div class="row" style="gap:4px"><input type="number" id="bAwgS1" class="mono ltr" value="30" style="width:76px"><input type="number" id="bAwgS2" class="mono ltr" value="40" style="width:76px"></div></div>
+          <div class="field span2"><label for="bAwgH1">Magic Headers (H1 / H2 / H3 / H4)</label><div class="row" style="gap:4px"><input type="number" id="bAwgH1" class="mono ltr" value="104729" style="width:105px"><input type="number" id="bAwgH2" class="mono ltr" value="209441" style="width:105px"><input type="number" id="bAwgH3" class="mono ltr" value="314159" style="width:105px"><input type="number" id="bAwgH4" class="mono ltr" value="418879" style="width:105px"></div></div>
+          <div class="field" style="justify-content:flex-end"><button class="btn sm" id="bAwgRandomBtn" type="button">↻ Randomize Safe AWG</button></div>
         </div>
         <div class="check-row" style="margin-top:10px">
           <label class="chk"><input type="checkbox" id="bInsecure"><span>Allow Insecure / Skip Cert Verify</span></label>
@@ -1500,6 +1531,21 @@
           <button class="btn sm" id="conn204ReloadBtn" type="button" title="Reload 204 Check">↻</button>
         </div>
         <div id="connectivity204Grid" class="probe-204-grid" hidden></div>
+      </div>
+
+      <div class="card" id="forensicsCard" data-subpane="audit">
+        <div class="card-head-row">
+          <div>
+            <h2 data-i18n="forensicsTitle">تشخیص فیلترینگ و ممیزی ISP (Forensics &amp; Offline Report)</h2>
+            <p class="muted small" data-i18n="forensicsDesc">مقایسه هم‌زمان مسیر داخلی و بین‌المللی، بررسی QUIC/DoT/DNS/IPv6 و تولید گزارش آفلاین HTML با SHA-256</p>
+          </div>
+          <div class="row" style="gap:8px;flex-wrap:wrap">
+            <label class="chk sm"><input type="checkbox" id="forensicsRedactChk" checked><span data-i18n="forensicsRedactLbl">مخفی‌سازی IP</span></label>
+            <button class="btn sm primary magnetic" id="forensicsRunBtn" type="button" data-i18n="forensicsRunBtn">اجرای ممیزی ISP</button>
+            <button class="btn sm" id="forensicsExportHtmlBtn" type="button" data-i18n="forensicsExportBtn">خروجی HTML آفلاین</button>
+          </div>
+        </div>
+        <div id="forensicsResults" class="muted small" style="margin-top:8px" data-i18n="forensicsIdle">برای دریافت کارت‌های تحلیل سه‌گانه (لینک محلی / داخلی / DPI) ممیزی ISP را اجرا کنید.</div>
       </div>
 
       <div class="card" id="ipLeakAuditCard" data-subpane="audit">
@@ -1694,7 +1740,7 @@
             <div class="row">
               <span class="badge" id="auditChainBadge">Chain: —</span>
               <button class="btn sm" id="sRefreshDiagBtn" type="button" title="Refresh Diagnostics" aria-label="Refresh diagnostics">↻</button>
-              <button class="btn sm" id="clearAuditBtn" type="button" data-i18n="clearLog">پاک کردن</button>
+              <button class="btn sm hold-confirm" id="clearAuditBtn" type="button" data-hold-confirm="true" data-i18n="clearLog" title="Hold to clear audit log">پاک کردن</button>
             </div>
           </div>
           <div id="auditLogList" class="audit-list"></div>

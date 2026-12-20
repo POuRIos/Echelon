@@ -9,8 +9,9 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/POuRIos/Echelon/releases/tag/v2.2.0"><img src="https://img.shields.io/badge/Release-v2.2.0-0ea5e9.svg?style=flat-square" alt="Echelon v2.2.0" /></a>
   <a href="https://github.com/POuRIos/Echelon/releases/tag/v2.1.0-pre"><img src="https://img.shields.io/badge/Pre--Release-v2.1.0--pre-38bdf8.svg?style=flat-square" alt="Echelon v2.1.0-pre" /></a>
-  <a href="https://github.com/POuRIos/Echelon/releases/tag/v2.0.0"><img src="https://img.shields.io/badge/Stable-v2.0.0-10b981.svg?style=flat-square" alt="Echelon v2.0.0" /></a>
+  <a href="https://github.com/POuRIos/Echelon/releases/tag/v2.0.0"><img src="https://img.shields.io/badge/Previous-v2.0.0-10b981.svg?style=flat-square" alt="Echelon v2.0.0" /></a>
   <img src="https://img.shields.io/badge/Rust-Edition%202021-f97316.svg?style=flat-square" alt="Rust Edition 2021" />
   <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20x64-0284c7.svg?style=flat-square" alt="Windows x64" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-10b981.svg?style=flat-square" alt="MIT License" /></a>
@@ -145,8 +146,9 @@ Four sub-views (**Overview & Share**, **SNI & Anti-DPI**, **Exit Pin & AdBlock**
 - **Multi-Format Compiler & Smart `/sub` Endpoint:**
   - Compiles **MASQUE**, **Lantern**, **Regional**, **Custom**, and **Psiphon** sources into **Clash/Mihomo YAML**, **sing-box Standard JSON (`v1.12+`)**, **Xray/V2Ray JSON**, **Share Links**, and **Base64** subscriptions, plus **Export All Formats Bundle**.
   - Smart User-Agent auto-routing on `/sub`, Client Compatibility Strip, LAN QR code + 1-click LAN sharing toggle, **Live Subscription Verification**, **Local Core Verification (`mihomo` / `sing-box` / `xray`)**, and **Live Tunnel `204` Test**.
-- **SNI Spoofing & Anti-DPI Engine:**
-  - Unified uTLS fingerprint selector (`firefox`, `chrome`, `safari`, `randomized`), `tls-fragment`, `record-fragment`, UDP noise padding, and a **Live Cloudflare White-SNI & White-Port Scanner** (`443, 8443, 2053, 2083, 2087, 2096, 4443, 8095`) with TLS `ServerHello` + QUIC verification.
+- **SNI Spoofing, ECH & Anti-DPI Engine:**
+  - Unified uTLS fingerprint selector (`firefox`, `chrome`, `safari`, `randomized`), **Encrypted Client Hello (`ECH` / `ech-opts`)** across Clash YAML & sing-box JSON, `tls-fragment`, `record-fragment`, UDP noise padding, and a **Live Cloudflare White-SNI & White-Port Scanner** (`443, 8443, 2053, 2083, 2087, 2096, 4443, 8095`) with TLS `ServerHello` + QUIC verification.
+  - Native **Mihomo Super-Tuning:** Top-level `tcp-concurrent: true` (parallel IP racing) and `unified-delay: true` (normalized RTT scoring) in every generated VPN profile.
 - **Pinned Static Exit IP & Strict Exit DNS:**
   - Pin traffic to a dedicated exit node or country with **Strict Exit DNS** so Google, Gemini, Antigravity, and geo-sensitive services resolve cleanly through the pinned exit.
 - **Stealth Anti-AdBlock Shield (`100/100`):**
@@ -180,13 +182,16 @@ Four sub-views (**Overview & Share**, **SNI & Anti-DPI**, **Exit Pin & AdBlock**
 
 ---
 
-### 6. UDP Protocol Builder Studio (`UDP Configs`, `Ctrl+6`)
+### 6. Protocol Builder Studio (`UDP Configs`, `Ctrl+6`)
 
-- Precision builder and URI importer (`hysteria2://`, `hysteria://`, `tuic://`) supporting:
+- Precision builder, parser, and URI importer (`hysteria2://`, `hysteria://`, `tuic://`, `anytls://`, `amneziawg://` / `awg://`, `vless://...type=xhttp`) supporting:
   - **Hysteria2 (QUIC):** Port Hopping (`mport`), `salamander` obfuscation, Up/Down bandwidth shaping.
   - **Hysteria v1 (UDP):** Legacy obfs and fast-open tuning.
   - **TUIC v5 (QUIC):** Congestion control (`bbr`, `cubic`, `new_reno`), UDP relay mode (`native` / `quic`), and **Zero-RTT Handshake**.
-- Cloudflare White-Port quick chips (`443, 2053, 2083, 2087, 2096, 8443`), ALPN/SNI controls, simultaneous 4-format output (**Share URI**, **Clash YAML**, **sing-box JSON**, **Native Client YAML**), QR code, and 1-click **Add & Enable in Studio**.
+  - **AnyTLS:** Modern TLS-disguised transport with customizable uTLS fingerprint (`chrome`, `firefox`, `safari`, `randomized`) and ALPN.
+  - **AmneziaWG (AWG):** DPI-resistant WireGuard extension with junk packets (`Jc`, `Jmin`, `Jmax`), header padding (`S1`, `S2`), randomized magic headers (`H1`–`H4`), 1-click **Randomize Safe AWG**, and native `.conf` export.
+  - **VLESS XHTTP / SplitHTTP:** Full parsing & Clash `xhttp-opts` compilation (`path`, `host`, `mode`).
+- Cloudflare White-Port quick chips (`443, 2053, 2083, 2087, 2096, 8443`), ALPN/SNI controls, simultaneous 4-format output (**Share URI**, **Clash YAML**, **sing-box JSON**, **Native Client YAML/CONF**), QR code, and 1-click **Add & Enable in Studio**.
 
 ---
 
@@ -195,6 +200,9 @@ Four sub-views (**Overview & Share**, **SNI & Anti-DPI**, **Exit Pin & AdBlock**
 - **Global Probe Modes:** Synced **Direct Test (`IP_UNICAST_IF` physical NIC bypass)** and **Restricted Network Mode (Sinkhole-Resistant Hedged DoH)** toggles with live physical NIC indicator.
 - **2-Stage Cloudflare Clean-IP Scanner:** Stage 1 TLS `ServerHello` / RFC 9000 QUIC handshake across configurable pool sizes, followed by Stage 2 4-sample jitter/loss grading (`S`–`F`), protocol filters (`All`, `Reachable`, `UDP/QUIC`, `MASQUE`, `Lantern`, `Psiphon`), CSV export, and 1-click **Pin Top 3 IPs to MASQUE**.
 - **48-Worker Latency Matrix & HTTP `204` Suite:** Concurrent TCP/UDP/QUIC RTT matrix and real HTTP `204` delay check via `Direct ISP`, `Active Echelon VPN`, or `Psiphon Bridge`.
+- **ISP Censorship Forensics & Offline HTML Report (`v2.2.0`):**
+  - Concurrent domestic (`aparat.com`, `digikala.com`, `arvancloud.ir`) vs. international (`cloudflare.com`, `1.1.1.1`, `github.com`, `google.com`) TCP RTT comparison, plus **QUIC (UDP 443)**, **DoT (TCP 853)**, DNS sinkhole, and IPv6 probes.
+  - Generates **3-Way Fault Attribution Cards** (*Local Link / Adapter*, *Domestic Infrastructure*, *ISP Filtering & DPI*) with confidence scores, an actionable preset recommendation, and a self-contained **offline HTML report** featuring an embedded SVG chart, optional public-IP redaction (`[REDACTED]`), and a pure-Rust **SHA-256** integrity digest.
 - **Dual-Hop IP-Leak & IPv6 Audit:** Multi-checker consensus (`Direct vs Hop-1 vs Hop-2`) detecting DNS, IPv6, and WebRTC/egress leaks.
 - **Cloudflare Trace & Deep Check:** Live ISP / Google / QUIC / Antigravity reachability diagnostics.
 - **Custom Nodes & External Subscription Importer:** Import `VLESS`, `VMess`, `Trojan`, `Shadowsocks`, `Hysteria2`, `TUIC`, `WireGuard`, Clash YAML, or Base64 subscriptions (with optional **Fetch via Active VPN** toggle) plus a local subscription endpoint directory.
@@ -203,9 +211,10 @@ Four sub-views (**Overview & Share**, **SNI & Anti-DPI**, **Exit Pin & AdBlock**
 
 ### 8. Windows Native Shell, Visual Engine, Settings & R7 Self-Test (`Settings`, `Ctrl+8`)
 
-- **Visual & Accessibility Engine:**
-  - **Liquid Glass** (SVG optical prism refraction, cursor lens, 3D keycap icons, card tilt) + crisp **Static** mode.
-  - **3 Color Themes** (`Dark`, `AMOLED True Black`, `Light`) + System sync, **Per-Monitor DPI v2** + UI Scale (`Auto`, `90%–125%`), WCAG 2.2 AA contrast, `:focus-visible` outlines, `prefers-reduced-motion`, and instant **English (LTR) / Persian (RTL)** switching.
+- **Visual, Tactile Motion & Accessibility Engine (`v2.2.0`):**
+  - **Liquid Glass** (SVG optical prism refraction, cursor lens, 3D keycap icons) + crisp **Static** mode.
+  - **10 Physics-Driven Micro-Interactions** (all respecting `prefers-reduced-motion`): **Toggle Squash**, **Hold to Confirm** (destructive actions), **Magnetic Buttons**, **Tap Pill Glide** (RTL/LTR-aware spring indicator), **Skeleton Handoff**, **Button to Progress**, **Origin-Aware Menus**, **Search Expand**, **Velocity Tilt**, and **Liquid Heart Favorites** (`♥ Favorites` filter with live count & burst animation).
+  - **3 Color Themes** (`Dark`, `AMOLED True Black`, `Light`) + System sync, **Per-Monitor DPI v2** + UI Scale (`Auto`, `90%–125%`), WCAG 2.2 AA contrast, `:focus-visible` outlines, and instant **English (LTR) / Persian (RTL)** switching.
 - **Desktop Productivity:**
   - **`Ctrl+K` Command Palette** (27 keyboard-navigable commands), global shortcuts (`Ctrl+1`..`8`, `Ctrl+G`, `Ctrl+R`, `Ctrl+T`, `Ctrl+S`), **Drag-and-Drop** JSON/proxy file import, **System Tray**, **Windows Autostart**, **Single-Instance Focus Handoff**, native Win32 file save/open dialogs, and clean `WM_CLOSE` exit (`0` leftover processes).
 - **Backup, Audit & R7 Engineering Self-Test:**
@@ -226,7 +235,7 @@ Full threat model and disclosure policy: [SECURITY.md](SECURITY.md).
 
 ## Quick Start (Windows 10 / 11 x64)
 
-1. Download **`Echelon-v2.1.0-pre-win64.zip`** from **[Releases (`v2.1.0-pre`)](https://github.com/POuRIos/Echelon/releases/tag/v2.1.0-pre)** (or stable **[`v2.0.0`](https://github.com/POuRIos/Echelon/releases/tag/v2.0.0)**).
+1. Download **`Echelon-v2.2.0-win64.zip`** from **[Releases (`v2.2.0`)](https://github.com/POuRIos/Echelon/releases/tag/v2.2.0)** (previous releases [`v2.1.0-pre`](https://github.com/POuRIos/Echelon/releases/tag/v2.1.0-pre) and [`v2.0.0`](https://github.com/POuRIos/Echelon/releases/tag/v2.0.0) remain available).
 2. Extract all files into a folder (keep `Echelon.exe`, `WebView2Loader.dll`, and `wintun.dll` side by side).
 3. Run **`Echelon.exe`** (click **Relaunch as Admin (TUN)** inside the Connection tab when using System-Wide TUN mode).
 4. Optional headless server mode:

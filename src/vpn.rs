@@ -2296,6 +2296,8 @@ allow-lan: {allow_lan_bool}
 mode: {routing_mode}
 log-level: info
 ipv6: {ipv6_bool}
+tcp-concurrent: true
+unified-delay: true
 external-controller: 127.0.0.1:{ctrl_port}
 secret: "{controller_secret}"
 {tun_block}

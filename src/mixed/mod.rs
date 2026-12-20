@@ -158,6 +158,19 @@ pub fn outbound_to_clash_yaml(
             lines.push("    network: grpc".into());
             lines.push("    grpc-opts:".into());
             lines.push(format!("      grpc-service-name: {}", yaml_quote(grpc_svc)));
+        } else if tr_type == "xhttp" || tr_type == "splithttp" {
+            let xmode = ob
+                .get("transport")
+                .and_then(|t| t.get("mode"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("auto");
+            lines.push("    network: xhttp".into());
+            lines.push("    xhttp-opts:".into());
+            lines.push(format!("      path: {}", yaml_quote(ws_path)));
+            if !ws_host.is_empty() {
+                lines.push(format!("      host: {}", yaml_quote(ws_host)));
+            }
+            lines.push(format!("      mode: {}", yaml_quote(xmode)));
         } else {
             lines.push("    network: tcp".into());
         }
@@ -496,6 +509,45 @@ pub fn outbound_to_clash_yaml(
             out.push_str(&dialer);
             Some(out)
         }
+        "anytls" => {
+            let password = ob.get("password").and_then(|v| v.as_str()).unwrap_or("");
+            let tls = ob.get("tls");
+            let sni = tls
+                .and_then(|t| t.get("server_name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or(server);
+            let fp = tls
+                .and_then(|t| t.get("utls"))
+                .and_then(|u| u.get("fingerprint"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("chrome");
+            let insecure = tls
+                .and_then(|t| t.get("insecure"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let mut lines = vec![
+                format!("  - name: {q_name}"),
+                "    type: anytls".into(),
+                format!("    server: {}", yaml_quote(server)),
+                format!("    port: {port}"),
+                format!("    password: {}", yaml_quote(password)),
+                format!("    sni: {}", yaml_quote(sni)),
+                format!("    client-fingerprint: {}", yaml_quote(fp)),
+                "    udp: true".into(),
+            ];
+            if insecure {
+                lines.push("    skip-cert-verify: true".into());
+            }
+            if let Some(alpn_arr) = tls.and_then(|t| t.get("alpn")).and_then(|v| v.as_array()) {
+                let alpns: Vec<String> = alpn_arr.iter().filter_map(|v| v.as_str()).map(yaml_quote).collect();
+                if !alpns.is_empty() {
+                    lines.push(format!("    alpn: [{}]", alpns.join(", ")));
+                }
+            }
+            let mut out = lines.join("\n");
+            out.push_str(&dialer);
+            Some(out)
+        }
         "wireguard" => {
             let priv_k = ob.get("private_key").and_then(|v| v.as_str()).unwrap_or("");
             let pub_k = ob.get("peer_public_key").and_then(|v| v.as_str()).unwrap_or("");
@@ -532,6 +584,16 @@ pub fn outbound_to_clash_yaml(
                 let nums: Vec<String> = res.iter().filter_map(|x| x.as_u64()).map(|n| n.to_string()).collect();
                 if !nums.is_empty() {
                     lines.push(format!("    reserved: [{}]", nums.join(", ")));
+                }
+            }
+            if let Some(awg) = ob.get("amnezia_wg").and_then(|v| v.as_object()) {
+                if !awg.is_empty() {
+                    lines.push("    amnezia-wg-option:".into());
+                    for k in ["jc", "jmin", "jmax", "s1", "s2", "h1", "h2", "h3", "h4"] {
+                        if let Some(val) = awg.get(k).and_then(|v| v.as_u64()) {
+                            lines.push(format!("      {k}: {val}"));
+                        }
+                    }
                 }
             }
             let mut out = lines.join("\n");
@@ -2645,7 +2707,10 @@ pub fn apply_sni_spoof_clash(yaml: String, spoof: &SniSpoofSettings) -> String {
         let is_masque = block.iter().any(|l| l.trim() == "type: masque");
         let is_tcp_tls = block.iter().any(|l| {
             let t = l.trim();
-            t.starts_with("type: vless") || t.starts_with("type: vmess") || t.starts_with("type: trojan")
+            t.starts_with("type: vless")
+                || t.starts_with("type: vmess")
+                || t.starts_with("type: trojan")
+                || t.starts_with("type: anytls")
         });
         let is_quic_tls = block.iter().any(|l| {
             let t = l.trim();
@@ -2711,6 +2776,14 @@ pub fn apply_sni_spoof_clash(yaml: String, spoof: &SniSpoofSettings) -> String {
         }
         if has_tls_or_quic && spoof.allow_insecure && !saw_skip {
             block.push("    skip-cert-verify: true".to_string());
+        }
+        if has_tls_or_quic && spoof.ech_enabled && !block.iter().any(|l| l.trim().starts_with("ech-opts:")) {
+            block.push("    ech-opts:".to_string());
+            block.push("      enable: true".to_string());
+            let ec = spoof.ech_config.trim();
+            if !ec.is_empty() {
+                block.push(format!("      config: {}", yaml_quote(ec)));
+            }
         }
         out.append(block);
     };
@@ -2791,6 +2864,15 @@ pub fn apply_sni_spoof_singbox(outbounds: &mut Vec<Value>, spoof: &SniSpoofSetti
             }
             if spoof.allow_insecure {
                 tls.insert("insecure".into(), json!(true));
+            }
+            if spoof.ech_enabled {
+                let mut ech = serde_json::Map::new();
+                ech.insert("enabled".into(), json!(true));
+                let ec = spoof.ech_config.trim();
+                if !ec.is_empty() {
+                    ech.insert("config".into(), json!([ec]));
+                }
+                tls.insert("ech".into(), Value::Object(ech));
             }
         }
     }

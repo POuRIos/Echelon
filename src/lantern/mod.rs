@@ -1835,6 +1835,22 @@ pub fn parse_custom_link(raw_link: &str) -> Result<CustomNode, String> {
                 ob.insert("transport".into(), Value::Object(tr));
             } else if net == "grpc" && !svc.is_empty() {
                 ob.insert("transport".into(), json!({ "type": "grpc", "service_name": svc }));
+            } else if net == "xhttp" || net == "splithttp" {
+                let mut tr = serde_json::Map::new();
+                tr.insert("type".into(), json!("xhttp"));
+                if !path.is_empty() {
+                    tr.insert("path".into(), json!(path));
+                }
+                if !ws_host.is_empty() {
+                    tr.insert("host".into(), json!(ws_host));
+                }
+                let xmode = params
+                    .get("mode")
+                    .cloned()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "auto".into());
+                tr.insert("mode".into(), json!(xmode));
+                ob.insert("transport".into(), Value::Object(tr));
             }
             if !sni.is_empty() || !pbk.is_empty() || security == "tls" || security == "reality" {
                 let mut tls = serde_json::Map::new();
@@ -2067,7 +2083,48 @@ pub fn parse_custom_link(raw_link: &str) -> Result<CustomNode, String> {
             }
             Some(Value::Object(ob))
         }
-        "wireguard" | "wg" => {
+        "anytls" => {
+            let pw = urlencoding::decode(userinfo)
+                .unwrap_or_else(|_| userinfo.into())
+                .into_owned();
+            let sni = params.get("sni").cloned().unwrap_or_else(|| host.clone());
+            let fp = params
+                .get("fp")
+                .cloned()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "chrome".into());
+            let insecure = params
+                .get("allowInsecure")
+                .or_else(|| params.get("insecure"))
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+            let mut tls = serde_json::Map::new();
+            tls.insert("enabled".into(), json!(true));
+            tls.insert("server_name".into(), json!(sni));
+            if insecure {
+                tls.insert("insecure".into(), json!(true));
+            }
+            if let Some(alpn) = params.get("alpn").filter(|s| !s.trim().is_empty()) {
+                let list: Vec<String> = alpn
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if !list.is_empty() {
+                    tls.insert("alpn".into(), json!(list));
+                }
+            }
+            tls.insert("utls".into(), json!({ "enabled": true, "fingerprint": fp }));
+            let mut ob = serde_json::Map::new();
+            ob.insert("type".into(), json!("anytls"));
+            ob.insert("tag".into(), json!(name));
+            ob.insert("server".into(), json!(host));
+            ob.insert("server_port".into(), json!(port));
+            ob.insert("password".into(), json!(pw));
+            ob.insert("tls".into(), Value::Object(tls));
+            Some(Value::Object(ob))
+        }
+        "wireguard" | "wg" | "amneziawg" | "awg" => {
             let priv_k = urlencoding::decode(userinfo)
                 .unwrap_or_else(|_| userinfo.into())
                 .into_owned();
@@ -2104,6 +2161,15 @@ pub fn parse_custom_link(raw_link: &str) -> Result<CustomNode, String> {
                     ob.insert("reserved".into(), json!(bytes));
                 }
             }
+            let mut awg = serde_json::Map::new();
+            for k in ["jc", "jmin", "jmax", "s1", "s2", "h1", "h2", "h3", "h4"] {
+                if let Some(val) = params.get(k).and_then(|s| s.trim().parse::<u64>().ok()) {
+                    awg.insert(k.into(), json!(val));
+                }
+            }
+            if !awg.is_empty() {
+                ob.insert("amnezia_wg".into(), Value::Object(awg));
+            }
             Some(Value::Object(ob))
         }
         _ => None,
@@ -2115,6 +2181,7 @@ pub fn parse_custom_link(raw_link: &str) -> Result<CustomNode, String> {
         protocol: match proto.as_str() {
             "hy2" => "hysteria2".into(),
             "wg" => "wireguard".into(),
+            "awg" | "amneziawg" => "amneziawg".into(),
             _ => proto,
         },
         link: link.to_string(),

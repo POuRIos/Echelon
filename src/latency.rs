@@ -3459,3 +3459,474 @@ pub async fn scan_clean_cloudflare_ips(
         "results": clean_results,
     })
 }
+
+fn avg_rtt_opt(probes: &[crate::models::IspForensicsProbe], category: &str) -> Option<u64> {
+    let vals: Vec<u64> = probes
+        .iter()
+        .filter(|p| p.category == category && p.ok)
+        .filter_map(|p| p.rtt_ms)
+        .collect();
+    if vals.is_empty() {
+        None
+    } else {
+        Some(vals.iter().sum::<u64>() / vals.len() as u64)
+    }
+}
+
+fn html_escape_min(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+/// Runs a concurrent ISP Censorship Forensics Audit contrasting domestic endpoints,
+/// international routes, QUIC (UDP:443), DoT (TCP:853), DNS poisoning, and IPv6 reachability.
+pub async fn run_isp_forensics_audit() -> crate::models::IspForensicsReport {
+    use crate::models::{FaultAttributionCard, IspForensicsProbe, IspForensicsReport};
+
+    let direct_bypass = is_direct_probe_bypass();
+    let egress = crate::win_native::detect_physical_egress();
+    let egress_ip = egress.ipv4.clone();
+    let egress_adapter = Some(egress.adapter_name.clone()).filter(|s| !s.is_empty());
+
+    let domestic_targets = [
+        ("Aparat (IR)", "aparat.com", 443u16),
+        ("Digikala (IR)", "digikala.com", 443u16),
+        ("ArvanCloud (IR)", "arvancloud.ir", 443u16),
+    ];
+    let intl_targets = [
+        ("Cloudflare (INTL)", "cloudflare.com", 443u16),
+        ("Cloudflare IP (INTL)", "1.1.1.1", 443u16),
+        ("GitHub (INTL)", "github.com", 443u16),
+        ("Google (INTL)", "www.google.com", 443u16),
+    ];
+
+    let mut set = tokio::task::JoinSet::new();
+
+    for (label, host, port) in domestic_targets {
+        set.spawn(async move {
+            let target = format!("{host}:{port}");
+            let t0 = Instant::now();
+            let res = connect_tcp_probe(&target, 2500, direct_bypass).await;
+            IspForensicsProbe {
+                category: "domestic".into(),
+                label: label.into(),
+                target,
+                protocol: "tcp".into(),
+                ok: res.is_ok(),
+                rtt_ms: res.as_ref().ok().map(|_| t0.elapsed().as_millis() as u64),
+                detail: match res {
+                    Ok(_) => "TCP handshake OK".into(),
+                    Err(e) => e,
+                },
+            }
+        });
+    }
+
+    for (label, host, port) in intl_targets {
+        set.spawn(async move {
+            let target = format!("{host}:{port}");
+            let t0 = Instant::now();
+            let res = connect_tcp_probe(&target, 2800, direct_bypass).await;
+            IspForensicsProbe {
+                category: "international".into(),
+                label: label.into(),
+                target,
+                protocol: "tcp".into(),
+                ok: res.is_ok(),
+                rtt_ms: res.as_ref().ok().map(|_| t0.elapsed().as_millis() as u64),
+                detail: match res {
+                    Ok(_) => "TCP handshake OK".into(),
+                    Err(e) => e,
+                },
+            }
+        });
+    }
+
+    let quic_fut = probe_quic("1.1.1.1", 443, 2400);
+    let dot_fut = async move {
+        let t0 = Instant::now();
+        let res = connect_tcp_probe("1.1.1.1:853", 2400, direct_bypass).await;
+        res.map(|_| t0.elapsed().as_millis() as u64)
+    };
+    let dns_fut = check_dns_poisoning();
+    let v6_fut = check_ipv6_availability();
+
+    let (quic_res, dot_res, (dns_poisoned, dns_details), v6_val) =
+        tokio::join!(quic_fut, dot_fut, dns_fut, v6_fut);
+
+    let mut probes = Vec::new();
+    while let Some(res) = set.join_next().await {
+        if let Ok(p) = res {
+            probes.push(p);
+        }
+    }
+    probes.sort_by(|a, b| a.category.cmp(&b.category).then(a.label.cmp(&b.label)));
+
+    let quic_blocked = quic_res.is_err();
+    let dot_blocked = dot_res.is_err();
+    let ipv6_available = v6_val["available"].as_bool().unwrap_or(false);
+
+    probes.push(IspForensicsProbe {
+        category: "protocol_dpi".into(),
+        label: "QUIC / HTTP3 (UDP 443)".into(),
+        target: "1.1.1.1:443".into(),
+        protocol: "quic".into(),
+        ok: !quic_blocked,
+        rtt_ms: quic_res.as_ref().ok().copied(),
+        detail: match quic_res {
+            Ok(ms) => format!("RFC 9000 response ({ms}ms)"),
+            Err(e) => e,
+        },
+    });
+    probes.push(IspForensicsProbe {
+        category: "protocol_dpi".into(),
+        label: "DNS-over-TLS (TCP 853)".into(),
+        target: "1.1.1.1:853".into(),
+        protocol: "dot".into(),
+        ok: !dot_blocked,
+        rtt_ms: dot_res.as_ref().ok().copied(),
+        detail: match dot_res {
+            Ok(ms) => format!("TCP:853 reachable ({ms}ms)"),
+            Err(e) => e,
+        },
+    });
+    probes.push(IspForensicsProbe {
+        category: "protocol_dpi".into(),
+        label: "System DNS Sinkhole Check".into(),
+        target: "system-dns".into(),
+        protocol: "dns".into(),
+        ok: !dns_poisoned,
+        rtt_ms: None,
+        detail: if dns_poisoned {
+            format!("Hijack detected ({})", dns_details.join("; "))
+        } else {
+            "No sinkhole detected".into()
+        },
+    });
+    probes.push(IspForensicsProbe {
+        category: "protocol_dpi".into(),
+        label: "Native IPv6 Reachability".into(),
+        target: "ipv6".into(),
+        protocol: "ipv6".into(),
+        ok: ipv6_available,
+        rtt_ms: v6_val["rtt_ms"].as_u64(),
+        detail: if ipv6_available {
+            "IPv6 path available".into()
+        } else {
+            "IPv4-only / IPv6 blocked".into()
+        },
+    });
+
+    let dom_avg = avg_rtt_opt(&probes, "domestic");
+    let intl_avg = avg_rtt_opt(&probes, "international");
+    let throttling_ratio = match (dom_avg, intl_avg) {
+        (Some(d), Some(i)) if d > 0 => Some(((i as f64) / (d as f64) * 100.0).round() / 100.0),
+        _ => None,
+    };
+
+    let dom_ok = probes.iter().filter(|p| p.category == "domestic" && p.ok).count();
+    let intl_ok = probes.iter().filter(|p| p.category == "international" && p.ok).count();
+
+    // 3-Way Fault Attribution Cards
+    let local_card = if dom_ok == 0 && intl_ok == 0 {
+        FaultAttributionCard {
+            key: "local_link".into(),
+            title_en: "Local Link / Adapter".into(),
+            title_fa: "لینک محلی / کارت شبکه".into(),
+            severity: "critical".into(),
+            confidence_pct: 90,
+            summary_en: "Neither domestic nor international probes answered. Check Wi-Fi, Ethernet, or router link.".into(),
+            summary_fa: "هیچ‌یک از تست‌های داخلی و بین‌المللی پاسخ ندادند. اتصال Wi-Fi، کابل یا مودم را بررسی کنید.".into(),
+        }
+    } else if dom_avg.unwrap_or(0) > 180 {
+        FaultAttributionCard {
+            key: "local_link".into(),
+            title_en: "Local Link / Adapter".into(),
+            title_fa: "لینک محلی / کارت شبکه".into(),
+            severity: "warn".into(),
+            confidence_pct: 72,
+            summary_en: "Elevated RTT even on domestic targets suggests local Wi-Fi interference or last-mile congestion.".into(),
+            summary_fa: "تأخیر بالا حتی روی سرورهای داخلی نشانه نویز Wi-Fi یا شلوغی خط محلی است.".into(),
+        }
+    } else {
+        FaultAttributionCard {
+            key: "local_link".into(),
+            title_en: "Local Link / Adapter".into(),
+            title_fa: "لینک محلی / کارت شبکه".into(),
+            severity: "ok".into(),
+            confidence_pct: 88,
+            summary_en: "Local interface and domestic hop are healthy with low baseline latency.".into(),
+            summary_fa: "کارت شبکه محلی و مسیر داخلی سالم و دارای تأخیر پایه مناسب هستند.".into(),
+        }
+    };
+
+    let domestic_card = if dom_ok < 2 && dom_ok > 0 {
+        FaultAttributionCard {
+            key: "domestic_congestion".into(),
+            title_en: "Domestic Infrastructure".into(),
+            title_fa: "زیرساخت داخلی (IXP)".into(),
+            severity: "warn".into(),
+            confidence_pct: 68,
+            summary_en: "Partial domestic packet drops detected across IR reference targets.".into(),
+            summary_fa: "درصد افت بسته جزئی بین مسیرهای مرجع داخلی مشاهده شد.".into(),
+        }
+    } else if let Some(r) = throttling_ratio {
+        if r >= 4.0 {
+            FaultAttributionCard {
+                key: "domestic_congestion".into(),
+                title_en: "Domestic vs. International Gap".into(),
+                title_fa: "اختلاف شدید داخلی و بین‌المللی".into(),
+                severity: "critical".into(),
+                confidence_pct: 84,
+                summary_en: format!("International RTT is {r:.2}x higher than domestic baseline."),
+                summary_fa: format!("تأخیر بین‌المللی {r:.2} برابر مسیر داخلی است."),
+            }
+        } else {
+            FaultAttributionCard {
+                key: "domestic_congestion".into(),
+                title_en: "Domestic Infrastructure".into(),
+                title_fa: "زیرساخت داخلی (IXP)".into(),
+                severity: "ok".into(),
+                confidence_pct: 82,
+                summary_en: "Domestic vs. international latency ratio is within normal bounds.".into(),
+                summary_fa: "نسبت تأخیر داخلی به بین‌المللی در محدوده طبیعی قرار دارد.".into(),
+            }
+        }
+    } else {
+        FaultAttributionCard {
+            key: "domestic_congestion".into(),
+            title_en: "Domestic Infrastructure".into(),
+            title_fa: "زیرساخت داخلی (IXP)".into(),
+            severity: "warn".into(),
+            confidence_pct: 55,
+            summary_en: "Insufficient domestic/international RTT pair data to calculate ratio.".into(),
+            summary_fa: "داده کافی برای محاسبه نسبت تأخیر داخلی و بین‌المللی دریافت نشد.".into(),
+        }
+    };
+
+    let dpi_flags = (dns_poisoned as u8) + (quic_blocked as u8) + (dot_blocked as u8) + ((dom_ok > 0 && intl_ok < 3) as u8);
+    let dpi_card = if dpi_flags >= 2 {
+        FaultAttributionCard {
+            key: "isp_filtering_dpi".into(),
+            title_en: "ISP Filtering & DPI".into(),
+            title_fa: "فیلترینگ ISP و DPI".into(),
+            severity: "critical".into(),
+            confidence_pct: 92,
+            summary_en: "Multiple active restrictions detected (DNS sinkhole, QUIC/DoT blocks, or international drops).".into(),
+            summary_fa: "چندین محدودیت فعال (DNS Sinkhole، مسدودی QUIC/DoT یا افت مسیر خارجی) شناسایی شد.".into(),
+        }
+    } else if dpi_flags == 1 {
+        FaultAttributionCard {
+            key: "isp_filtering_dpi".into(),
+            title_en: "ISP Filtering & DPI".into(),
+            title_fa: "فیلترینگ ISP و DPI".into(),
+            severity: "warn".into(),
+            confidence_pct: 74,
+            summary_en: "Partial protocol filtering detected. Prefer obfuscated TLS / MASQUE H2 or AmneziaWG.".into(),
+            summary_fa: "محدودیت جزئی پروتکل مشاهده شد. از MASQUE H2، TLS مبهم‌شده یا AmneziaWG استفاده کنید.".into(),
+        }
+    } else {
+        FaultAttributionCard {
+            key: "isp_filtering_dpi".into(),
+            title_en: "ISP Filtering & DPI".into(),
+            title_fa: "فیلترینگ ISP و DPI".into(),
+            severity: "ok".into(),
+            confidence_pct: 85,
+            summary_en: "No severe active DPI signature triggered on baseline probes.".into(),
+            summary_fa: "نشانه شدیدی از فیلترینگ فعال روی تست‌های پایه مشاهده نشد.".into(),
+        }
+    };
+
+    let (recommended_preset, rec_en, rec_fa) = if quic_blocked && (dns_poisoned || dot_blocked) {
+        (
+            "iran_anti",
+            "Use MASQUE H2 + Firefox uTLS + Bypass SNI (chatgpt.com) or VLESS XHTTP / AnyTLS with ECH & Hedged DoH.",
+            "از MASQUE H2 + اثرانگشت Firefox + SNI سازگار (chatgpt.com) یا VLESS XHTTP / AnyTLS همراه با ECH و Hedged DoH استفاده کنید.",
+        )
+    } else if !quic_blocked {
+        (
+            "gaming",
+            "QUIC/UDP 443 is reachable — Hysteria2 (Port Hopping), TUIC v5, or MASQUE H3 will deliver lowest latency.",
+            "پورت UDP 443 (QUIC) باز است — Hysteria2، TUIC v5 یا MASQUE H3 کمترین تأخیر را ارائه می‌دهند.",
+        )
+    } else {
+        (
+            "google_ag",
+            "Prefer TCP-based H2/Reality/AnyTLS routes with Pinned Exit and Strict Exit DNS.",
+            "مسیرهای مبتنی بر TCP مانند H2، Reality یا AnyTLS با Exit ثابت و Strict Exit DNS توصیه می‌شوند.",
+        )
+    };
+
+    let generated_at = chrono::Utc::now().to_rfc3339();
+    let canonical = format!(
+        "{generated_at}|{dom_avg:?}|{intl_avg:?}|{dns_poisoned}|{quic_blocked}|{dot_blocked}|{ipv6_available}|{}",
+        probes.len()
+    );
+    let sha256_digest = crate::security::sha256_hex(canonical.as_bytes());
+
+    IspForensicsReport {
+        generated_at,
+        direct_bypass,
+        egress_ip,
+        egress_adapter,
+        domestic_avg_ms: dom_avg,
+        international_avg_ms: intl_avg,
+        throttling_ratio,
+        dns_poisoned,
+        quic_blocked,
+        dot_blocked,
+        ipv6_available,
+        probes,
+        attributions: vec![local_card, domestic_card, dpi_card],
+        recommended_preset: recommended_preset.into(),
+        recommended_summary_en: rec_en.into(),
+        recommended_summary_fa: rec_fa.into(),
+        sha256_digest,
+    }
+}
+
+/// Renders a self-contained offline HTML forensic report with embedded SVG chart and SHA-256 footer.
+pub fn render_forensics_html_report(
+    report: &crate::models::IspForensicsReport,
+    lang: &str,
+    redact: bool,
+) -> String {
+    let is_fa = lang.eq_ignore_ascii_case("fa");
+    let dir = if is_fa { "rtl" } else { "ltr" };
+    let ip_display = if redact {
+        "[REDACTED]".to_string()
+    } else {
+        report
+            .egress_ip
+            .clone()
+            .unwrap_or_else(|| "Unknown".to_string())
+    };
+    let dom_ms = report.domestic_avg_ms.unwrap_or(0);
+    let intl_ms = report.international_avg_ms.unwrap_or(0);
+    let max_ms = dom_ms.max(intl_ms).max(50) as f64;
+    let dom_w = ((dom_ms as f64 / max_ms) * 320.0).round() as u32;
+    let intl_w = ((intl_ms as f64 / max_ms) * 320.0).round() as u32;
+
+    let cards_html: String = report
+        .attributions
+        .iter()
+        .map(|c| {
+            let color = match c.severity.as_str() {
+                "critical" => "#f43f5e",
+                "warn" => "#f59e0b",
+                _ => "#10b981",
+            };
+            let title = if is_fa { &c.title_fa } else { &c.title_en };
+            let summary = if is_fa { &c.summary_fa } else { &c.summary_en };
+            format!(
+                r#"<div class="card" style="border-top:3px solid {color}"><div class="card-t">{title} <span class="pill" style="color:{color}">{sev} · {conf}%</span></div><p>{summary}</p></div>"#,
+                color = color,
+                title = html_escape_min(title),
+                sev = html_escape_min(&c.severity.to_uppercase()),
+                conf = c.confidence_pct,
+                summary = html_escape_min(summary)
+            )
+        })
+        .collect();
+
+    let rows_html: String = report
+        .probes
+        .iter()
+        .map(|p| {
+            let status_clr = if p.ok { "#10b981" } else { "#f43f5e" };
+            let status_txt = if p.ok { "OK" } else { "BLOCKED" };
+            let rtt_txt = p
+                .rtt_ms
+                .map(|m| format!("{m} ms"))
+                .unwrap_or_else(|| "—".into());
+            format!(
+                r#"<tr><td>{}</td><td><code>{}</code></td><td>{}</td><td style="color:{status_clr};font-weight:700">{status_txt}</td><td>{rtt_txt}</td><td>{}</td></tr>"#,
+                html_escape_min(&p.label),
+                html_escape_min(&p.target),
+                html_escape_min(&p.protocol.to_uppercase()),
+                html_escape_min(&p.detail)
+            )
+        })
+        .collect();
+
+    let title = if is_fa {
+        "گزارش تشخیصی فیلترینگ و DPI — Echelon"
+    } else {
+        "Echelon ISP Censorship Forensics Report"
+    };
+    let rec = if is_fa {
+        &report.recommended_summary_fa
+    } else {
+        &report.recommended_summary_en
+    };
+
+    format!(
+        r##"<!doctype html>
+<html lang="{lang}" dir="{dir}">
+<head>
+<meta charset="utf-8">
+<title>{title}</title>
+<style>
+body{{margin:0;padding:28px;background:#070a0f;color:#eef2f8;font:14px/1.6 system-ui,-apple-system,sans-serif}}
+.wrap{{max-width:960px;margin:0 auto}}
+h1{{margin:0 0 6px;font-size:24px}}
+.meta{{color:#9aaac2;font-size:12.5px;margin-bottom:20px}}
+.grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:14px;margin:18px 0}}
+.card{{background:#0e1520;border:1px solid rgba(255,255,255,.1);border-radius:12px;padding:14px 16px}}
+.card-t{{display:flex;justify-content:space-between;align-items:center;font-weight:700;margin-bottom:6px}}
+.pill{{font:700 11px monospace}}
+table{{width:100%;border-collapse:collapse;margin-top:14px;background:#0e1520;border-radius:12px;overflow:hidden}}
+th,td{{padding:9px 12px;border-bottom:1px solid rgba(255,255,255,.08);text-align:start;font-size:12.5px}}
+th{{background:#131c2a;color:#9aaac2}}
+code{{font-family:monospace;color:#38bdf8}}
+.rec{{background:rgba(14,165,233,.12);border:1px solid rgba(56,189,248,.35);border-radius:12px;padding:12px 16px;margin:16px 0}}
+.foot{{margin-top:24px;color:#9aaac2;font:11.5px monospace;word-break:break-all}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>{title}</h1>
+  <div class="meta">Generated: {gen} · Adapter IP: <code>{ip}</code> · Direct NIC Bypass: <code>{bypass}</code></div>
+  <div class="card">
+    <div class="card-t">Domestic vs. International Average TCP RTT</div>
+    <svg width="100%" height="96" viewBox="0 0 540 96" xmlns="http://www.w3.org/2000/svg">
+      <text x="8" y="28" fill="#9aaac2" font-size="12">Domestic (IR)</text>
+      <rect x="135" y="14" width="{dom_w}" height="20" rx="6" fill="#10b981"/>
+      <text x="{dom_tx}" y="29" fill="#eef2f8" font-size="12" font-family="monospace">{dom_ms} ms</text>
+      <text x="8" y="68" fill="#9aaac2" font-size="12">International</text>
+      <rect x="135" y="54" width="{intl_w}" height="20" rx="6" fill="#38bdf8"/>
+      <text x="{intl_tx}" y="69" fill="#eef2f8" font-size="12" font-family="monospace">{intl_ms} ms</text>
+    </svg>
+  </div>
+  <div class="grid">{cards_html}</div>
+  <div class="rec"><strong>Recommended Strategy ({preset}):</strong> {rec}</div>
+  <table>
+    <thead><tr><th>Probe</th><th>Target</th><th>Proto</th><th>Status</th><th>RTT</th><th>Detail</th></tr></thead>
+    <tbody>{rows_html}</tbody>
+  </table>
+  <div class="foot">SHA-256 Digest: {digest}</div>
+</div>
+</body>
+</html>"##,
+        lang = html_escape_min(lang),
+        dir = dir,
+        title = html_escape_min(title),
+        gen = html_escape_min(&report.generated_at),
+        ip = html_escape_min(&ip_display),
+        bypass = report.direct_bypass,
+        dom_w = dom_w.max(6),
+        dom_tx = 143 + dom_w.max(6),
+        dom_ms = dom_ms,
+        intl_w = intl_w.max(6),
+        intl_tx = 143 + intl_w.max(6),
+        intl_ms = intl_ms,
+        cards_html = cards_html,
+        preset = html_escape_min(&report.recommended_preset),
+        rec = html_escape_min(rec),
+        rows_html = rows_html,
+        digest = html_escape_min(&report.sha256_digest)
+    )
+}

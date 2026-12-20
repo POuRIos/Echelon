@@ -29,8 +29,8 @@ fn test_v2_1_css_bugfixes_a11y_and_visual_tokens() {
 fn test_v2_1_html_progressive_disclosure_and_a11y() {
     let html = include_str!("../src/ui/index.html");
 
-    assert!(html.contains("<title>Echelon v2.1.0-pre</title>"));
-    assert!(html.contains("v2.1.0-pre"));
+    assert!(html.contains("<title>Echelon v2.2.0</title>"));
+    assert!(html.contains("v2.2.0"));
 
     // Progressive disclosure sub-nav inside #tab-vpn
     assert!(html.contains("id=\"vpnSubNav\""));
@@ -134,11 +134,11 @@ fn test_v2_1_version_alignment_and_docs_ownership() {
     let rc = include_str!("../assets/app.rc");
     let manifest = include_str!("../assets/app.manifest");
 
-    assert!(cargo.contains("version = \"2.1.0-pre\""));
-    assert!(rc.contains("FILEVERSION 2,1,0,0"));
-    assert!(rc.contains("PRODUCTVERSION 2,1,0,0"));
-    assert!(rc.contains("VALUE \"ProductVersion\", \"2.1.0-pre\""));
-    assert!(manifest.contains("version=\"2.1.0.0\""));
+    assert!(cargo.contains("version = \"2.2.0\""));
+    assert!(rc.contains("FILEVERSION 2,2,0,0"));
+    assert!(rc.contains("PRODUCTVERSION 2,2,0,0"));
+    assert!(rc.contains("VALUE \"ProductVersion\", \"2.2.0\""));
+    assert!(manifest.contains("version=\"2.2.0.0\""));
 
     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
     for doc in [

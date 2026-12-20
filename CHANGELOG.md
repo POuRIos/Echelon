@@ -4,6 +4,27 @@ All notable changes to **Echelon** are documented in this file. Format follows [
 
 ---
 
+## [2.2.0] - 2026-12-20
+
+### Added
+- **Next-Gen Anti-DPI Protocols & Mihomo Tuning:**
+  - **AnyTLS (`anytls://`):** Full URI parsing, Clash YAML compilation, and Protocol Builder support with uTLS fingerprint selection.
+  - **AmneziaWG (`amneziawg://` / `awg://`):** Full DPI-resistant WireGuard obfuscation (`Jc`, `Jmin`, `Jmax`, `S1`, `S2`, `H1`–`H4`), Clash `amnezia-wg-option` YAML, native `.conf` export, and 1-click **Randomize Safe AWG**.
+  - **VLESS XHTTP / SplitHTTP:** Full URI parsing and Clash `xhttp-opts` compilation (`path`, `host`, `mode`).
+  - **Encrypted Client Hello (`ECH`):** Optional `ech-opts` (Clash YAML) and `tls.ech` (sing-box JSON) controls in `#sniSpoofCard`.
+  - **Mihomo Super-Tuning:** Enabled `tcp-concurrent: true` and `unified-delay: true` across VPN Clash configs.
+- **ISP Censorship Forensics & Offline HTML Report:**
+  - Added `POST /api/network/isp-forensics` and `GET /api/network/forensics-report` contrasting domestic (`aparat.com`, `digikala.com`, `arvancloud.ir`) vs. international (`cloudflare.com`, `1.1.1.1`, `github.com`, `google.com`) TCP RTT plus QUIC (UDP 443), DoT (TCP 853), DNS sinkhole, and IPv6 checks.
+  - Produces **3-Way Fault Attribution Cards**, recommended bypass strategy, and a self-contained offline HTML report with embedded SVG chart, optional IP redaction (`[REDACTED]`), and pure-Rust SHA-256 digest.
+- **10 Tactile Physics Micro-Interactions (GPU-Composited & `prefers-reduced-motion` Safe):**
+  - Toggle Squash, Hold to Confirm (`#vpnConnCloseAllBtn`, `#clearAuditBtn`, `#mVaultDeleteBtn`, `#profileDeleteBtn`), Magnetic Buttons, Tap Pill Glide (RTL/LTR-aware `.glide-indicator`), Skeleton Handoff, Button to Progress, Origin-Aware Menus, Search Expand, Velocity Tilt, and Liquid Heart Favorites (`♥ Favorites` filter with live counter & burst animation).
+
+### Fixed
+- **Single-Line Sidebar Labels:** Added `white-space: nowrap; overflow: hidden; text-overflow: ellipsis;` on `.nav-btn .nav-lbl` so all 5 `.rail-actions` fit cleanly inside `1280×800` in both English and Persian.
+- **Instant `♥ Favorites` Counter Sync & Glide Repositioning:** Updated filter chip count immediately on heart toggle and synced `.glide-indicator` positions on `fa ↔ en` language switches.
+
+---
+
 ## [2.1.0-pre] - 2026-12-15 (Pre-Release)
 
 ### Added

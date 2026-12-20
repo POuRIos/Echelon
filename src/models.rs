@@ -290,6 +290,10 @@ pub struct SniSpoofSettings {
     pub allow_insecure: bool,
     pub apply_to_masque: bool,
     pub apply_to_proxies: bool,
+    #[serde(default)]
+    pub ech_enabled: bool,
+    #[serde(default)]
+    pub ech_config: String,
 }
 
 impl Default for SniSpoofSettings {
@@ -307,6 +311,8 @@ impl Default for SniSpoofSettings {
             allow_insecure: false,
             apply_to_masque: true,
             apply_to_proxies: true,
+            ech_enabled: false,
+            ech_config: String::new(),
         }
     }
 }
@@ -485,7 +491,7 @@ pub struct WorkspaceProfile {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BuilderSpec {
-    pub protocol: String, // hysteria2 | hysteria | tuic
+    pub protocol: String, // hysteria2 | hysteria | tuic | anytls | amneziawg
     pub name: String,
     pub host: String,
     pub port: u16,
@@ -504,6 +510,46 @@ pub struct BuilderSpec {
     pub congestion_control: String,
     pub udp_relay_mode: String,
     pub zero_rtt: bool,
+    #[serde(default = "default_builder_fp")]
+    pub fingerprint: String,
+    #[serde(default)]
+    pub private_key: String,
+    #[serde(default)]
+    pub public_key: String,
+    #[serde(default = "default_awg_addr")]
+    pub local_address: String,
+    #[serde(default = "default_awg_mtu")]
+    pub mtu: u16,
+    #[serde(default)]
+    pub awg_jc: u16,
+    #[serde(default)]
+    pub awg_jmin: u16,
+    #[serde(default)]
+    pub awg_jmax: u16,
+    #[serde(default)]
+    pub awg_s1: u16,
+    #[serde(default)]
+    pub awg_s2: u16,
+    #[serde(default)]
+    pub awg_h1: u32,
+    #[serde(default)]
+    pub awg_h2: u32,
+    #[serde(default)]
+    pub awg_h3: u32,
+    #[serde(default)]
+    pub awg_h4: u32,
+}
+
+fn default_builder_fp() -> String {
+    "chrome".into()
+}
+
+fn default_awg_addr() -> String {
+    "10.8.1.2/32".into()
+}
+
+fn default_awg_mtu() -> u16 {
+    1280
 }
 
 impl Default for BuilderSpec {
@@ -528,8 +574,65 @@ impl Default for BuilderSpec {
             congestion_control: "bbr".into(),
             udp_relay_mode: "native".into(),
             zero_rtt: false,
+            fingerprint: default_builder_fp(),
+            private_key: String::new(),
+            public_key: String::new(),
+            local_address: default_awg_addr(),
+            mtu: default_awg_mtu(),
+            awg_jc: 5,
+            awg_jmin: 40,
+            awg_jmax: 70,
+            awg_s1: 30,
+            awg_s2: 40,
+            awg_h1: 104729,
+            awg_h2: 209441,
+            awg_h3: 314159,
+            awg_h4: 418879,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IspForensicsProbe {
+    pub category: String, // domestic | international | protocol_dpi
+    pub label: String,
+    pub target: String,
+    pub protocol: String, // tcp | quic | dot | dns | ipv6
+    pub ok: bool,
+    pub rtt_ms: Option<u64>,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FaultAttributionCard {
+    pub key: String, // local_link | domestic_congestion | isp_filtering_dpi
+    pub title_en: String,
+    pub title_fa: String,
+    pub severity: String, // ok | warn | critical
+    pub confidence_pct: u8,
+    pub summary_en: String,
+    pub summary_fa: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IspForensicsReport {
+    pub generated_at: String,
+    pub direct_bypass: bool,
+    pub egress_ip: Option<String>,
+    pub egress_adapter: Option<String>,
+    pub domestic_avg_ms: Option<u64>,
+    pub international_avg_ms: Option<u64>,
+    pub throttling_ratio: Option<f64>,
+    pub dns_poisoned: bool,
+    pub quic_blocked: bool,
+    pub dot_blocked: bool,
+    pub ipv6_available: bool,
+    pub probes: Vec<IspForensicsProbe>,
+    pub attributions: Vec<FaultAttributionCard>,
+    pub recommended_preset: String,
+    pub recommended_summary_en: String,
+    pub recommended_summary_fa: String,
+    pub sha256_digest: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

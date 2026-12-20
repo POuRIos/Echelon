@@ -250,6 +250,90 @@ pub fn build_protocol_node(spec: &BuilderSpec) -> Result<BuilderOutput, String> 
             });
             (uri, serde_json::to_string_pretty(&native).unwrap_or_default())
         }
+        "anytls" => {
+            if spec.password.trim().is_empty() {
+                return Err("Password is required for AnyTLS".into());
+            }
+            let fp = if spec.fingerprint.trim().is_empty() {
+                "chrome"
+            } else {
+                spec.fingerprint.trim()
+            };
+            let mut params = vec![
+                format!("sni={}", urlencoding::encode(&sni)),
+                format!("fp={}", urlencoding::encode(fp)),
+            ];
+            if spec.insecure {
+                params.push("insecure=1".into());
+            }
+            if !spec.alpn.trim().is_empty() {
+                params.push(format!("alpn={}", urlencoding::encode(spec.alpn.trim())));
+            }
+            let uri = format!(
+                "anytls://{}@{}:{}?{}#{}",
+                urlencoding::encode(spec.password.trim()),
+                bhost,
+                spec.port,
+                params.join("&"),
+                urlencoding::encode(&label)
+            );
+            let native = format!(
+                "# AnyTLS Client\nserver: {bhost}:{}\npassword: {}\nsni: {sni}\nfingerprint: {fp}\ninsecure: {}\n",
+                spec.port,
+                spec.password.trim(),
+                spec.insecure
+            );
+            (uri, native)
+        }
+        "amneziawg" | "awg" => {
+            let priv_k = spec.private_key.trim();
+            let pub_k = spec.public_key.trim();
+            if priv_k.is_empty() || pub_k.is_empty() {
+                return Err("Private Key and Peer Public Key are required for AmneziaWG".into());
+            }
+            let addr = if spec.local_address.trim().is_empty() {
+                "10.8.1.2/32"
+            } else {
+                spec.local_address.trim()
+            };
+            let mtu = if spec.mtu == 0 { 1280 } else { spec.mtu.clamp(1200, 1500) };
+            let jc = if spec.awg_jc == 0 { 5 } else { spec.awg_jc };
+            let jmin = if spec.awg_jmin == 0 { 40 } else { spec.awg_jmin };
+            let jmax = if spec.awg_jmax <= jmin { jmin + 30 } else { spec.awg_jmax };
+            let s1 = if spec.awg_s1 == 0 { 30 } else { spec.awg_s1 };
+            let s2 = if spec.awg_s2 == 0 { 40 } else { spec.awg_s2 };
+            let h1 = if spec.awg_h1 == 0 { 104729 } else { spec.awg_h1 };
+            let h2 = if spec.awg_h2 == 0 { 209441 } else { spec.awg_h2 };
+            let h3 = if spec.awg_h3 == 0 { 314159 } else { spec.awg_h3 };
+            let h4 = if spec.awg_h4 == 0 { 418879 } else { spec.awg_h4 };
+            let params = [
+                format!("publickey={}", urlencoding::encode(pub_k)),
+                format!("address={}", urlencoding::encode(addr)),
+                format!("mtu={mtu}"),
+                format!("jc={jc}"),
+                format!("jmin={jmin}"),
+                format!("jmax={jmax}"),
+                format!("s1={s1}"),
+                format!("s2={s2}"),
+                format!("h1={h1}"),
+                format!("h2={h2}"),
+                format!("h3={h3}"),
+                format!("h4={h4}"),
+            ];
+            let uri = format!(
+                "amneziawg://{}@{}:{}?{}#{}",
+                urlencoding::encode(priv_k),
+                bhost,
+                spec.port,
+                params.join("&"),
+                urlencoding::encode(&label)
+            );
+            let native_conf = format!(
+                "[Interface]\nPrivateKey = {priv_k}\nAddress = {addr}\nDNS = 1.1.1.1\nMTU = {mtu}\nJc = {jc}\nJmin = {jmin}\nJmax = {jmax}\nS1 = {s1}\nS2 = {s2}\nH1 = {h1}\nH2 = {h2}\nH3 = {h3}\nH4 = {h4}\n\n[Peer]\nPublicKey = {pub_k}\nEndpoint = {bhost}:{}\nAllowedIPs = 0.0.0.0/0, ::/0\nPersistentKeepalive = 25\n",
+                spec.port
+            );
+            (uri, native_conf)
+        }
         other => return Err(format!("Unsupported builder protocol: {other}")),
     };
 

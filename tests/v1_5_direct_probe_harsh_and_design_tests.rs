@@ -142,7 +142,7 @@ fn test_v1_5_ui_overhaul_and_human_copywriting_audit() {
     let css = include_str!("../src/ui/styles.css");
     let js = include_str!("../src/ui/app.js");
 
-    assert!(html.contains("<title>Echelon v2.1.0-pre</title>"));
+    assert!(html.contains("<title>Echelon v2.2.0</title>"));
     assert!(html.contains("id=\"vpnDirectProbeChk\""));
     assert!(html.contains("id=\"vpnHarshModeChk\""));
     assert!(html.contains("id=\"vpnEgressBadge\""));

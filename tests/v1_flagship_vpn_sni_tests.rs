@@ -52,6 +52,7 @@ fn test_v1_sni_spoof_clash_singbox_and_xray() {
         allow_insecure: true,
         apply_to_masque: true,
         apply_to_proxies: true,
+        ..Default::default()
     };
 
     // 1. Clash YAML
