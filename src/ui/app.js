@@ -374,6 +374,33 @@
       viaVpn: "دریافت از طریق VPN فعال",
       directProbeLbl: "تست مستقیم (عبور از پروکسی و VPN فعال)",
       harshModeLbl: "حالت اینترنت محدود (DoH و اسکن چندمرحله‌ای)",
+      depthSimple: "ساده",
+      depthGuided: "راهنما",
+      depthExpert: "حرفه‌ای",
+      wizTitle: "ساخت سریع بر اساس نیاز (Intent Studio)",
+      wizSub: "بدون نیاز به دانش فنی، هدف و کشور دلخواه را انتخاب کنید تا بهترین پروتکل، ادبلاکر و ضد-DPI خودکار ساخته شود.",
+      wizReset: "ریست",
+      wizGoalGaming: "گیمینگ و پینگ پایین",
+      wizGoalGamingSub: "مسیر سریع UDP/QUIC با کمترین جیتر",
+      wizGoalAi: "هوش مصنوعی و برنامه‌نویسی",
+      wizGoalAiSub: "آی‌پی ثابت و تمیز برای ابزارهای AI و Git",
+      wizGoalStream: "استریم و دانلود پرسرعت",
+      wizGoalStreamSub: "پهنای باند پایدار با اتصال موازی",
+      wizGoalPrivacy: "حریم خصوصی و ادبلاکر",
+      wizGoalPrivacySub: "مسدودسازی مخفی تبلیغات و ضدنشت DNS",
+      wizGoalShare: "اشتراک روی موبایل",
+      wizGoalShareSub: "آماده‌سازی لینک و QR برای گوشی",
+      wizCountryLbl: "کشور خروجی:",
+      wizAutoCc: "خودکار (سریع‌ترین)",
+      wizAdblock: "ادبلاکر مخفی (Stealth)",
+      wizDirectDom: "عبور مستقیم سایت‌های داخلی",
+      wizWholeSys: "فعال‌سازی کل سیستم (TUN)",
+      wizStealth: "سپر ضد-DPI هوشمند",
+      wizSynthBtn: "ساخت تنظیمات بهینه",
+      wizSynthConnBtn: "ساخت و اتصال فوری",
+      latSimpleTitle: "بررسی یک‌کلیکی سلامت اینترنت",
+      latSimpleSub: "بررسی سریع دسترسی، اختلال DNS/TLS و وضعیت اتصال بدون گزینه‌های پیچیده.",
+      latQuickHealthBtn: "بررسی سلامت اتصال من",
     },
     en: {
       appSub: "Network Tunnel & Routing Client",
@@ -646,6 +673,33 @@
       viaVpn: "Fetch via Active VPN",
       directProbeLbl: "Direct Test (Bypass System Proxy & VPN)",
       harshModeLbl: "Restricted Network Mode (DoH & Multi-Pass)",
+      depthSimple: "Simple",
+      depthGuided: "Guided",
+      depthExpert: "Expert",
+      wizTitle: "Goal-Based Composer (Intent Studio)",
+      wizSub: "Pick your goal and desired country—no protocol expertise needed—and Echelon synthesizes optimal stealth routing, ad-blocking, and configs.",
+      wizReset: "Reset",
+      wizGoalGaming: "Gaming & Low Ping",
+      wizGoalGamingSub: "Fast UDP/QUIC path with minimal jitter",
+      wizGoalAi: "AI & Dev Tools",
+      wizGoalAiSub: "Clean, stable exit IP for AI & Git",
+      wizGoalStream: "Streaming & Downloads",
+      wizGoalStreamSub: "Sustained throughput with parallel sockets",
+      wizGoalPrivacy: "Privacy & AdBlock",
+      wizGoalPrivacySub: "Stealth ad filtering & DNS leak shield",
+      wizGoalShare: "Share to Phone",
+      wizGoalShareSub: "Ready-to-scan links & QR bundles",
+      wizCountryLbl: "Exit Country:",
+      wizAutoCc: "Auto (Fastest)",
+      wizAdblock: "Stealth AdBlock",
+      wizDirectDom: "Bypass Domestic Sites",
+      wizWholeSys: "Whole-System TUN Mode",
+      wizStealth: "Smart Anti-DPI Shield",
+      wizSynthBtn: "Synthesize Optimal Setup",
+      wizSynthConnBtn: "Synthesize & Connect",
+      latSimpleTitle: "One-Click Connection Health Check",
+      latSimpleSub: "Fast check for reachability, DNS/TLS interference, and tunnel readiness without technical knobs.",
+      latQuickHealthBtn: "Check My Connection Health",
     },
   };
 
@@ -781,7 +835,7 @@
       el.textContent = t(el.getAttribute("data-i18n"));
     });
     if (typeof vpnState !== "undefined" && vpnState.status) applyVpnStatus(vpnState.status);
-    requestAnimationFrame(() => document.querySelectorAll(".sub-nav, .seg-tabs").forEach((c) => {
+    requestAnimationFrame(() => document.querySelectorAll(".sub-nav, .seg-tabs, .depth-switcher").forEach((c) => {
       if (typeof updatePillGlide === "function") updatePillGlide(c);
     }));
   }
@@ -1409,6 +1463,9 @@
     closeMobileDrawer();
     if (tab === "settings") loadDiagnostics();
     if (tab === "vpn") { refreshVpnStatus(); loadRegionsStatus(); }
+    requestAnimationFrame(() => document.querySelectorAll(".sub-nav, .seg-tabs, .depth-switcher").forEach((c) => {
+      if (typeof updatePillGlide === "function") updatePillGlide(c);
+    }));
   }
 
   async function renderQrSvg(text, boxEl) {
@@ -5818,7 +5875,7 @@
 
   // ── v2.2.0 Tactile Physics Motion Engine (10 Micro-Interactions) ──────────
   let lastMotionTrigger = null;
-  const reducedMotionMq = () => window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const reducedMotionMq = () => document.documentElement.dataset.appearance === "static";
 
   function loadFavServers() {
     try {
@@ -5846,16 +5903,20 @@
 
   function spawnHeartSparks(btn) {
     if (reducedMotionMq()) return;
-    const angles = [0, 60, 120, 180, 240, 300];
-    angles.forEach((deg) => {
+    const ring = document.createElement("span");
+    ring.className = "lh-ring";
+    btn.appendChild(ring);
+    setTimeout(() => ring.remove(), 520);
+    const angles = [0, 36, 72, 108, 144, 180, 216, 252, 288, 324];
+    angles.forEach((deg, idx) => {
       const s = document.createElement("span");
       s.className = "lh-spark";
       const rad = (deg * Math.PI) / 180;
-      const dist = 14 + Math.random() * 6;
+      const dist = (idx % 2 === 0 ? 18 : 13) + Math.random() * 6;
       s.style.setProperty("--sx", `${Math.cos(rad) * dist}px`);
       s.style.setProperty("--sy", `${Math.sin(rad) * dist}px`);
       btn.appendChild(s);
-      setTimeout(() => s.remove(), 500);
+      setTimeout(() => s.remove(), 540);
     });
   }
 
@@ -5905,23 +5966,38 @@
     let rafId = 0;
     let startTs = 0;
     let fired = false;
+    const origText = btn.textContent;
 
     const reset = () => {
       if (rafId) cancelAnimationFrame(rafId);
       rafId = 0;
       startTs = 0;
-      btn.classList.remove("holding");
+      btn.classList.remove("holding", "holding-hot");
       btn.style.setProperty("--hold-p", "0");
+      if (!fired && btn.dataset.holdLabel === "active") {
+        btn.textContent = origText;
+        delete btn.dataset.holdLabel;
+      }
     };
 
     const tick = (now) => {
       const p = Math.min(1, (now - startTs) / durationMs);
       btn.style.setProperty("--hold-p", p.toFixed(3));
+      btn.classList.toggle("holding-hot", p >= 0.65);
+      if (origText) {
+        btn.dataset.holdLabel = "active";
+        btn.textContent = `${origText} ${Math.round(p * 100)}%`;
+      }
       if (p >= 1 && !fired) {
         fired = true;
         reset();
+        btn.textContent = "✓";
         btn.classList.add("confirmed");
-        setTimeout(() => btn.classList.remove("confirmed"), 520);
+        setTimeout(() => {
+          btn.classList.remove("confirmed");
+          if (origText) btn.textContent = origText;
+          delete btn.dataset.holdLabel;
+        }, 560);
         onConfirm();
         return;
       }
@@ -5950,20 +6026,71 @@
 
   function initMagneticButtons() {
     if (reducedMotionMq()) return;
+    const springs = new WeakMap();
+    const active = new Set();
+    let rafId = 0;
+
+    const getSpring = (el) => {
+      let s = springs.get(el);
+      if (!s) {
+        s = { x: 0, y: 0, tx: 0, ty: 0, vx: 0, vy: 0, s: 1, ts: 1 };
+        springs.set(el, s);
+      }
+      return s;
+    };
+
+    const step = () => {
+      active.forEach((el) => {
+        const sp = getSpring(el);
+        const k = 0.22;
+        const d = 0.72;
+        sp.vx = (sp.vx + (sp.tx - sp.x) * k) * d;
+        sp.vy = (sp.vy + (sp.ty - sp.y) * k) * d;
+        sp.x += sp.vx;
+        sp.y += sp.vy;
+        sp.s += (sp.ts - sp.s) * 0.2;
+        el.style.setProperty("--mag-x", `${sp.x.toFixed(2)}px`);
+        el.style.setProperty("--mag-y", `${sp.y.toFixed(2)}px`);
+        el.style.setProperty("--mag-s", sp.s.toFixed(3));
+        const inner = el.querySelector(".mag-inner");
+        if (inner) {
+          inner.style.transform = `translate3d(${(sp.x * 0.4).toFixed(2)}px, ${(sp.y * 0.4).toFixed(2)}px, 0)`;
+        }
+        if (
+          Math.abs(sp.tx - sp.x) < 0.04 &&
+          Math.abs(sp.ty - sp.y) < 0.04 &&
+          Math.abs(sp.vx) < 0.04 &&
+          Math.abs(sp.vy) < 0.04 &&
+          Math.abs(sp.ts - sp.s) < 0.005
+        ) {
+          if (sp.tx === 0 && sp.ty === 0) active.delete(el);
+        }
+      });
+      rafId = active.size ? requestAnimationFrame(step) : 0;
+    };
+
     document.addEventListener("pointermove", (e) => {
       const el = e.target.closest(".btn.magnetic, .btn.primary, .vpn-orb");
       if (!el) return;
       const r = el.getBoundingClientRect();
-      const dx = (e.clientX - (r.left + r.width / 2)) * 0.14;
-      const dy = (e.clientY - (r.top + r.height / 2)) * 0.14;
-      el.style.setProperty("--mag-x", `${Math.max(-6, Math.min(6, dx)).toFixed(2)}px`);
-      el.style.setProperty("--mag-y", `${Math.max(-5, Math.min(5, dy)).toFixed(2)}px`);
+      const dx = (e.clientX - (r.left + r.width / 2)) * 0.22;
+      const dy = (e.clientY - (r.top + r.height / 2)) * 0.22;
+      const sp = getSpring(el);
+      sp.tx = Math.max(-9, Math.min(9, dx));
+      sp.ty = Math.max(-7, Math.min(7, dy));
+      sp.ts = el.classList.contains("vpn-orb") ? 1.03 : 1.02;
+      active.add(el);
+      if (!rafId) rafId = requestAnimationFrame(step);
     }, { passive: true });
     document.addEventListener("pointerout", (e) => {
       const el = e.target.closest(".btn.magnetic, .btn.primary, .vpn-orb");
       if (el && !el.contains(e.relatedTarget)) {
-        el.style.setProperty("--mag-x", "0px");
-        el.style.setProperty("--mag-y", "0px");
+        const sp = getSpring(el);
+        sp.tx = 0;
+        sp.ty = 0;
+        sp.ts = 1;
+        active.add(el);
+        if (!rafId) rafId = requestAnimationFrame(step);
       }
     }, { passive: true });
   }
@@ -5990,10 +6117,10 @@
   }
 
   function initPillGlide() {
-    const selectors = ".sub-nav, .seg-tabs";
+    const selectors = ".sub-nav, .seg-tabs, .depth-switcher";
     document.querySelectorAll(selectors).forEach((c) => updatePillGlide(c));
     document.addEventListener("click", (e) => {
-      const btn = e.target.closest(".sub-nav > button, .seg-tabs > button");
+      const btn = e.target.closest(".sub-nav > button, .seg-tabs > button, .depth-switcher > button");
       if (!btn) return;
       const box = btn.parentElement;
       requestAnimationFrame(() => updatePillGlide(box));
@@ -6037,28 +6164,50 @@
         bar.className = "btn-prog-bar";
         btn.prepend(bar);
       }
+      let pctEl = btn.querySelector(".btn-prog-pct");
+      if (!pctEl) {
+        pctEl = document.createElement("span");
+        pctEl.className = "btn-prog-pct";
+        pctEl.textContent = "12%";
+        btn.appendChild(pctEl);
+      }
       btn.disabled = true;
     },
     update(btn, pct) {
       if (!btn) return;
-      btn.style.setProperty("--btn-prog", String(Math.max(0, Math.min(100, pct))));
+      const v = Math.round(Math.max(0, Math.min(100, pct)));
+      btn.style.setProperty("--btn-prog", String(v));
+      const pctEl = btn.querySelector(".btn-prog-pct");
+      if (pctEl) pctEl.textContent = `${v}%`;
     },
     finish(btn, ok = true) {
       if (!btn) return;
       btn.style.setProperty("--btn-prog", "100");
+      const pctEl = btn.querySelector(".btn-prog-pct");
+      if (pctEl) pctEl.remove();
       btn.classList.add(ok ? "btn-prog-done" : "btn-prog-err");
+      if (ok && !btn.querySelector(".btn-prog-check")) {
+        const chk = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+        chk.setAttribute("viewBox", "0 0 24 24");
+        chk.setAttribute("class", "btn-prog-check");
+        chk.setAttribute("aria-hidden", "true");
+        chk.innerHTML = `<path d="M5 13l4 4L19 7" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>`;
+        btn.appendChild(chk);
+      }
       setTimeout(() => {
         btn.classList.remove("btn-progress-active", "btn-prog-done", "btn-prog-err");
         btn.querySelector(".btn-prog-bar")?.remove();
+        btn.querySelector(".btn-prog-pct")?.remove();
+        btn.querySelector(".btn-prog-check")?.remove();
         btn.style.removeProperty("--btn-prog");
         btn.disabled = false;
-      }, 650);
+      }, 680);
     },
   };
 
   function openOriginAware(panelEl, triggerEl) {
     if (!panelEl || reducedMotionMq()) return;
-    const tr = triggerEl || lastMotionTrigger;
+    const tr = triggerEl || lastMotionTrigger || $("cmdPaletteBtn");
     if (tr && typeof tr.getBoundingClientRect === "function") {
       const a = tr.getBoundingClientRect();
       const b = panelEl.getBoundingClientRect();
@@ -6072,10 +6221,14 @@
   }
 
   function initSearchExpand() {
-    document.querySelectorAll(".search-expand-wrap input").forEach((inp) => {
-      const wrap = inp.closest(".search-expand-wrap");
-      const sync = () => wrap?.classList.toggle("has-value", !!inp.value.trim());
+    document.querySelectorAll(".search-expand-wrap").forEach((wrap) => {
+      const inp = wrap.querySelector("input");
+      if (!inp) return;
+      const sync = () => wrap.classList.toggle("has-value", !!inp.value.trim());
       inp.addEventListener("input", sync);
+      wrap.addEventListener("click", (e) => {
+        if (!e.target.closest(".search-clear-btn")) inp.focus();
+      });
       sync();
     });
     document.querySelectorAll(".search-clear-btn").forEach((btn) => {
@@ -6091,14 +6244,42 @@
 
   function initVelocityTilt() {
     if (reducedMotionMq()) return;
+    const selector = ".kpi-card, .goal-card, .forensic-card, .vpn-hero-card, .srv-card";
+    const springs = new WeakMap();
+    const active = new Set();
+    let rafId = 0;
     let lastX = 0, lastY = 0, lastT = performance.now();
+
+    const getS = (el) => {
+      let s = springs.get(el);
+      if (!s) {
+        s = { rx: 0, ry: 0, trx: 0, try_: 0 };
+        springs.set(el, s);
+      }
+      return s;
+    };
+
+    const step = () => {
+      active.forEach((el) => {
+        const s = getS(el);
+        s.rx += (s.trx - s.rx) * 0.18;
+        s.ry += (s.try_ - s.ry) * 0.18;
+        el.style.setProperty("--card-rx", `${s.rx.toFixed(2)}deg`);
+        el.style.setProperty("--card-ry", `${s.ry.toFixed(2)}deg`);
+        if (Math.abs(s.trx - s.rx) < 0.05 && Math.abs(s.try_ - s.ry) < 0.05 && s.trx === 0 && s.try_ === 0) {
+          active.delete(el);
+        }
+      });
+      rafId = active.size ? requestAnimationFrame(step) : 0;
+    };
+
     document.addEventListener("pointermove", (e) => {
-      const card = e.target.closest(".kpi-card, .forensic-card");
+      const card = e.target.closest(selector);
       if (!card) return;
       const now = performance.now();
       const dt = Math.max(8, now - lastT);
-      const vx = Math.max(-2, Math.min(2, (e.clientX - lastX) / dt));
-      const vy = Math.max(-2, Math.min(2, (e.clientY - lastY) / dt));
+      const vx = Math.max(-2.5, Math.min(2.5, (e.clientX - lastX) / dt));
+      const vy = Math.max(-2.5, Math.min(2.5, (e.clientY - lastY) / dt));
       lastX = e.clientX;
       lastY = e.clientY;
       lastT = now;
@@ -6106,18 +6287,24 @@
       const nx = (e.clientX - r.left) / Math.max(1, r.width) - 0.5;
       const ny = (e.clientY - r.top) / Math.max(1, r.height) - 0.5;
       card.classList.add("vel-tilt-active");
-      card.style.setProperty("--card-rx", `${(-ny * 4.2 - vy * 2.1).toFixed(2)}deg`);
-      card.style.setProperty("--card-ry", `${(nx * 4.2 + vx * 2.1).toFixed(2)}deg`);
+      const s = getS(card);
+      s.trx = -ny * 7.5 - vy * 2.8;
+      s.try_ = nx * 7.5 + vx * 2.8;
       card.style.setProperty("--vel-glare-x", `${((nx + 0.5) * 100).toFixed(1)}%`);
       card.style.setProperty("--vel-glare-y", `${((ny + 0.5) * 100).toFixed(1)}%`);
       card.style.setProperty("--vel-glare-o", "1");
+      active.add(card);
+      if (!rafId) rafId = requestAnimationFrame(step);
     }, { passive: true });
     document.addEventListener("pointerout", (e) => {
-      const card = e.target.closest(".kpi-card, .forensic-card");
+      const card = e.target.closest(selector);
       if (card && !card.contains(e.relatedTarget)) {
-        card.style.setProperty("--card-rx", "0deg");
-        card.style.setProperty("--card-ry", "0deg");
+        const s = getS(card);
+        s.trx = 0;
+        s.try_ = 0;
         card.style.setProperty("--vel-glare-o", "0");
+        active.add(card);
+        if (!rafId) rafId = requestAnimationFrame(step);
       }
     }, { passive: true });
   }
@@ -6178,6 +6365,213 @@
     }
   }
 
+  const DEPTH_RANK = { simple: 0, guided: 1, expert: 2 };
+
+  function applyWorkspaceDepth(tabKey, depth) {
+    const d = Object.prototype.hasOwnProperty.call(DEPTH_RANK, depth) ? depth : "guided";
+    const section = document.getElementById(`tab-${tabKey}`);
+    if (!section) return;
+    section.dataset.depth = d;
+    try { localStorage.setItem(`echelon_depth_${tabKey}`, d); } catch {}
+    const seg = section.querySelector(`.depth-switcher[data-depth-tab="${tabKey}"]`);
+    if (seg) {
+      seg.querySelectorAll("button[data-depth]").forEach((b) => {
+        const active = b.dataset.depth === d;
+        b.classList.toggle("active", active);
+        b.setAttribute("aria-selected", active ? "true" : "false");
+      });
+      requestAnimationFrame(() => updatePillGlide(seg));
+    }
+    const rank = DEPTH_RANK[d];
+    section.querySelectorAll("[data-min-depth]").forEach((el) => {
+      const req = DEPTH_RANK[el.dataset.minDepth] ?? 0;
+      el.classList.toggle("depth-hidden", rank < req);
+    });
+    section.querySelectorAll("[data-max-depth]").forEach((el) => {
+      const max = DEPTH_RANK[el.dataset.maxDepth] ?? 2;
+      el.classList.toggle("depth-hidden", rank > max);
+    });
+    const subNav = section.querySelector(".sub-nav");
+    if (subNav) {
+      const curActive = subNav.querySelector("button.active[data-subnav]");
+      if (curActive && curActive.classList.contains("depth-hidden")) {
+        const firstVisible = subNav.querySelector("button[data-subnav]:not(.depth-hidden)");
+        if (firstVisible) firstVisible.click();
+      }
+      requestAnimationFrame(() => updatePillGlide(subNav));
+    }
+    handoffReveal(section);
+  }
+
+  function initDepthSwitchers() {
+    document.querySelectorAll(".depth-switcher[data-depth-tab]").forEach((seg) => {
+      const tabKey = seg.dataset.depthTab;
+      let saved = "guided";
+      try {
+        const raw = localStorage.getItem(`echelon_depth_${tabKey}`);
+        if (raw && Object.prototype.hasOwnProperty.call(DEPTH_RANK, raw)) saved = raw;
+      } catch {}
+      applyWorkspaceDepth(tabKey, saved);
+      seg.addEventListener("click", (e) => {
+        const btn = e.target.closest("button[data-depth]");
+        if (!btn) return;
+        applyWorkspaceDepth(tabKey, btn.dataset.depth);
+      });
+    });
+  }
+
+  function initGoalWizard() {
+    const grid = $("wizardGoalGrid");
+    const ccBar = $("wizardCountryBar");
+    const resBox = $("wizardResultBox");
+    const synthBtn = $("wizardSynthesizeBtn");
+    const synthConnBtn = $("wizardSynthesizeConnectBtn");
+    const resetBtn = $("wizardResetBtn");
+    if (!grid) return;
+
+    const getGoals = () => [...grid.querySelectorAll(".goal-card.active")].map((c) => c.dataset.goal);
+    const getCc = () => {
+      const active = ccBar?.querySelector("button.active");
+      return active ? (active.dataset.wizCc || "") : "";
+    };
+
+    const loadFavGoals = () => {
+      try { return new Set(JSON.parse(localStorage.getItem("echelon_fav_goals") || "[]")); }
+      catch { return new Set(); }
+    };
+    const saveFavGoals = (set) => {
+      try { localStorage.setItem("echelon_fav_goals", JSON.stringify([...set])); } catch {}
+    };
+
+    const favGoals = loadFavGoals();
+    grid.querySelectorAll(".liquid-heart-btn[data-goal-fav]").forEach((hb) => {
+      const id = hb.dataset.goalFav;
+      const sync = (liked) => {
+        hb.classList.toggle("liked", liked);
+        hb.setAttribute("aria-pressed", liked ? "true" : "false");
+        const ico = hb.querySelector(".lh-icon");
+        if (ico) ico.textContent = liked ? "♥" : "♡";
+      };
+      sync(favGoals.has(id));
+      hb.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const set = loadFavGoals();
+        const liked = !set.has(id);
+        if (liked) set.add(id); else set.delete(id);
+        saveFavGoals(set);
+        sync(liked);
+        if (liked) {
+          hb.classList.remove("pop");
+          void hb.offsetWidth;
+          hb.classList.add("pop");
+          spawnHeartSparks(hb);
+        }
+      });
+    });
+
+    grid.querySelectorAll(".goal-card").forEach((card) => {
+      const toggle = () => {
+        card.classList.toggle("active");
+        if (!getGoals().length) card.classList.add("active");
+      };
+      card.addEventListener("click", (e) => {
+        if (e.target.closest(".liquid-heart-btn")) return;
+        toggle();
+      });
+      card.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          toggle();
+        }
+      });
+    });
+
+    if (ccBar) {
+      ccBar.addEventListener("click", (e) => {
+        const btn = e.target.closest("button[data-wiz-cc]");
+        if (!btn) return;
+        ccBar.querySelectorAll("button").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+      });
+    }
+
+    const runSynthesis = async (btn, autoConnect) => {
+      const payload = {
+        goals: getGoals(),
+        country: getCc() || "",
+        adblock: $("wizAdblockChk") ? $("wizAdblockChk").checked : true,
+        direct_domestic: $("wizDirectDomChk") ? $("wizDirectDomChk").checked : true,
+        whole_system: $("wizWholeSysChk") ? $("wizWholeSysChk").checked : false,
+        stealth_shield: $("wizStealthChk") ? $("wizStealthChk").checked : true,
+        target_device: "pc",
+      };
+      btnProgress.start(btn);
+      try {
+        btnProgress.update(btn, 40);
+        const data = await api("/api/wizard/synthesize", {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+        btnProgress.update(btn, 88);
+        if (resBox) {
+          const isFa = state.lang === "fa";
+          const sum = isFa ? data.summary_fa : data.summary_en;
+          const ccLabel = payload.country || (isFa ? "خودکار" : "Auto");
+          resBox.innerHTML = `<div class="row" style="justify-content:space-between;flex-wrap:wrap;gap:6px"><strong>${esc(sum || "Optimal profile synthesized")}</strong><span class="badge ok mono">Score ${esc(String(data.validation_score ?? 100))}/100</span></div><div class="row" style="gap:6px;flex-wrap:wrap;margin-top:6px"><span class="badge subtle mono">${esc(data.recommended_routing_mode || "balanced")}</span><span class="badge subtle mono">Exit: ${esc(ccLabel)}</span><span class="badge subtle mono">Links: ${esc(String(data.server_links_count ?? 0))}</span><span class="badge subtle mono">${esc(data.recommended_tunnel_mode || (payload.whole_system ? "tun" : "system_proxy"))}</span></div>`;
+          resBox.hidden = false;
+          handoffReveal(resBox);
+        }
+        btnProgress.finish(btn, true);
+        toast(autoConnect ? "Synthesized & triggering connect ✓" : "Optimal setup synthesized ✓");
+        if (autoConnect && $("vpnPowerOrb") && $("vpnPowerOrb").dataset.state === "disconnected") {
+          $("vpnPowerOrb").click();
+        }
+      } catch (e) {
+        btnProgress.finish(btn, false);
+        toast(e.message, true);
+      }
+    };
+
+    if (synthBtn) synthBtn.addEventListener("click", () => runSynthesis(synthBtn, false));
+    if (synthConnBtn) synthConnBtn.addEventListener("click", () => runSynthesis(synthConnBtn, true));
+
+    if (resetBtn) {
+      attachHoldToConfirm(resetBtn, () => {
+        grid.querySelectorAll(".goal-card").forEach((c, idx) => c.classList.toggle("active", idx === 0));
+        if (ccBar) {
+          ccBar.querySelectorAll("button").forEach((b, idx) => b.classList.toggle("active", idx === 0));
+        }
+        if ($("wizAdblockChk")) $("wizAdblockChk").checked = true;
+        if ($("wizDirectDomChk")) $("wizDirectDomChk").checked = true;
+        if ($("wizWholeSysChk")) $("wizWholeSysChk").checked = false;
+        if ($("wizStealthChk")) $("wizStealthChk").checked = true;
+        if (resBox) resBox.hidden = true;
+        toast("Goal Composer reset ✓");
+      }, 750);
+    }
+
+    if ($("latQuickHealthBtn")) {
+      $("latQuickHealthBtn").addEventListener("click", async () => {
+        const btn = $("latQuickHealthBtn");
+        const out = $("latQuickHealthStatus");
+        btnProgress.start(btn);
+        try {
+          btnProgress.update(btn, 50);
+          const res = await api("/api/network/isp-forensics", { method: "POST", body: "{}" });
+          const rep = res.report;
+          btnProgress.update(btn, 95);
+          if (out && rep) {
+            out.innerHTML = `<span class="badge ${rep.dns_poisoned ? "err" : "ok"}">DNS: ${rep.dns_poisoned ? "Hijacked" : "Clean"}</span> <span class="badge ${rep.quic_blocked ? "warn" : "ok"}">QUIC: ${rep.quic_blocked ? "Blocked" : "Open"}</span> <span class="badge subtle mono">Ratio: ${rep.throttling_ratio ?? "—"}×</span>`;
+          }
+          btnProgress.finish(btn, true);
+        } catch (e) {
+          btnProgress.finish(btn, false);
+          if (out) out.textContent = e.message;
+        }
+      });
+    }
+  }
+
   function initMotionPhysics() {
     document.addEventListener("pointerdown", (e) => {
       const btn = e.target.closest("button, .nav-btn, .chip-btn");
@@ -6189,6 +6583,8 @@
     initSearchExpand();
     initVelocityTilt();
     initForensicsUi();
+    initDepthSwitchers();
+    initGoalWizard();
   }
 
   init().catch((e) => {

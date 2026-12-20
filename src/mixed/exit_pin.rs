@@ -858,3 +858,639 @@ pub fn infer_country_from_text(text: &str) -> Option<(String, String, String)> {
     }
     None
 }
+
+// ── v3.0.0 High-Throughput Compiled Route Engine & Goal Synthesis ───────────
+
+/// Pre-compiled O(labels) / O(1) route simulator for batch evaluations.
+pub struct CompiledRouteEngine {
+    settings: MixedSettings,
+    has_masque: bool,
+    exact_custom: std::collections::HashMap<String, usize>,
+    suffix_custom: std::collections::HashMap<String, usize>,
+    keyword_custom: Vec<(String, usize)>,
+    cidr_custom: Vec<(std::net::IpAddr, u8, String, usize)>,
+    pin_suffixes: HashSet<String>,
+    whitelist_suffixes: HashSet<String>,
+    bait_suffixes: HashSet<String>,
+    block_suffixes: HashSet<String>,
+    blacklist_suffixes: HashSet<String>,
+    domestic_suffixes: HashSet<&'static str>,
+    exit_label: Option<(String, String)>, // (country_code, full_hop_label)
+    psiphon_primary: bool,
+    psiphon_fallback: bool,
+    psiphon_is_local: bool,
+    psiphon_region: String,
+    psiphon_hop: String,
+}
+
+fn suffix_set_hit(host: &str, set: &HashSet<String>) -> Option<String> {
+    if set.is_empty() {
+        return None;
+    }
+    if set.contains(host) {
+        return Some(host.to_string());
+    }
+    let mut rest = host;
+    while let Some(dot) = rest.find('.') {
+        rest = &rest[dot + 1..];
+        if set.contains(rest) {
+            return Some(rest.to_string());
+        }
+    }
+    None
+}
+
+fn suffix_map_hit(host: &str, map: &std::collections::HashMap<String, usize>) -> Option<usize> {
+    if map.is_empty() {
+        return None;
+    }
+    if let Some(&idx) = map.get(host) {
+        return Some(idx);
+    }
+    let mut best: Option<usize> = None;
+    let mut rest = host;
+    while let Some(dot) = rest.find('.') {
+        rest = &rest[dot + 1..];
+        if let Some(&idx) = map.get(rest) {
+            best = Some(match best {
+                Some(b) => b.min(idx),
+                None => idx,
+            });
+        }
+    }
+    best
+}
+
+fn static_suffix_hit(host: &str, set: &HashSet<&'static str>) -> bool {
+    if set.is_empty() {
+        return false;
+    }
+    if set.contains(host) {
+        return true;
+    }
+    let mut rest = host;
+    while let Some(dot) = rest.find('.') {
+        rest = &rest[dot + 1..];
+        if set.contains(rest) {
+            return true;
+        }
+    }
+    false
+}
+
+impl CompiledRouteEngine {
+    pub fn new(settings: &MixedSettings, lantern: &LanternPayload, has_masque: bool) -> Self {
+        let mut exact_custom = std::collections::HashMap::new();
+        let mut suffix_custom = std::collections::HashMap::new();
+        let mut keyword_custom = Vec::new();
+        let mut cidr_custom = Vec::new();
+
+        for (idx, rule) in settings.custom_rules.iter().enumerate() {
+            if !rule.enabled {
+                continue;
+            }
+            let v = rule.value.trim().to_ascii_lowercase();
+            if v.is_empty() {
+                continue;
+            }
+            match rule.match_type.as_str() {
+                "domain" => {
+                    exact_custom.entry(v).or_insert(idx);
+                }
+                "domain_suffix" => {
+                    suffix_custom.entry(v).or_insert(idx);
+                }
+                "domain_keyword" => {
+                    keyword_custom.push((v, idx));
+                }
+                "ip_cidr" => {
+                    if let Some((ip_s, pref_s)) = v.split_once('/') {
+                        if let (Ok(ip), Ok(pref)) =
+                            (ip_s.trim().parse::<std::net::IpAddr>(), pref_s.trim().parse::<u8>())
+                        {
+                            cidr_custom.push((ip, pref, v.clone(), idx));
+                        }
+                    } else if let Ok(ip) = v.parse::<std::net::IpAddr>() {
+                        let pref = if ip.is_ipv4() { 32 } else { 128 };
+                        cidr_custom.push((ip, pref, v.clone(), idx));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut pin_suffixes = HashSet::new();
+        if settings.exit_pin.enabled {
+            for svc in &settings.exit_pin.services {
+                let s = svc.trim().to_ascii_lowercase();
+                if s == "google" || s == "gemini" {
+                    for d in GOOGLE_DOMAINS {
+                        pin_suffixes.insert((*d).to_ascii_lowercase());
+                    }
+                }
+                if s == "antigravity" {
+                    for d in ANTIGRAVITY_DOMAINS {
+                        pin_suffixes.insert((*d).to_ascii_lowercase());
+                    }
+                }
+            }
+            for d in &settings.exit_pin.custom_domains {
+                let clean = d.trim().to_ascii_lowercase();
+                if !clean.is_empty() {
+                    pin_suffixes.insert(clean);
+                }
+            }
+        }
+
+        let mut whitelist_suffixes = HashSet::new();
+        let mut bait_suffixes = HashSet::new();
+        let mut block_suffixes = HashSet::new();
+        let mut blacklist_suffixes = HashSet::new();
+
+        if settings.ad_block {
+            for w in &settings.adblock.custom_whitelist {
+                let clean = w.trim().to_ascii_lowercase();
+                if !clean.is_empty() {
+                    whitelist_suffixes.insert(clean);
+                }
+            }
+            if settings.adblock.anti_adblock_bypass && settings.adblock.mode != "strict" {
+                for &d in crate::mixed::adblock::ANTI_ADBLOCK_BAIT_DOMAINS {
+                    bait_suffixes.insert(d.to_ascii_lowercase());
+                }
+            }
+            for d in [
+                "doubleclick.net",
+                "googlesyndication.com",
+                "googleadservices.com",
+                "adservice.google.com",
+            ] {
+                block_suffixes.insert(d.to_string());
+            }
+            if settings.adblock.providers.iter().any(|p| p == "iran_persian_ads") {
+                for &d in crate::mixed::adblock::PERSIAN_AD_DOMAINS {
+                    block_suffixes.insert(d.to_ascii_lowercase());
+                }
+            }
+            if settings.adblock.providers.iter().any(|p| p == "telemetry_spy") {
+                for &d in crate::mixed::adblock::TELEMETRY_DOMAINS {
+                    block_suffixes.insert(d.to_ascii_lowercase());
+                }
+            }
+            for b in &settings.adblock.custom_blacklist {
+                let clean = b.trim().to_ascii_lowercase();
+                if !clean.is_empty() {
+                    blacklist_suffixes.insert(clean);
+                }
+            }
+        }
+
+        let mut domestic_suffixes = HashSet::new();
+        if settings.routing_mode == "bypass_local" || settings.routing_mode == "rule" {
+            if settings.masque.region == "ir" {
+                for d in ["digikala.com", "aparat.com", "shaparak.ir", "snapp.ir"] {
+                    domestic_suffixes.insert(d);
+                }
+            } else if settings.masque.region == "cn" {
+                for d in ["baidu.com", "qq.com", "taobao.com", "bilibili.com"] {
+                    domestic_suffixes.insert(d);
+                }
+            }
+        }
+
+        let need_xray = settings.output_format.starts_with("xray");
+        let exit_label = if settings.exit_pin.enabled && settings.include_lantern {
+            resolve_exit_entry(&lantern.entries, &settings.exit_pin, need_xray).map(|e| {
+                (
+                    format!("{} {}", e.country_code, e.host),
+                    format!("Lantern Exit ({} {} · {}:{})", e.flag, e.country_code, e.host, e.port),
+                )
+            })
+        } else {
+            None
+        };
+
+        let reg = settings.psiphon.region.trim().to_ascii_uppercase();
+        let psiphon_region = if reg.is_empty() { "AUTO".into() } else { reg };
+        let psiphon_hop = format!(
+            "Psiphon Exit ({} · {}:{})",
+            psiphon_region,
+            settings.psiphon.socks_host.trim(),
+            settings.psiphon.socks_port
+        );
+
+        Self {
+            settings: settings.clone(),
+            has_masque,
+            exact_custom,
+            suffix_custom,
+            keyword_custom,
+            cidr_custom,
+            pin_suffixes,
+            whitelist_suffixes,
+            bait_suffixes,
+            block_suffixes,
+            blacklist_suffixes,
+            domestic_suffixes,
+            exit_label,
+            psiphon_primary: psiphon_exit_active(settings),
+            psiphon_fallback: psiphon_fallback_available(settings),
+            psiphon_is_local: is_loopback_host(&settings.psiphon.socks_host),
+            psiphon_region,
+            psiphon_hop,
+        }
+    }
+
+    pub fn simulate_one(&self, raw_target: &str) -> RouteSimulationResult {
+        let target = normalize_sim_target(raw_target);
+        let target_ip = target.parse::<std::net::IpAddr>().ok();
+
+        // 1. Custom Rules (find earliest rule index matching target)
+        let mut best_idx: Option<usize> = self.exact_custom.get(&target).copied();
+        if let Some(s_idx) = suffix_map_hit(&target, &self.suffix_custom) {
+            best_idx = Some(best_idx.map_or(s_idx, |b| b.min(s_idx)));
+        }
+        for (kw, idx) in &self.keyword_custom {
+            if best_idx.map_or(true, |b| *idx < b) && target.contains(kw.as_str()) {
+                best_idx = Some(*idx);
+            }
+        }
+        if let Some(ip) = target_ip {
+            for (net, pref, _, idx) in &self.cidr_custom {
+                if best_idx.map_or(true, |b| *idx < b) && ip_matches_net(ip, *net, *pref) {
+                    best_idx = Some(*idx);
+                }
+            }
+        }
+
+        if let Some(idx) = best_idx {
+            let rule = &self.settings.custom_rules[idx];
+            let (outbound_label, hop_path) = match rule.action.as_str() {
+                "direct" => ("DIRECT".into(), vec!["Device".into(), "Direct ISP".into(), target.clone()]),
+                "block" => ("REJECT / Block".into(), vec!["Device".into(), "Blocked".into()]),
+                "pinned_exit" => self.build_pinned_hop_path(&target),
+                _ => ("Proxy Pool".into(), vec!["Device".into(), "Proxy Pool".into(), target.clone()]),
+            };
+            return RouteSimulationResult {
+                target,
+                matched_rule: format!("{}:{}", rule.match_type, rule.value),
+                rule_source: "custom_rule".into(),
+                action: rule.action.clone(),
+                outbound_label,
+                hop_path,
+            };
+        }
+
+        // 2. Pinned Exit Domains
+        if let Some(matched_dom) = suffix_set_hit(&target, &self.pin_suffixes) {
+            let (outbound_label, hop_path) = self.build_pinned_hop_path(&target);
+            return RouteSimulationResult {
+                target,
+                matched_rule: format!("DOMAIN-SUFFIX,{matched_dom}"),
+                rule_source: if self.exit_label.is_some() || self.psiphon_primary || self.psiphon_fallback {
+                    "pinned_exit".into()
+                } else {
+                    "pinned_exit_unmet".into()
+                },
+                action: if self.exit_label.is_none() && !self.psiphon_primary && !self.psiphon_fallback {
+                    if self.settings.exit_pin.strict { "block" } else { "proxy" }
+                } else {
+                    "pinned_exit"
+                }
+                .into(),
+                outbound_label,
+                hop_path,
+            };
+        }
+
+        // 3. AdBlock Stealth
+        if self.settings.ad_block {
+            if let Some(_) = suffix_set_hit(&target, &self.whitelist_suffixes) {
+                return RouteSimulationResult {
+                    target: target.clone(),
+                    matched_rule: "adblock-whitelist".into(),
+                    rule_source: "adblock_stealth_bypass".into(),
+                    action: "proxy".into(),
+                    outbound_label: "Stealth Anti-AdBlock Bypass (Proxy-Select)".into(),
+                    hop_path: vec!["Device".into(), "Stealth Bypass".into(), "Proxy Pool".into(), target],
+                };
+            }
+            if suffix_set_hit(&target, &self.bait_suffixes).is_some() {
+                return RouteSimulationResult {
+                    target: target.clone(),
+                    matched_rule: "anti-adblock-bait-bypass".into(),
+                    rule_source: "adblock_stealth_bypass".into(),
+                    action: "proxy".into(),
+                    outbound_label: "Stealth Anti-AdBlock Bypass (Proxy-Select)".into(),
+                    hop_path: vec!["Device".into(), "Stealth Bypass".into(), "Proxy Pool".into(), target],
+                };
+            }
+            if let Some(d) = suffix_set_hit(&target, &self.block_suffixes)
+                .or_else(|| suffix_set_hit(&target, &self.blacklist_suffixes))
+            {
+                let silent = self.settings.adblock.silent_drop && self.settings.adblock.mode != "strict";
+                return RouteSimulationResult {
+                    target,
+                    matched_rule: format!("DOMAIN-SUFFIX,{d}"),
+                    rule_source: "adblock".into(),
+                    action: "block".into(),
+                    outbound_label: if silent {
+                        "REJECT-DROP (Stealth Silent Drop)".into()
+                    } else {
+                        "REJECT (AdBlock)".into()
+                    },
+                    hop_path: vec!["Device".into(), "AdBlock Shield".into()],
+                };
+            }
+        }
+
+        // 4. Regional Bypass
+        if self.settings.routing_mode == "bypass_local" || self.settings.routing_mode == "rule" {
+            let is_priv = target == "localhost"
+                || target.ends_with(".local")
+                || target.starts_with("127.")
+                || target.starts_with("10.")
+                || target.starts_with("192.168.");
+            let is_reg = (self.settings.masque.region == "ir" && target.ends_with(".ir"))
+                || (self.settings.masque.region == "cn" && target.ends_with(".cn"))
+                || static_suffix_hit(&target, &self.domestic_suffixes);
+            if is_priv || is_reg {
+                return RouteSimulationResult {
+                    target: target.clone(),
+                    matched_rule: if is_priv {
+                        "private".into()
+                    } else if self.settings.masque.region == "ir" {
+                        "geosite:category-ir".into()
+                    } else {
+                        "geosite:cn".into()
+                    },
+                    rule_source: "regional_bypass".into(),
+                    action: "direct".into(),
+                    outbound_label: "Domestic-Direct".into(),
+                    hop_path: vec!["Device".into(), "Direct ISP".into(), target],
+                };
+            }
+        }
+
+        // 5. Default Proxy Pool
+        let mut hops = vec!["Device".to_string()];
+        match self.settings.chain_mode {
+            ChainMode::MasqueToLantern
+                if self.has_masque && self.settings.include_masque && self.settings.include_lantern =>
+            {
+                hops.push("Cloudflare MASQUE".into());
+                hops.push("Lantern Pool".into());
+            }
+            ChainMode::LanternToMasque
+                if self.has_masque && self.settings.include_masque && self.settings.include_lantern =>
+            {
+                hops.push("Lantern Entry".into());
+                hops.push("Cloudflare MASQUE".into());
+            }
+            ChainMode::Both
+                if self.has_masque && self.settings.include_masque && self.settings.include_lantern =>
+            {
+                hops.push("Dual-Hop (MASQUE ⇄ Lantern)".into());
+            }
+            _ => {
+                if self.has_masque && self.settings.include_masque {
+                    hops.push("Cloudflare MASQUE".into());
+                } else if self.settings.include_lantern {
+                    hops.push("Lantern Pool".into());
+                } else {
+                    hops.push("Custom / Direct".into());
+                }
+            }
+        }
+        hops.push(target.clone());
+        RouteSimulationResult {
+            target,
+            matched_rule: "MATCH".into(),
+            rule_source: "default".into(),
+            action: "proxy".into(),
+            outbound_label: "Proxy-Select / Mixed-Auto".into(),
+            hop_path: hops,
+        }
+    }
+
+    fn build_pinned_hop_path(&self, target: &str) -> (String, Vec<String>) {
+        if self.psiphon_primary || self.psiphon_fallback {
+            let mut hops = vec!["Device".to_string()];
+            if self.settings.exit_pin.via_masque
+                && self.has_masque
+                && self.settings.include_masque
+                && !self.psiphon_is_local
+            {
+                hops.push("Cloudflare MASQUE (H2/H3)".into());
+            }
+            hops.push(self.psiphon_hop.clone());
+            hops.push(target.to_string());
+            let lbl = if self.settings.exit_pin.strict {
+                format!("Pinned-Exit (Strict · Psiphon {})", self.psiphon_region)
+            } else {
+                format!("Pinned-Exit (Psiphon {})", self.psiphon_region)
+            };
+            (lbl, hops)
+        } else if let Some((ref cc_host, ref full_hop)) = self.exit_label {
+            let mut hops = vec!["Device".to_string()];
+            if self.settings.exit_pin.via_masque && self.has_masque && self.settings.include_masque {
+                hops.push("Cloudflare MASQUE (H2/H3)".into());
+            }
+            hops.push(full_hop.clone());
+            hops.push(target.to_string());
+            let lbl = if self.settings.exit_pin.strict {
+                format!("Pinned-Exit (Strict · {cc_host})")
+            } else {
+                format!("Pinned-Exit ({cc_host})")
+            };
+            (lbl, hops)
+        } else {
+            (
+                "Pinned-Exit (No Google-friendly Lantern server cached)".into(),
+                vec![
+                    "Device".into(),
+                    "⚠️ No Lantern Exit Server Available".into(),
+                    target.to_string(),
+                ],
+            )
+        }
+    }
+}
+
+fn ip_matches_net(ip: std::net::IpAddr, net: std::net::IpAddr, prefix: u8) -> bool {
+    match (ip, net) {
+        (std::net::IpAddr::V4(a), std::net::IpAddr::V4(b)) => {
+            let p = prefix.min(32);
+            if p == 0 {
+                true
+            } else {
+                let mask = u32::MAX << (32 - p);
+                (u32::from(a) & mask) == (u32::from(b) & mask)
+            }
+        }
+        (std::net::IpAddr::V6(a), std::net::IpAddr::V6(b)) => {
+            let p = prefix.min(128);
+            if p == 0 {
+                true
+            } else {
+                let mask = u128::MAX << (128 - p);
+                (u128::from(a) & mask) == (u128::from(b) & mask)
+            }
+        }
+        _ => false,
+    }
+}
+
+pub fn simulate_routes_batch(
+    targets: &[String],
+    settings: &MixedSettings,
+    lantern: &LanternPayload,
+    has_masque: bool,
+) -> Vec<RouteSimulationResult> {
+    let engine = CompiledRouteEngine::new(settings, lantern, has_masque);
+    targets
+        .iter()
+        .filter(|t| !t.trim().is_empty())
+        .map(|t| engine.simulate_one(t))
+        .collect()
+}
+
+/// Synthesizes a complete, validated Echelon configuration from plain-language user goals.
+pub fn synthesize_goal_profile(
+    req: &crate::models::WizardGoalRequest,
+    base: &MixedSettings,
+) -> (MixedSettings, Vec<String>, String, String, String) {
+    let mut s = base.clone();
+    let mut applied = Vec::new();
+    let goals: HashSet<String> = req
+        .goals
+        .iter()
+        .map(|g| g.trim().to_ascii_lowercase())
+        .collect();
+
+    let is_gaming = goals.contains("gaming");
+    let is_ai = goals.contains("ai_dev") || goals.contains("ai");
+    let is_privacy = goals.contains("privacy");
+    let is_streaming = goals.contains("streaming");
+    let is_phone = goals.contains("share_phone");
+
+    s.include_masque = true;
+    s.include_lantern = true;
+    s.include_custom = true;
+
+    if is_gaming {
+        s.masque.mode = "h3".into();
+        s.masque.l4 = true;
+        s.block_quic = false;
+        s.tunnel.tun_enabled = true;
+        applied.push("Low-Latency QUIC / H3-L4 Gaming Engine".into());
+    }
+    if is_ai {
+        s.exit_pin.enabled = true;
+        s.exit_pin.via_masque = true;
+        s.tunnel.strict_exit_dns = true;
+        s.exit_pin.services = vec!["google".into(), "antigravity".into(), "gemini".into()];
+        for dom in ["openai.com", "chatgpt.com", "claude.ai", "anthropic.com", "github.com"] {
+            if !s.exit_pin.custom_domains.iter().any(|d| d == dom) {
+                s.exit_pin.custom_domains.push(dom.into());
+            }
+        }
+        applied.push("Pinned AI & Dev Exit + Strict Exit DNS".into());
+    }
+    if is_privacy {
+        s.chain_mode = ChainMode::MasqueToLantern;
+        s.sni_spoof.enabled = true;
+        s.sni_spoof.tls_fragment = true;
+        s.sni_spoof.padding_noise = true;
+        s.sni_spoof.ech_enabled = true;
+        for prov in ["telemetry_spy", "malware_phishing", "cryptominers"] {
+            if !s.adblock.providers.iter().any(|p| p == prov) {
+                s.adblock.providers.push(prov.into());
+            }
+        }
+        applied.push("Double-Hop Chain + ECH + Tracker/Malware Shield".into());
+    }
+    if is_streaming {
+        s.block_quic = false;
+        applied.push("High-Throughput Streaming Profile".into());
+    }
+    if is_phone || req.target_device == "android" || req.target_device == "ios" {
+        s.tunnel.allow_lan = true;
+        if req.target_device == "ios" {
+            s.output_format = "singbox_std".into();
+        } else {
+            s.output_format = "clash".into();
+        }
+        applied.push("Mobile-Ready LAN Sharing & Subscription Format".into());
+    }
+
+    let cc = req.country.trim().to_ascii_uppercase();
+    if !cc.is_empty() && cc.len() == 2 {
+        s.exit_pin.enabled = true;
+        s.exit_pin.country = Some(cc.clone());
+        s.exit_pin.via_masque = true;
+        applied.push(format!("Pinned Exit Country: {cc}"));
+    } else if !is_ai {
+        s.exit_pin.country = None;
+    }
+
+    s.ad_block = req.adblock;
+    if req.adblock {
+        s.adblock.mode = "stealth".into();
+        s.adblock.silent_drop = true;
+        s.adblock.anti_adblock_bypass = true;
+        s.adblock.dns_stealth_noerror = true;
+        if req.direct_domestic && !s.adblock.providers.iter().any(|p| p == "iran_persian_ads") {
+            s.adblock.providers.push("iran_persian_ads".into());
+        }
+        applied.push("Invisible Stealth AdBlock (REJECT-DROP + NOERROR)".into());
+    }
+
+    s.routing_mode = if req.direct_domestic {
+        applied.push("Domestic Sites & Banking Kept Direct".into());
+        "bypass_local".into()
+    } else {
+        applied.push("Global Tunnel Routing (All Traffic)".into());
+        "global".into()
+    };
+
+    if req.stealth_shield {
+        s.sni_spoof.enabled = true;
+        s.sni_spoof.tls_fragment = true;
+        s.sni_spoof.utls_fingerprint = "firefox".into();
+        s.sni_spoof.apply_to_masque = true;
+        s.sni_spoof.apply_to_proxies = true;
+        if !is_gaming {
+            s.masque.mode = "h2".into();
+            s.masque.sni = "chatgpt.com".into();
+            s.masque.fingerprint = "firefox".into();
+        }
+        applied.push("Anti-DPI Stealth Shield (uTLS Firefox + TLS Fragment)".into());
+    }
+
+    let rec_tunnel = if req.whole_system || is_gaming {
+        "tun".to_string()
+    } else {
+        "system_proxy".to_string()
+    };
+
+    let cc_txt = if cc.is_empty() {
+        "Auto Fastest".to_string()
+    } else {
+        cc.clone()
+    };
+    let summary_en = format!(
+        "Configured {} optimizations · Exit: {} · Tunnel: {}",
+        applied.len(),
+        cc_txt,
+        if rec_tunnel == "tun" { "TUN (Whole System)" } else { "System Proxy" }
+    );
+    let summary_fa = format!(
+        "{} بهینه‌سازی خودکار اعمال شد · خروجی: {} · حالت: {}",
+        applied.len(),
+        cc_txt,
+        if rec_tunnel == "tun" { "TUN (کل سیستم)" } else { "پروکسی سیستم" }
+    );
+
+    (s, applied, rec_tunnel, summary_en, summary_fa)
+}

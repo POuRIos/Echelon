@@ -636,6 +636,47 @@ pub struct IspForensicsReport {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WizardGoalRequest {
+    pub goals: Vec<String>,      // gaming | ai_dev | streaming | privacy | share_phone
+    pub country: String,         // "" = auto fastest, or ISO code like AE, DE, NL, US
+    pub adblock: bool,
+    pub direct_domestic: bool,
+    pub whole_system: bool,
+    pub stealth_shield: bool,
+    pub target_device: String,   // pc | android | ios | all
+}
+
+impl Default for WizardGoalRequest {
+    fn default() -> Self {
+        Self {
+            goals: vec!["ai_dev".into()],
+            country: String::new(),
+            adblock: true,
+            direct_domestic: true,
+            whole_system: false,
+            stealth_shield: true,
+            target_device: "pc".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WizardSynthesisResponse {
+    pub ok: bool,
+    pub synthesis_ms: u64,
+    pub recommended_tunnel_mode: String,
+    pub recommended_routing_mode: String,
+    pub applied_features: Vec<String>,
+    pub summary_en: String,
+    pub summary_fa: String,
+    pub sub_url_path: String,
+    pub validation_score: u8,
+    pub server_links_count: usize,
+    pub settings: MixedSettings,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RouteSimulationResult {
     pub target: String,
     pub matched_rule: String,

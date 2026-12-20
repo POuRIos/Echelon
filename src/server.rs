@@ -546,6 +546,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/network/probe-mode", post(post_probe_mode))
         .route("/api/network/isp-forensics", post(post_isp_forensics))
         .route("/api/network/forensics-report", get(get_forensics_report))
+        .route("/api/wizard/synthesize", post(post_wizard_synthesize))
         .route("/api/masque/apply-bypass-preset", post(post_masque_apply_bypass_preset))
         .route("/api/subscriptions", get(get_subscriptions).post(post_subscriptions))
         .route("/api/subscriptions/:id", delete(delete_subscription))
@@ -2825,13 +2826,63 @@ async fn post_route_simulate(
         None => LanternPayload::default(),
     };
     let has_masque = state.active_key().is_some();
-    let results: Vec<_> = req
-        .targets
-        .iter()
-        .filter(|t| !t.trim().is_empty())
-        .map(|t| simulate_route(t, &ms, &lantern, has_masque))
-        .collect();
+    let results = crate::mixed::exit_pin::simulate_routes_batch(&req.targets, &ms, &lantern, has_masque);
     Json(json!({ "ok": true, "results": results }))
+}
+
+async fn post_wizard_synthesize(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<crate::models::WizardGoalRequest>,
+) -> Json<Value> {
+    let t0 = Instant::now();
+    let base = lock_unpoison(&state.last_mixed_settings).clone();
+    let (new_ms, applied_features, recommended_tunnel_mode, summary_en, summary_fa) =
+        crate::mixed::exit_pin::synthesize_goal_profile(&req, &base);
+    let recommended_routing_mode = if req.direct_domestic { "rule" } else { "global" }.to_string();
+
+    *lock_unpoison(&state.last_mixed_settings) = new_ms.clone();
+    let _ = state.storage.save_mixed_settings(&new_ms);
+    state.invalidate_compiled_cache();
+
+    let key = state.active_key();
+    let lantern = state.combined_lantern_payload(state.lantern_client.cached_default().unwrap_or_default());
+    let all_custom = state.combined_custom_nodes();
+
+    let out = generate_mixed_config(key.as_ref(), &lantern, &all_custom, &new_ms);
+    let server_links_count =
+        lantern.entries.len() + all_custom.len() + usize::from(key.is_some());
+    let validation_score = out.validation.score;
+
+    state.storage.append_audit(
+        "info",
+        "wizard",
+        format!(
+            "Synthesized goal profile ({} features, exit={})",
+            applied_features.len(),
+            if req.country.trim().is_empty() { "AUTO" } else { req.country.trim() }
+        ),
+        Some(t0.elapsed().as_millis() as u64),
+        None,
+    );
+
+    let sub_url_path = format!(
+        "/sub?mode=mixed&format={}",
+        urlencoding::encode(&new_ms.output_format)
+    );
+    let resp = crate::models::WizardSynthesisResponse {
+        ok: true,
+        synthesis_ms: t0.elapsed().as_millis() as u64,
+        recommended_tunnel_mode,
+        recommended_routing_mode,
+        applied_features,
+        summary_en,
+        summary_fa,
+        sub_url_path,
+        validation_score,
+        server_links_count,
+        settings: new_ms,
+    };
+    Json(serde_json::to_value(resp).unwrap_or_else(|_| json!({ "ok": true })))
 }
 
 async fn post_builder_build(Json(spec): Json<BuilderSpec>) -> Response {

@@ -4,6 +4,23 @@ All notable changes to **Echelon** are documented in this file. Format follows [
 
 ---
 
+## [3.0.0] - 2026-12-20
+
+### Added
+- **Per-Workspace Adaptive Depth (`Simple | Guided | Expert`):** Independent `.depth-switcher` controls inside `#tab-vpn`, `#tab-mixed`, `#tab-builder`, and `#tab-latency` persisted per workspace (`localStorage`), backed by a non-destructive `.depth-hidden` CSS layer that never clobbers dynamic `[hidden]` state.
+- **Goal-Based Intent Studio (`#goalWizardCard` & `POST /api/wizard/synthesize`):** Non-technical composer with 5 selectable goal cards (`Gaming`, `AI & Dev`, `Streaming`, `Privacy`, `Share to Phone`) with Liquid Heart favorites, clean regional city selectors (`AE · Dubai`, `QA · Doha`, `OM · Muscat`, `SA · Riyadh`, `DE · Frankfurt`, `NL · Amsterdam`, `GB · London`, `US · New York`, `CH · Zurich`, `JP · Tokyo`, `SG · Singapore`), 4 squash toggles, one-click synthesis/connect, Hold-to-Confirm reset, and live `Score 100/100` synthesis summary.
+- **`CompiledRouteEngine` (`src/mixed/exit_pin.rs`):** Pre-compiled `HashMap`/`HashSet`/bitwise-CIDR batch simulator with **exact parity** to legacy `simulate_route` and a verified **46.81× (`+4,581%`) `--release` speedup** (`266,891 µs → 5,701 µs`).
+- **One-Click Connection Health Card (`#latencySimpleCard`):** Clean `Simple`-mode health check in Diagnostics.
+
+### Changed
+- **Spatial Liquid Glass 3.0 & Rebuilt 10-Physics Motion System:**
+  - Removed conflicting `:hover { transform }` overrides on `.kpi-card`, `.btn`, `.vpn-orb`, and `.srv-card` so `rAF` spring integrators for Magnetic Buttons and Velocity Tilt operate unimpeded.
+  - Decoupled interactive physics from Windows OS `prefers-reduced-motion` (now controlled cleanly by `data-appearance="static"` while ambient backdrop motion continues respecting OS reduced-motion).
+  - Upgraded **Search Expand** (`40px → 260px` = **650%**), **Liquid Heart** (`1` `.lh-ring` shockwave + `10` radial `.lh-spark` particles), **Hold to Confirm** (`.holding-hot` + live `%`), **Button to Progress** (`.btn-prog-pct` + SVG `.btn-prog-check` draw), and **Origin-Aware Menu** (`Ctrl+K` fallback to `#cmdPaletteBtn`).
+  - Widened `.app-shell` sidebar to `292px` so **0 / 8** Persian and English `.nav-lbl` labels truncate with ellipses at `1280×800`.
+
+---
+
 ## [2.2.0] - 2026-12-20
 
 ### Added

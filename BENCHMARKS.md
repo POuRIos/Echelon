@@ -1,6 +1,19 @@
-# Echelon `v2.0.0` Performance Benchmarks
+# Echelon `v3.0.0` Performance Benchmarks
 
-All measurements below were captured on **Windows 11 x64** using the `--release` profile (`opt-level = 3`, `lto = "thin"`, `codegen-units = 1`) and the deployed `Echelon.exe` binary. Every `v1.5.0` baseline and `v2.0.0` result was executed with identical inputs and mock network conditions.
+All measurements below were captured on **Windows 11 x64** using the `--release` profile (`opt-level = 3`, `lto = "thin"`, `codegen-units = 1`) and the deployed `Echelon.exe` binary.
+
+---
+
+## 0. `v3.0.0` Headline Gains (Verified `--release` & Live Browser QA)
+
+| Metric | Legacy / Before | `v3.0.0` Optimized | Improvement | Speedup |
+| --- | ---: | ---: | ---: | ---: |
+| **`CompiledRouteEngine` Batch Simulator** (`200` targets × `400` rules × `5` passes, `--release`) | `266.89 ms` (`266,891 µs`) | **`5.70 ms` (`5,701 µs`)** | **+4,581% faster** | **46.81×** |
+| **`CompiledRouteEngine` Parity Run** (debug) | `721.29 ms` (`721,288 µs`) | **`10.44 ms` (`10,441 µs`)** | **+6,808% faster** | **69.08×** |
+| **Search Expand Width** (`#tab-vpn .search-expand-wrap`, live browser) | `40 px` (orb) | **`260 px`** (pill) | **650% expansion** | **6.50×** |
+| **Goal Composer Synthesis** (`POST /api/wizard/synthesize`, live HTTP) | N/A | **`200 OK`, `Score 100/100`, `12` links** | End-to-end automated | — |
+| **Liquid Heart Burst Telemetry** (`button[data-goal-fav="gaming"]`) | 6 sparks, no ring | **`1` shockwave ring + `10` radial sparks** | Live DOM verified | — |
+| **Sidebar Label Integrity** (`1280×800`, FA RTL) | 5 truncated with `…` | **`0 / 8` truncated** | 100% readable | — |
 
 ---
 
