@@ -31,5 +31,6 @@
 - Published alongside **`SHA256SUMS.txt`** and **`PROVENANCE.json`** (git commit SHA, `Cargo.lock` SHA-256, `rustc`/`cargo` versions, target triple, release profile flags, artifact sizes & hashes, and explicit `authenticode_signed: false` disclosure).
 - Added `.github/workflows/ci.yml` and `.github/workflows/release.yml` (locked builds, optional Authenticode signing via `WINDOWS_CERT_PFX`, and `actions/attest-build-provenance@v2`).
 
-### 5. Complete Documentation & Version Consistency
-- Updated `SECURITY.md`, `README.md`, `ARCHITECTURE.md` (all **23** Rust source files accurately documented), `BENCHMARKS.md`, and `CHANGELOG.md` to **`v3.2.0`** with a full **Feature Provenance & Version Matrix** (`v1.0` → `v3.2.0`) and reconciled `46.81×` `CompiledRouteEngine` performance table.
+### 5. Complete Documentation, English UI Parity & Version Consistency
+- Updated `SECURITY.md`, `README.md`, `ARCHITECTURE.md` (all **23** Rust source files accurately documented), `BENCHMARKS.md`, `CONTRIBUTING.md`, and `CHANGELOG.md` to **`v3.2.0`** with a full **Feature Provenance & Version Matrix** (`v1.0` → `v3.2.0`), reconciled `46.81×` `CompiledRouteEngine` performance table, and **device-agnostic cross-hardware documentation**.
+- Completed **100% English UI Parity across all 8 tabs** (including Settings dropdowns, R7 Security Integrity & Self-Test, Routing/AdBlock/SNI Spoofing, Lantern Nodes, Users & Profiles, and Result Modal) with zero Persian strings leaking in English (`LTR`) mode.

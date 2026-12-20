@@ -404,6 +404,80 @@
       vpnEngineLbl: "هسته اجرای VPN",
       sniXrayFinalmaskLbl: "Xray v26 Native Finalmask",
       auditUseVpnBtn: "پورت VPN",
+      mixFmtClash: "Clash / Mihomo YAML (کامل + گروه‌های هوشمند)",
+      mixFmtHiddify: "Hiddify JSON (با MASQUE + Hysteria2)",
+      mixFmtLinks: "Mixed Share Links (لینک‌های خام)",
+      mixFmtLinksB64: "Base64 Subscription (ساب کامل + MahsaNG)",
+      whiteSniPanelTitle: "SNI و پورت‌های سفید کلودفلر (فیلترنشده)",
+      scanSniPortsBtnLbl: "اسکن SNI و پورت سفید (ISP)",
+      wsniAutoRotate: "چرخش سفید",
+      wsniIranWhite: "🇮🇷 سفید ایران",
+      wsniOfficialMasque: "MASQUE رسمی",
+      wportLbl: "پورت سفید:",
+      wportWhiteBtn: "پورت‌های سفید (443/8443/4443)",
+      wportAllBtn: "همه پورت‌ها",
+      sniSpoofDesc: "جعل SNI، تکه‌تکه‌سازی پکت TLS Hello، نویز UDP و شبیه‌سازی اثرانگشت مرورگر در خروجی‌های Clash، sing-box و Xray",
+      spoofEnabledLbl: "فعال‌سازی SNI Spoofing",
+      spoofReplaceSniLbl: "جایگزینی اجباری SNI روی سرورها",
+      spoofApplyMasqueLbl: "اعمال روی MASQUE",
+      spoofApplyProxiesLbl: "اعمال روی سرورهای دیگر",
+      sniPortScanTitle: "اسکن زنده SNIهای سفید و پورت‌های کلودفلر (TLS ServerHello + QUIC)",
+      rescanSniPortsLbl: "↻ اسکن مجدد",
+      applyBestWhiteLbl: "اعمال سریع‌ترین ترکیب سفید",
+      testedPortsTitle: "پورت‌های تست‌شده (H2 TLS + H3 QUIC)",
+      verifiedWhiteSnisTitle: "SNIهای سفید تاییدشده روی این اینترنت",
+      regionQuickLbl: "انتخاب سریع کشور/منطقه:",
+      regChipArab: "خاورمیانه/عربی",
+      regChipQA: "🇶🇦 قطر",
+      regChipOM: "🇴🇲 عمان",
+      regChipAE: "🇦🇪 امارات",
+      regChipSA: "🇸🇦 عربستان",
+      regChipBH: "🇧🇭 بحرین",
+      regChipKW: "🇰🇼 کویت",
+      regChipTR: "🇹🇷 ترکیه",
+      regChipEU: "🇪🇺 اروپا",
+      regChipDE: "🇩🇪 آلمان",
+      regChipNL: "🇳🇱 هلند",
+      regChipGB: "🇬🇧 انگلیس",
+      regChipCH: "🇨🇭 سوئیس",
+      regChipUS: "🇺🇸 آمریکا",
+      regChipCA: "🇨🇦 کانادا",
+      regChipJP: "🇯🇵 ژاپن",
+      regChipSG: "🇸🇬 سنگاپور",
+      exitCandidatesReloadLbl: "↻ بررسی مجدد",
+      abModeStealth: "Stealth (ضدشناسایی کامل سایت‌ها)",
+      abModeBalanced: "⚖️ Balanced (متعادل)",
+      abModeStrict: "🧱 Strict (مسدودسازی سخت‌گیرانه)",
+      abProvidersLbl: "موتورها و لیست‌ها:",
+      abIranAdsLbl: "تبلیغات فارسی/ایرانی",
+      abWhitelistLbl: "Whitelist (عدم بلاک — هر خط یک دامنه)",
+      abBlacklistLbl: "Blacklist (بلاک اضافه — هر خط یک دامنه)",
+      abCustomListsLbl: "Custom HTTPS Blocklists (هر خط یک لینک)",
+      lDlLinksLbl: "⬇️ لینک‌ها (.txt)",
+      lSourceLbl: "منبع سرورها:",
+      lSourceAllBtn: "همه منابع (Official + Worker)",
+      lRenewAccountLbl: "چرخش اکانت",
+      lPingLanternLbl: "تست پینگ",
+      lCountryFilterLbl: "فیلتر سریع کشور Lantern:",
+      lCountryAllBtn: "همه",
+      themeDarkOpt: "Dark (تیره)",
+      themeAmoledOpt: "AMOLED Black (مشکی مطلق)",
+      themeLightOpt: "Light (روشن)",
+      appearGlassOpt: "Liquid Glass (شیشه مایع macOS)",
+      appearStaticOpt: "Static (ثابت و کلاسیک)",
+      langFaOpt: "فارسی (RTL)",
+      uiScaleAutoOpt: "Auto DPI (هوشمند)",
+      sLanternSourceLbl: "منبع پیش‌فرض Lantern",
+      sCustomLanternUrlLbl: "Custom Lantern Worker URL (اختیاری)",
+      r7IntegrityTitle: "یکپارچگی امنیتی و خودآزمایی مهندسی R7 (Integrity & Self-Test)",
+      r7IntegrityDesc: "بررسی زنجیرهٔ هش SHA-256 لاگ‌ها، سلامت DPAPI، آمار لحظه‌ای و اجرای ۱۰ آزمون زندهٔ هسته",
+      runSelfTestLbl: "اجرای خودآزمایی R7",
+      resultModalDefaultTitle: "سرورهای ساخته‌شده آماده استفاده",
+      resultModalDlLbl: "⬇️ دانلود مستقیم فایل",
+      resultModalSaveAsLbl: "ذخیره در مسیر دلخواه…",
+      resultModalCopyLinksLbl: "کپی همه لینک‌ها",
+      resultModalCopyOutLbl: "کپی متن کامل کانفیگ",
+      resultModalAssignLbl: "👤 ارسال و کامپایل برای کاربر",
     },
     en: {
       appSub: "Network Tunnel & Routing Client",
@@ -706,6 +780,80 @@
       vpnEngineLbl: "VPN Core Engine",
       sniXrayFinalmaskLbl: "Xray v26 Native Finalmask",
       auditUseVpnBtn: "VPN Port",
+      mixFmtClash: "Clash / Mihomo YAML (Full + Smart Groups)",
+      mixFmtHiddify: "Hiddify JSON (MASQUE + Hysteria2)",
+      mixFmtLinks: "Mixed Share Links (Raw URIs)",
+      mixFmtLinksB64: "Base64 Subscription (Full + MahsaNG)",
+      whiteSniPanelTitle: "Cloudflare White SNIs & Ports (Unfiltered)",
+      scanSniPortsBtnLbl: "Scan White SNIs & Ports (ISP)",
+      wsniAutoRotate: "White Rotate",
+      wsniIranWhite: "White List (Regional)",
+      wsniOfficialMasque: "Official MASQUE",
+      wportLbl: "White Port:",
+      wportWhiteBtn: "White Ports (443/8443/4443)",
+      wportAllBtn: "All Ports",
+      sniSpoofDesc: "SNI spoofing, TLS ClientHello fragmentation, UDP noise padding, and uTLS browser fingerprint emulation for Clash, sing-box, and Xray outputs",
+      spoofEnabledLbl: "Enable SNI Spoofing",
+      spoofReplaceSniLbl: "Force-replace server SNI",
+      spoofApplyMasqueLbl: "Apply to MASQUE",
+      spoofApplyProxiesLbl: "Apply to Other Servers",
+      sniPortScanTitle: "Live Cloudflare White-SNI & Port Scanner (TLS ServerHello + QUIC)",
+      rescanSniPortsLbl: "↻ Rescan",
+      applyBestWhiteLbl: "Apply Fastest White Combo",
+      testedPortsTitle: "Tested Ports (H2 TLS + H3 QUIC)",
+      verifiedWhiteSnisTitle: "Verified White SNIs on This Network",
+      regionQuickLbl: "Quick Region / Country:",
+      regChipArab: "Middle East / Gulf",
+      regChipQA: "🇶🇦 Qatar",
+      regChipOM: "🇴🇲 Oman",
+      regChipAE: "🇦🇪 UAE",
+      regChipSA: "🇸🇦 Saudi Arabia",
+      regChipBH: "🇧🇭 Bahrain",
+      regChipKW: "🇰🇼 Kuwait",
+      regChipTR: "🇹🇷 Turkey",
+      regChipEU: "🇪🇺 Europe",
+      regChipDE: "🇩🇪 Germany",
+      regChipNL: "🇳🇱 Netherlands",
+      regChipGB: "🇬🇧 UK",
+      regChipCH: "🇨🇭 Switzerland",
+      regChipUS: "🇺🇸 USA",
+      regChipCA: "🇨🇦 Canada",
+      regChipJP: "🇯🇵 Japan",
+      regChipSG: "🇸🇬 Singapore",
+      exitCandidatesReloadLbl: "↻ Recheck",
+      abModeStealth: "Stealth (Anti-Detection)",
+      abModeBalanced: "⚖️ Balanced",
+      abModeStrict: "🧱 Strict Blocking",
+      abProvidersLbl: "Filter Engines & Lists:",
+      abIranAdsLbl: "Regional / Persian Ads",
+      abWhitelistLbl: "Whitelist (Never Block — one domain per line)",
+      abBlacklistLbl: "Blacklist (Extra Block — one domain per line)",
+      abCustomListsLbl: "Custom HTTPS Blocklists (one URL per line)",
+      lDlLinksLbl: "⬇️ Links (.txt)",
+      lSourceLbl: "Server Source:",
+      lSourceAllBtn: "All Sources (Official + Worker)",
+      lRenewAccountLbl: "Rotate Identity",
+      lPingLanternLbl: "Ping Test",
+      lCountryFilterLbl: "Quick Country Filter:",
+      lCountryAllBtn: "All",
+      themeDarkOpt: "Dark",
+      themeAmoledOpt: "AMOLED Black",
+      themeLightOpt: "Light",
+      appearGlassOpt: "Liquid Glass",
+      appearStaticOpt: "Static (Classic)",
+      langFaOpt: "Persian (RTL)",
+      uiScaleAutoOpt: "Auto DPI",
+      sLanternSourceLbl: "Default Lantern Source",
+      sCustomLanternUrlLbl: "Custom Lantern Worker URL (optional)",
+      r7IntegrityTitle: "R7 Security Integrity & Self-Test",
+      r7IntegrityDesc: "Verify SHA-256 log hash-chain, DPAPI health, live metrics, and run 10 core self-tests",
+      runSelfTestLbl: "Run R7 Self-Test",
+      resultModalDefaultTitle: "Generated Servers Ready",
+      resultModalDlLbl: "⬇️ Download File",
+      resultModalSaveAsLbl: "Save As…",
+      resultModalCopyLinksLbl: "Copy All Links",
+      resultModalCopyOutLbl: "Copy Full Config",
+      resultModalAssignLbl: "👤 Assign & Compile for User",
     },
   };
 
@@ -842,12 +990,23 @@
     state.lang = lang;
     document.documentElement.lang = lang;
     document.documentElement.dir = lang === "fa" ? "rtl" : "ltr";
-    $("langToggleBtn").textContent = lang === "fa" ? "EN" : "فا";
+    $("langToggleBtn").textContent = lang === "fa" ? "EN" : "FA";
     if ($("sLang")) $("sLang").value = lang;
     document.querySelectorAll("[data-i18n]").forEach((el) => {
       el.textContent = t(el.getAttribute("data-i18n"));
     });
-    if (typeof vpnState !== "undefined" && vpnState.status) applyVpnStatus(vpnState.status);
+    if (typeof updateLanReachBar === "function") updateLanReachBar();
+    if (typeof updateSubUrls === "function") updateSubUrls();
+    if (typeof renderLanternCards === "function") renderLanternCards();
+    if (typeof renderIdentities === "function") renderIdentities();
+    if (typeof vpnState !== "undefined") {
+      vpnState.lastServerSig = "";
+      if (typeof renderVpnServers === "function") renderVpnServers();
+      if (vpnState.status) applyVpnStatus(vpnState.status);
+    }
+    if (state.mixLinks && state.mixLinks.length && typeof renderServerLinksBox === "function") {
+      renderServerLinksBox($("mixServerLinksList"), state.mixLinks);
+    }
     requestAnimationFrame(() => document.querySelectorAll(".sub-nav, .seg-tabs, .depth-switcher").forEach((c) => {
       if (typeof updatePillGlide === "function") updatePillGlide(c);
     }));
@@ -1599,7 +1758,7 @@
       pill.className = "badge";
       if (btn) btn.hidden = true;
     } else {
-      pill.textContent = "PC Only (127.0.0.1) — برای QR گوشی LAN را فعال کنید";
+      pill.textContent = state.lang === "en" ? "PC Only (127.0.0.1) — Enable LAN for mobile QR" : "PC Only (127.0.0.1) — برای QR گوشی LAN را فعال کنید";
       pill.className = "badge warn";
       if (btn) btn.hidden = false;
     }
@@ -1620,7 +1779,7 @@
     strip.innerHTML = pills.map(([name, cnt]) =>
       `<span class="compat-pill ${cnt > 0 ? "" : "warn"}">${esc(name)}: ${cnt}</span>`
     ).join("") + (warns.length
-      ? `<div class="compat-warn-text"><span>⚠️ ${esc(warns[0])}</span><button class="btn sm primary" id="mixAutoFixCompatBtn" type="button">✨ رفع خودکار</button></div>`
+      ? `<div class="compat-warn-text"><span>⚠️ ${esc(warns[0])}</span><button class="btn sm primary" id="mixAutoFixCompatBtn" type="button">${state.lang === "en" ? "✨ Auto-Fix" : "✨ رفع خودکار"}</button></div>`
       : "");
     const fixBtn = $("mixAutoFixCompatBtn");
     if (fixBtn) {
@@ -1629,7 +1788,7 @@
         if ($("mSni")) $("mSni").value = "consumer-masque.cloudflareclient.com";
         await fetchLantern(false).catch(() => {});
         await generateMixed(false);
-        toast("Lantern + SNI رسمی فعال شدند ✓");
+        toast(state.lang === "en" ? "Lantern + official SNI enabled ✓" : "Lantern + SNI رسمی فعال شدند ✓");
       });
     }
   }
@@ -2048,7 +2207,7 @@
       <span class="badge">${esc(item.protocol || item.source || "node")}</span>
       <strong style="min-width:110px;max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(item.name || item.host)}</strong>
       <span class="srv-link-uri" title="${esc(item.link)}">${esc(item.link)}</span>
-      <button class="btn sm" data-slcopy="${idx}" type="button">کپی</button>
+      <button class="btn sm" data-slcopy="${idx}" type="button">${esc(t("copy"))}</button>
       <button class="btn sm" data-slqr="${idx}" type="button">QR</button>
     </div>`).join("");
     container.querySelectorAll("[data-slcopy]").forEach((b) => {
@@ -2070,7 +2229,7 @@
     if (!modal) return;
     state.resultCtx = ctx;
     const links = ctx.links || [];
-    $("resultModalTitle").textContent = ctx.title || "سرورهای ساخته‌شده آماده استفاده";
+    $("resultModalTitle").textContent = ctx.title || t("resultModalDefaultTitle");
     $("resultModalCountBadge").textContent = `${links.length} server(s)`;
     $("resultModalSummary").textContent = ctx.summary || "";
     renderServerLinksBox($("resultModalLinksList"), links);
@@ -2155,7 +2314,7 @@
       setStatus("ok", t("ready"));
       if (showPopup === true) {
         openResultModal({
-          title: "سرورهای ترکیبی آماده شدند ✓",
+          title: state.lang === "en" ? "Combined Servers Ready ✓" : "سرورهای ترکیبی آماده شدند ✓",
           summary: `${res.output.summary} · Score ${v.score}/100`,
           filename: `echelon-mixed.${res.output.ext}`,
           text: res.output.text,
@@ -2857,8 +3016,12 @@
       });
       setStatus("ok", t("ready"));
       openResultModal({
-        title: `تست زنده ساب (${res.resolved_format}) — HTTP ${res.status}`,
-        summary: `${res.server_count} سرور · ${res.byte_len.toLocaleString()} بایت · خروجی ${res.ok ? "پُر و معتبر ✓" : "خالی!"}`,
+        title: state.lang === "en"
+          ? `Live Subscription Test (${res.resolved_format}) — HTTP ${res.status}`
+          : `تست زنده ساب (${res.resolved_format}) — HTTP ${res.status}`,
+        summary: state.lang === "en"
+          ? `${res.server_count} server(s) · ${res.byte_len.toLocaleString()} bytes · ${res.ok ? "Valid & populated ✓" : "Empty!"}`
+          : `${res.server_count} سرور · ${res.byte_len.toLocaleString()} بایت · خروجی ${res.ok ? "پُر و معتبر ✓" : "خالی!"}`,
         filename: `verified-sub-${res.resolved_format}.${res.resolved_format === "clash" ? "yaml" : res.resolved_format.includes("links") ? "txt" : "json"}`,
         text: res.preview || "",
         links: res.server_links || [],
@@ -2881,7 +3044,7 @@
     const box = $("identitiesList");
     if (!box) return;
     if (!state.identities.length) {
-      box.innerHTML = `<div class="card"><p class="muted">هنوز هویتی ساخته نشده است. از فرم بالا یک هویت بسازید تا لینک اشتراک اختصاصی و لیست سرورهای کامپایل‌شده را دریافت کنید.</p></div>`;
+      box.innerHTML = `<div class="card"><p class="muted">${state.lang === "en" ? "No user profiles yet. Create one above to get a dedicated subscription URL and compiled server list." : "هنوز هویتی ساخته نشده است. از فرم بالا یک هویت بسازید تا لینک اشتراک اختصاصی و لیست سرورهای کامپایل‌شده را دریافت کنید."}</p></div>`;
       return;
     }
     const origin = baseOrigin();
@@ -2900,10 +3063,10 @@
             ${u.note ? `<span class="muted small">(${esc(u.note)})</span>` : ""}
           </div>
           <div class="row">
-            <button class="btn sm primary" data-icompile="${esc(u.id)}" type="button">⚡ کامپایل مجدد</button>
-            <button class="btn sm" data-isyncmix="${esc(u.id)}" type="button">📥 اعمال تنظیمات فعلی</button>
-            <button class="btn sm" data-irotate="${esc(u.id)}" type="button">🔄 چرخش توکن</button>
-            <button class="btn sm" data-itoggle="${esc(u.id)}" type="button">${u.enabled ? "⏸️ غیرفعال" : "▶️ فعال"}</button>
+            <button class="btn sm primary" data-icompile="${esc(u.id)}" type="button">${state.lang === "en" ? "⚡ Recompile" : "⚡ کامپایل مجدد"}</button>
+            <button class="btn sm" data-isyncmix="${esc(u.id)}" type="button">${state.lang === "en" ? "📥 Apply Current Mix" : "📥 اعمال تنظیمات فعلی"}</button>
+            <button class="btn sm" data-irotate="${esc(u.id)}" type="button">${state.lang === "en" ? "🔄 Rotate Token" : "🔄 چرخش توکن"}</button>
+            <button class="btn sm" data-itoggle="${esc(u.id)}" type="button">${state.lang === "en" ? (u.enabled ? "⏸️ Disable" : "▶️ Enable") : (u.enabled ? "⏸️ غیرفعال" : "▶️ فعال")}</button>
             <button class="btn sm" data-idel="${esc(u.id)}" type="button">🗑️</button>
           </div>
         </div>
@@ -2918,14 +3081,14 @@
             <option value="links">Raw Links</option>
           </select>
           <input type="text" class="mono ltr id-sub-inp" data-isubinp="${idx}" readonly value="${esc(subBase + "&format=auto")}">
-          <button class="btn sm" data-icopysub="${idx}" type="button">کپی ساب</button>
+          <button class="btn sm" data-icopysub="${idx}" type="button">${state.lang === "en" ? "Copy Sub" : "کپی ساب"}</button>
           <button class="btn sm" data-iqr="${idx}" type="button">QR</button>
-          <button class="btn sm" data-iverify="${esc(u.id)}" data-vidx="${idx}" type="button">🧪 تست زنده</button>
-          <button class="btn sm primary" data-idl="${idx}" type="button">⬇️ دانلود فایل</button>
+          <button class="btn sm" data-iverify="${esc(u.id)}" data-vidx="${idx}" type="button">${state.lang === "en" ? "🧪 Verify" : "🧪 تست زنده"}</button>
+          <button class="btn sm primary" data-idl="${idx}" type="button">${state.lang === "en" ? "⬇️ Download" : "⬇️ دانلود فایل"}</button>
         </div>
         <div class="muted small mono">slug: ${esc(u.slug)} · compiled: ${esc(lastComp)}${u.expires_at ? ` · expires: ${esc(u.expires_at.slice(0, 10))}` : ""}${u.last_accessed_at ? ` · last hit: ${esc(u.last_accessed_at.replace("T", " ").slice(0, 19))}` : ""}${u.last_client_ua ? ` (${esc(u.last_client_ua)})` : ""}</div>
         <details>
-          <summary class="muted small" style="cursor:pointer">🔗 مشاهده ${compiledCnt} لینک سرور کامپایل‌شده این کاربر</summary>
+          <summary class="muted small" style="cursor:pointer">${state.lang === "en" ? `🔗 View ${compiledCnt} compiled server link(s)` : `🔗 مشاهده ${compiledCnt} لینک سرور کامپایل‌شده این کاربر`}</summary>
           <div class="server-links-box" id="idLinks_${idx}" style="margin-top:8px"></div>
         </details>
       </div>`;
@@ -2989,8 +3152,8 @@
         toast(`Recompiled ${res.identity.name}: ${(res.server_links || []).length} servers ✓`);
         const hasClash = !!(res.identity.compiled_clash && res.identity.compiled_clash.trim());
         openResultModal({
-          title: `سرورهای ${res.identity.name} کامپایل شدند ✓`,
-          summary: `${(res.server_links || []).length} سرور آماده اشتراک‌گذاری`,
+          title: state.lang === "en" ? `Compiled servers for ${res.identity.name} ✓` : `سرورهای ${res.identity.name} کامپایل شدند ✓`,
+          summary: state.lang === "en" ? `${(res.server_links || []).length} server(s) ready to share` : `${(res.server_links || []).length} سرور آماده اشتراک‌گذاری`,
           filename: hasClash ? `${res.identity.slug}-clash.yaml` : `${res.identity.slug}-links.txt`,
           text: res.identity.compiled_clash || res.identity.compiled_links || "",
           links: res.server_links || [],
@@ -3033,7 +3196,7 @@
   async function createIdentity() {
     const name = ($("idNewName") ? $("idNewName").value : "").trim();
     if (!name) {
-      toast("نام کاربر را وارد کنید", true);
+      toast(state.lang === "en" ? "Please enter a user name" : "نام کاربر را وارد کنید", true);
       return;
     }
     const btn = $("idCreateBtn");
@@ -3054,10 +3217,14 @@
       if ($("idNewNote")) $("idNewNote").value = "";
       await Promise.all([loadIdentities(), loadVault()]);
       setStatus("ok", t("ready"));
-      toast(`هویت '${res.identity.name}' با ${(res.identity.compiled_servers || []).length} سرور ساخته شد ✓`);
+      toast(state.lang === "en"
+        ? `Profile '${res.identity.name}' created with ${(res.identity.compiled_servers || []).length} server(s) ✓`
+        : `هویت '${res.identity.name}' با ${(res.identity.compiled_servers || []).length} سرور ساخته شد ✓`);
       openResultModal({
-        title: `هویت '${res.identity.name}' ساخته و کامپایل شد ✓`,
-        summary: `لینک ساب اختصاصی و ${(res.identity.compiled_servers || []).length} سرور آماده استفاده است.`,
+        title: state.lang === "en" ? `Profile '${res.identity.name}' created & compiled ✓` : `هویت '${res.identity.name}' ساخته و کامپایل شد ✓`,
+        summary: state.lang === "en"
+          ? `Dedicated subscription link and ${(res.identity.compiled_servers || []).length} server(s) are ready.`
+          : `لینک ساب اختصاصی و ${(res.identity.compiled_servers || []).length} سرور آماده استفاده است.`,
         filename: `${res.identity.slug}-clash.yaml`,
         text: res.identity.compiled_clash || res.identity.compiled_links || "",
         links: res.identity.compiled_servers || [],
@@ -3106,7 +3273,7 @@
 
   async function runLiveTunnelTest() {
     if (!state.mixOut || !state.mixOut.text) {
-      toast("ابتدا کانفیگ را بسازید", true);
+      toast(state.lang === "en" ? "Generate a configuration first" : "ابتدا کانفیگ را بسازید", true);
       return;
     }
     const fmt = $("mixFormat") ? $("mixFormat").value : "clash";
@@ -4950,7 +5117,7 @@
     if ($("mixOpenResultModalBtn")) {
       $("mixOpenResultModalBtn").addEventListener("click", () => {
         openResultModal({
-          title: "سرورهای ترکیبی آماده استفاده",
+          title: state.lang === "en" ? "Combined Servers Ready" : "سرورهای ترکیبی آماده استفاده",
           summary: (state.mixOut && state.mixOut.summary) || "",
           filename: `echelon-mixed.${(state.mixOut && state.mixOut.ext) || "txt"}`,
           text: (state.mixOut && state.mixOut.text) || "",
@@ -4962,12 +5129,14 @@
       $("mixAssignUserBtn").addEventListener("click", safeAsync(async () => {
         if (!state.identities || !state.identities.length) {
           switchTab("identities");
-          toast("ابتدا یک هویت کاربر بسازید");
+          toast(state.lang === "en" ? "Create a user profile first" : "ابتدا یک هویت کاربر بسازید");
           return;
         }
         openResultModal({
-          title: "ارسال ترکیب فعلی به هویت کاربر",
-          summary: "کاربر مورد نظر را در پایین انتخاب و روی «ارسال و کامپایل برای کاربر» کلیک کنید.",
+          title: state.lang === "en" ? "Assign Current Mix to User" : "ارسال ترکیب فعلی به هویت کاربر",
+          summary: state.lang === "en"
+            ? "Select a user below and click 'Assign & Compile for User'."
+            : "کاربر مورد نظر را در پایین انتخاب و روی «ارسال و کامپایل برای کاربر» کلیک کنید.",
           filename: `echelon-mixed.${(state.mixOut && state.mixOut.ext) || "txt"}`,
           text: (state.mixOut && state.mixOut.text) || "",
           links: state.mixLinks,
@@ -5155,7 +5324,7 @@
         renderBuilderOutput();
         toast("Built protocol configs ✓");
         openResultModal({
-          title: "سرور UDP / QUIC ساخته شد ✓",
+          title: state.lang === "en" ? "UDP / QUIC Server Built ✓" : "سرور UDP / QUIC ساخته شد ✓",
           summary: `${res.output.custom_node.protocol.toUpperCase()} · ${res.output.custom_node.name}`,
           filename: `${state.builderProto}-node.txt`,
           text: res.output.share_link || res.output[state.builderOutKey] || "",
@@ -5172,7 +5341,7 @@
         await generateMixed(false);
         toast(`Added & activated: ${res.node.name} ✓`);
         openResultModal({
-          title: "سرور ساخته و به استودیو اضافه شد ✓",
+          title: state.lang === "en" ? "Server Built & Added to Pool ✓" : "سرور ساخته و به استودیو اضافه شد ✓",
           summary: `${res.node.protocol.toUpperCase()} · ${res.node.name}`,
           filename: `${state.builderProto}-node.txt`,
           text: res.output.share_link || "",
@@ -5295,7 +5464,7 @@
         toast("MASQUE Key Registered ✓");
         setStatus("ok", t("ready"));
         openResultModal({
-          title: "کلید و سرورهای MASQUE ساخته شدند ✓",
+          title: state.lang === "en" ? "MASQUE Key & Servers Ready ✓" : "کلید و سرورهای MASQUE ساخته شدند ✓",
           summary: (state.masqueOut && state.masqueOut.summary) || "MASQUE Ready",
           filename: `masque-config.${(state.masqueOut && state.masqueOut.ext) || "txt"}`,
           text: (state.masqueOut && state.masqueOut.text) || "",
@@ -5316,7 +5485,7 @@
         await generateMasque();
         toast("Imported from list ✓");
         openResultModal({
-          title: "کلید MASQUE از لیست دریافت شد ✓",
+          title: state.lang === "en" ? "MASQUE Key Imported from List ✓" : "کلید MASQUE از لیست دریافت شد ✓",
           summary: (state.masqueOut && state.masqueOut.summary) || "MASQUE Ready",
           filename: `masque-config.${(state.masqueOut && state.masqueOut.ext) || "txt"}`,
           text: (state.masqueOut && state.masqueOut.text) || "",
@@ -5529,7 +5698,7 @@
               </div>
               <div class="row" style="justify-content:space-between">
                 <span class="muted small mono">${p.h3_ok ? `H3 QUIC ${p.h3_ms}ms` : "H3 Filtered"}</span>
-                <button class="btn sm" data-apply-wport="${esc(p.port)}" type="button">اعمال</button>
+                <button class="btn sm" data-apply-wport="${esc(p.port)}" type="button">${state.lang === "en" ? "Apply" : "اعمال"}</button>
               </div>
             </div>`;
           }).join("");
@@ -5551,7 +5720,7 @@
               </div>
               <div class="row" style="justify-content:space-between">
                 <span class="lat-ms ${s.ok ? "good" : "bad"}">${s.ok ? `${s.rtt_ms}ms · ${s.status}` : s.status}</span>
-                ${s.ok ? `<button class="btn sm" data-apply-wsni="${esc(s.sni)}" type="button">اعمال</button>` : ""}
+                ${s.ok ? `<button class="btn sm" data-apply-wsni="${esc(s.sni)}" type="button">${state.lang === "en" ? "Apply" : "اعمال"}</button>` : ""}
               </div>
             </div>`;
           }).join("");
@@ -5706,7 +5875,9 @@
         const res = await api("/api/settings", { method: "POST", body: JSON.stringify(next) });
         state.settings = res.settings;
         if ($("sLanShare")) $("sLanShare").checked = true;
-        toast("LAN Share فعال شد ✓ — برنامه را ری‌استارت کنید تا QR با IP شبکه ساخته شود");
+        toast(state.lang === "en"
+          ? "LAN Share enabled ✓ — Restart app to generate QR with LAN IP"
+          : "LAN Share فعال شد ✓ — برنامه را ری‌استارت کنید تا QR با IP شبکه ساخته شود");
       }));
     }
     if ($("sDetectCoresBtn")) $("sDetectCoresBtn").addEventListener("click", detectCores);

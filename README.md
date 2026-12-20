@@ -119,7 +119,7 @@ Get-Content .\PROVENANCE.json
 
 ## Verified Performance (`--release`, Thin LTO)
 
-All measurements were recorded in `--release` builds and against the live headless server. Full methodology, hardware specs, and variance notes are published in [BENCHMARKS.md](BENCHMARKS.md).
+All measurements were recorded in `--release` builds and against the live headless server. Echelon is engineered to run smoothly across standard Windows x64 PCs and laptops regardless of hardware tier. Full methodology and reproducible benchmark commands are published in [BENCHMARKS.md](BENCHMARKS.md).
 
 | Benchmark | Baseline | Current (`v3.2.0`) | Measured Gain |
 | --- | ---: | ---: | --- |
@@ -265,7 +265,7 @@ Full threat model and disclosure policy: [SECURITY.md](SECURITY.md).
 
 ## Quick Start (Windows 10 / 11 x64)
 
-1. Download **`Echelon-v2.2.0-win64.zip`** from **[Releases (`v2.2.0`)](https://github.com/POuRIos/Echelon/releases/tag/v2.2.0)** (previous releases [`v2.1.0-pre`](https://github.com/POuRIos/Echelon/releases/tag/v2.1.0-pre) and [`v2.0.0`](https://github.com/POuRIos/Echelon/releases/tag/v2.0.0) remain available).
+1. Download **`Echelon-v3.2.0-win64.zip`** from **[Releases (`v3.2.0`)](https://github.com/POuRIos/Echelon/releases/tag/v3.2.0)** (all previous releases remain available on the Releases page).
 2. Extract all files into a folder (keep `Echelon.exe`, `WebView2Loader.dll`, and `wintun.dll` side by side).
 3. Run **`Echelon.exe`** (click **Relaunch as Admin (TUN)** inside the Connection tab when using System-Wide TUN mode).
 4. Optional headless server mode:

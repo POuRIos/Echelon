@@ -16,7 +16,7 @@ Thank you for your interest in contributing to **Echelon**. This guide covers th
 ## Local Development Workflow
 
 ```powershell
-# Clone and run all 19 integration & unit test suites
+# Clone and run all 23 integration & unit test suites
 git clone https://github.com/POuRIos/Echelon.git
 cd Echelon
 cargo test --no-fail-fast

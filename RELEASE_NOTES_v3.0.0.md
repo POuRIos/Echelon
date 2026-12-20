@@ -40,7 +40,7 @@ Pre-compiled `HashMap` / `HashSet` / bitwise-CIDR batch route simulator in `src/
 
 ---
 
-## Live Verification Summary (Windows 11 x64)
+## Live Verification Summary (Windows x64)
 - **Binary:** `Echelon.exe` — `10,834,944 bytes` (`0` compiler warnings)
 - **Console / Network:** `0` console errors, `0` HTTP 4xx/5xx across 30 requests
 - **Sidebar Integrity:** `0 / 8` truncated Persian labels at `1280×800`

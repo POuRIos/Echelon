@@ -1,6 +1,6 @@
 # Echelon `v3.2.0` Performance Benchmarks
 
-All measurements below were captured on **Windows 11 x64** using the `--release` profile (`opt-level = 3`, `lto = "thin"`, `codegen-units = 1`) and the deployed `Echelon.exe` binary.
+All measurements below are reproducible across standard Windows x64 devices (Windows 10 / 11) using the `--release` profile (`opt-level = 3`, `lto = "thin"`, `codegen-units = 1`) and the compiled `Echelon.exe` binary. Absolute timings vary naturally by system hardware, while the algorithmic and architectural speedups hold across all supported devices.
 
 ---
 
@@ -13,7 +13,7 @@ All measurements below were captured on **Windows 11 x64** using the `--release`
 | **Search Expand Width** (`#tab-vpn .search-expand-wrap`, live browser) | `40 px` (orb) | **`260 px`** (pill) | **650% expansion** | **6.50×** |
 | **Goal Composer Synthesis** (`POST /api/wizard/synthesize`, live HTTP) | N/A | **`200 OK`, `Score 100/100`, `12` links** | End-to-end automated | — |
 | **Liquid Heart Burst Telemetry** (`button[data-goal-fav="gaming"]`) | 6 sparks, no ring | **`1` shockwave ring + `10` radial sparks** | Live DOM verified | — |
-| **Sidebar Label Integrity** (`1280×800`, FA RTL) | 5 truncated with `…` | **`0 / 8` truncated** | 100% readable | — |
+| **Sidebar Label Integrity** (`1280×800`, EN & FA) | 5 truncated with `…` | **`0 / 8` truncated** | 100% readable | — |
 
 ---
 

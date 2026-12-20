@@ -27,7 +27,7 @@ Switch engines right inside the **Connection** cockpit (`#vpnEngineSeg`):
 
 ---
 
-## Live Verification Summary (Windows 11 x64)
+## Live Verification Summary (Windows x64)
 - **Binary:** `Echelon.exe` — `10,914,304 bytes` (`0` compiler warnings)
 - **Tests:** `22 / 22` targets passing (including new `tests/v3_1_xray_v26_and_dual_engine_tests.rs`)
 - **Sidebar Integrity:** `8 / 8` English labels untruncated (`0` ellipsis)

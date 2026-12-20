@@ -286,3 +286,65 @@ fn v3_2_documentation_and_version_consistency() {
     assert!(readme.contains("46.81"));
     assert!(arch.contains("23 Rust source files"));
 }
+
+#[test]
+fn test_v3_2_full_english_ui_parity_and_device_agnostic_docs() {
+    let html = include_str!("../src/ui/index.html");
+    let js = include_str!("../src/ui/app.js");
+
+    let has_persian = |s: &str| s.chars().any(|c| ('\u{0600}'..='\u{06FF}').contains(&c));
+
+    // Every line in index.html containing Persian text must carry data-i18n= or data-i18n-title=
+    for (idx, line) in html.lines().enumerate() {
+        if has_persian(line) {
+            assert!(
+                line.contains("data-i18n=") || line.contains("data-i18n-title="),
+                "index.html line {} has Persian text without data-i18n: {}",
+                idx + 1,
+                line.trim()
+            );
+        }
+    }
+
+    // I18N.en block must contain zero Persian/Arabic characters
+    let en_start = js.find("    en: {").expect("I18N.en start");
+    let en_end = js[en_start..].find("  };").expect("I18N.en end") + en_start;
+    let en_block = &js[en_start..en_end];
+    assert!(
+        !has_persian(en_block),
+        "I18N.en block must not contain Persian/Arabic characters"
+    );
+
+    // langToggleBtn must never render Persian glyphs in English mode
+    assert!(js.contains("lang === \"fa\" ? \"EN\" : \"FA\""));
+
+    // Active docs must remain device-agnostic (no hardware specs or machine names)
+    let forbidden_hw = [
+        "hardware specs",
+        "captured on **Windows 11",
+        "16 GB",
+        "8 core",
+        "Ryzen",
+        "Quadro",
+        "ThinkPad",
+        "DESKTOP-",
+        "LAPTOP-",
+    ];
+    for (name, doc) in [
+        ("README.md", include_str!("../README.md")),
+        ("BENCHMARKS.md", include_str!("../BENCHMARKS.md")),
+        ("SECURITY.md", include_str!("../SECURITY.md")),
+        ("ARCHITECTURE.md", include_str!("../ARCHITECTURE.md")),
+        ("CHANGELOG.md", include_str!("../CHANGELOG.md")),
+        ("CONTRIBUTING.md", include_str!("../CONTRIBUTING.md")),
+        ("RELEASE_NOTES_v3.2.0.md", include_str!("../RELEASE_NOTES_v3.2.0.md")),
+    ] {
+        for needle in forbidden_hw {
+            assert!(
+                !doc.contains(needle),
+                "{name} contains forbidden hardware/device reference: {needle}"
+            );
+        }
+    }
+    assert!(include_str!("../README.md").contains("Echelon-v3.2.0-win64.zip"));
+}
