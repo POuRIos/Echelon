@@ -294,6 +294,8 @@ pub struct SniSpoofSettings {
     pub ech_enabled: bool,
     #[serde(default)]
     pub ech_config: String,
+    #[serde(default)]
+    pub xray_finalmask: bool,
 }
 
 impl Default for SniSpoofSettings {
@@ -313,6 +315,7 @@ impl Default for SniSpoofSettings {
             apply_to_proxies: true,
             ech_enabled: false,
             ech_config: String::new(),
+            xray_finalmask: false,
         }
     }
 }

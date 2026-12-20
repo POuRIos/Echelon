@@ -330,7 +330,7 @@ async fn test_v2_0_parallel_mirror_and_exit_ip_racing() {
 fn test_v2_0_first_party_ownership_copy_clean() {
     let html = include_str!("../src/ui/index.html");
     let js = include_str!("../src/ui/app.js");
-    assert!(html.contains("<title>Echelon v3.0.0</title>"));
+    assert!(html.contains("<title>Echelon v3.1.0</title>"));
 
     // Extract I18N object only to ensure zero third-party brand names appear in user-facing UI strings
     let start = js.find("const I18N = {").expect("I18N start");

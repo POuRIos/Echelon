@@ -34,12 +34,18 @@ use tokio::sync::Semaphore;
 pub const AUTO_BEST_GROUP: &str = "⚡ Auto-Best";
 pub const AUTO_FALLBACK_GROUP: &str = "🛡️ Auto-Fallback";
 
+fn default_core_engine() -> String {
+    "mihomo".into()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VpnConnectRequest {
     pub server_name: Option<String>,
     pub mode: String,         // system_proxy | tun | local_only
     pub routing_mode: String, // rule | global | direct
+    #[serde(default = "default_core_engine")]
+    pub core_engine: String,  // mihomo | xray
     pub chain_enabled: bool,
     pub chain_preset: String, // custom_2hop | pre_chain | post_chain | custom_3hop
     pub chain_front_name: Option<String>,
@@ -64,6 +70,7 @@ impl Default for VpnConnectRequest {
             server_name: None,
             mode: "system_proxy".into(),
             routing_mode: "rule".into(),
+            core_engine: default_core_engine(),
             chain_enabled: false,
             chain_preset: "custom_2hop".into(),
             chain_front_name: None,
@@ -166,6 +173,10 @@ pub struct VpnStatus {
     pub strict_route: bool,
     #[serde(default)]
     pub active_connections_count: usize,
+    #[serde(default = "default_core_engine")]
+    pub core_engine: String,
+    #[serde(default)]
+    pub xray_available: bool,
     pub error: Option<String>,
     pub error_code: Option<String>,
 }
@@ -213,6 +224,8 @@ impl Default for VpnStatus {
             tun_mtu: 1500,
             strict_route: true,
             active_connections_count: 0,
+            core_engine: default_core_engine(),
+            xray_available: false,
             error: None,
             error_code: None,
         }
@@ -402,6 +415,136 @@ impl VpnManager {
             rt.status.error_code = Some("ADMIN_REQUIRED".into());
             Self::push_log(&mut rt, &msg);
             return Err((msg, Some("ADMIN_REQUIRED".into())));
+        }
+
+        let engine = if req.core_engine.trim().eq_ignore_ascii_case("xray") {
+            "xray"
+        } else {
+            "mihomo"
+        };
+
+        if engine == "xray" {
+            let Some(xray_info) = detect_single_core("xray", custom_core_dir).await else {
+                let msg = "Xray-core binary (xray.exe) not found. Configure core directory in Settings or switch to Mihomo.".to_string();
+                let mut rt = self.runtime.lock().unwrap_or_else(|p| p.into_inner());
+                rt.status.state = "error".into();
+                rt.status.core_engine = "xray".into();
+                rt.status.xray_available = false;
+                rt.status.error = Some(msg.clone());
+                rt.status.error_code = Some("XRAY_CORE_MISSING".into());
+                Self::push_log(&mut rt, &msg);
+                return Err((msg, Some("XRAY_CORE_MISSING".into())));
+            };
+
+            let runtime_dir = data_dir.join("vpn_runtime");
+            let _ = std::fs::create_dir_all(&runtime_dir);
+            let requested_mixed = if req.mixed_port == 0 { 17890 } else { req.mixed_port };
+            let http_port = pick_available_mixed_port(requested_mixed);
+            let socks_port = pick_free_local_port().unwrap_or(http_port.saturating_add(1));
+
+            let built_x = build_vpn_xray_config(
+                key,
+                lantern,
+                custom_nodes,
+                mixed_settings,
+                &req,
+                &mode,
+                &routing_mode,
+                http_port,
+                socks_port,
+            )?;
+
+            let cfg_path = runtime_dir.join("xray-config.json");
+            std::fs::write(&cfg_path, &built_x.json)
+                .map_err(|e| (format!("Failed to write Xray runtime config: {e}"), None))?;
+
+            let log_path = runtime_dir.join("xray.log");
+            let log_file = std::fs::File::create(&log_path).ok();
+            let mut cmd = Command::new(&xray_info.path);
+            cmd.arg("run").arg("-c").arg(&cfg_path).stdin(Stdio::null());
+            if let Some(lf) = log_file {
+                if let Ok(lf_err) = lf.try_clone() {
+                    cmd.stdout(Stdio::from(lf)).stderr(Stdio::from(lf_err));
+                }
+            } else {
+                cmd.stdout(Stdio::null()).stderr(Stdio::null());
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            let child = cmd
+                .spawn()
+                .map_err(|e| (format!("Failed to launch xray: {e}"), None))?;
+
+            let mut ready = false;
+            for _ in 0..20 {
+                if tokio::net::TcpStream::connect(("127.0.0.1", http_port)).await.is_ok() {
+                    ready = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            if !ready {
+                let mut c = child;
+                let _ = c.kill();
+                let _ = c.wait();
+                let msg = "Xray-core did not open local proxy port in time.".to_string();
+                let mut rt = self.runtime.lock().unwrap_or_else(|p| p.into_inner());
+                rt.status.state = "error".into();
+                rt.status.core_engine = "xray".into();
+                rt.status.error = Some(msg.clone());
+                Self::push_log(&mut rt, &msg);
+                return Err((msg, None));
+            }
+
+            let child_pid = child.id();
+            let snap = if mode == "system_proxy" {
+                match enable_windows_system_proxy(http_port) {
+                    Ok(s) => {
+                        let _ = save_proxy_guard(data_dir, &s, child_pid);
+                        Some(s)
+                    }
+                    Err(_) => None,
+                }
+            } else {
+                None
+            };
+
+            let status_out = {
+                let mut rt = self.runtime.lock().unwrap_or_else(|p| p.into_inner());
+                rt.child = Some(child);
+                rt.proxy_snapshot = snap;
+                rt.data_dir = Some(data_dir.to_path_buf());
+                rt.config_path = Some(cfg_path);
+                rt.connected_instant = Some(Instant::now());
+                rt.status.state = "connected".into();
+                rt.status.core_engine = "xray".into();
+                rt.status.xray_available = true;
+                rt.status.mode = mode.clone();
+                rt.status.routing_mode = routing_mode.clone();
+                rt.status.server_name = Some(built_x.selected_name.clone());
+                rt.status.server_protocol = Some(built_x.selected_protocol.clone());
+                rt.status.chain_enabled = req.chain_enabled && built_x.chain_summary.is_some();
+                rt.status.chain_summary = built_x.chain_summary.clone();
+                rt.status.chain_hops = built_x.chain_hops.clone();
+                rt.status.mixed_port = http_port;
+                rt.status.adblock_active = mixed_settings.ad_block;
+                rt.status.sni_spoof_active = mixed_settings.sni_spoof.enabled;
+                rt.status.error = None;
+                rt.status.error_code = None;
+                Self::push_log(
+                    &mut rt,
+                    format!(
+                        "Connected via Xray-core v26 ({mode}, {routing_mode}) on 127.0.0.1:{http_port}, target={}",
+                        built_x.selected_name
+                    ),
+                );
+                rt.status.clone()
+            };
+            return Ok(status_out);
         }
 
         let Some(mihomo_info) = detect_single_core("mihomo", custom_core_dir).await else {
@@ -2395,5 +2538,219 @@ rules:
         tun_stack: eff_tun_stack,
         tun_mtu: eff_tun_mtu,
         strict_route: eff_strict_route,
+    })
+}
+
+pub struct BuiltVpnXrayConfig {
+    pub json: String,
+    pub selected_name: String,
+    pub selected_protocol: String,
+    pub chain_summary: Option<String>,
+    pub chain_hops: Vec<String>,
+}
+
+/// Compiles a complete Xray-core v26.x runtime JSON config supporting `system_proxy`, `tun`,
+/// `local_only`, optional 2-hop `dialerProxy` chaining, Stealth AdBlock, and native `finalmask`.
+pub fn build_vpn_xray_config(
+    key: Option<&MasqueKey>,
+    lantern: &LanternPayload,
+    custom_nodes: &[CustomNode],
+    mixed_settings: &MixedSettings,
+    req: &VpnConnectRequest,
+    mode: &str,
+    routing_mode: &str,
+    http_port: u16,
+    socks_port: u16,
+) -> Result<BuiltVpnXrayConfig, (String, Option<String>)> {
+    let mut candidates: Vec<(String, String, Value)> = Vec::new();
+
+    if let Some(k) = key {
+        let mut ms = mixed_settings.masque.clone();
+        if ms.sni.trim().is_empty() {
+            ms.sni = "chatgpt.com".into();
+        }
+        let node = crate::masque::data::MasqueNode {
+            prefix: "WARP".into(),
+            server: "162.159.198.1".into(),
+            port: "443".into(),
+            suffix: "MASQUE".into(),
+        };
+        let dns_arr = vec!["1.1.1.1".to_string(), "1.0.0.1".to_string()];
+        let ob = crate::masque::generator::build_xray_outbound(
+            k,
+            &ms,
+            &node,
+            "WARP-MASQUE",
+            &ms.sni,
+            &dns_arr,
+        );
+        candidates.push(("WARP-MASQUE".into(), "masque".into(), ob));
+    }
+
+    for cn in custom_nodes.iter().filter(|c| c.enabled) {
+        if let Some(raw_ob) = &cn.parsed_outbound {
+            if let Some(xob) = crate::mixed::singbox_to_xray_outbound_pub(raw_ob, &cn.name) {
+                candidates.push((cn.name.clone(), cn.protocol.clone(), xob));
+            }
+        }
+    }
+
+    for entry in &lantern.entries {
+        if let Some(raw_ob) = &entry.raw_outbound {
+            let label = if entry.tag.trim().is_empty() {
+                format!("{}:{}", entry.host, entry.port)
+            } else {
+                entry.tag.clone()
+            };
+            if let Some(xob) = crate::mixed::singbox_to_xray_outbound_pub(raw_ob, &label) {
+                let proto = raw_ob
+                    .get("type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("proxy")
+                    .to_string();
+                candidates.push((label, proto, xob));
+            }
+        }
+    }
+
+    if candidates.is_empty() {
+        return Err((
+            "No Xray-core v26 compatible servers available (add VLESS, Hysteria2, MASQUE, Trojan, VMess, or SS).".into(),
+            Some("NO_SERVERS".into()),
+        ));
+    }
+
+    let pick_idx = req
+        .server_name
+        .as_deref()
+        .and_then(|want| candidates.iter().position(|(n, _, _)| n == want))
+        .unwrap_or(0);
+
+    let (selected_name, selected_protocol, mut primary_ob) = candidates[pick_idx].clone();
+    let mut outbounds: Vec<Value> = Vec::new();
+    let mut chain_summary: Option<String> = None;
+    let mut chain_hops: Vec<String> = vec![selected_name.clone()];
+
+    if req.chain_enabled {
+        if let Some(front_name) = req.chain_front_name.as_deref().filter(|s| !s.trim().is_empty()) {
+            if front_name != selected_name {
+                if let Some((_, _, front_ob)) = candidates.iter().find(|(n, _, _)| n == front_name) {
+                    if let Some(ss) = primary_ob
+                        .as_object_mut()
+                        .and_then(|o| o.entry("streamSettings").or_insert_with(|| json!({})).as_object_mut())
+                    {
+                        ss.entry("sockopt")
+                            .or_insert_with(|| json!({}))
+                            .as_object_mut()
+                            .map(|so| so.insert("dialerProxy".into(), json!(front_name)));
+                    }
+                    outbounds.push(front_ob.clone());
+                    chain_summary = Some(format!("{front_name} → {selected_name}"));
+                    chain_hops = vec![front_name.to_string(), selected_name.clone()];
+                }
+            }
+        }
+    }
+
+    outbounds.insert(0, primary_ob);
+    outbounds.push(json!({ "tag": "direct", "protocol": "freedom" }));
+    outbounds.push(json!({ "tag": "block", "protocol": "blackhole" }));
+    outbounds.push(json!({ "tag": "dns-out", "protocol": "dns" }));
+
+    crate::mixed::apply_sni_spoof_xray(&mut outbounds, &mixed_settings.sni_spoof);
+
+    let listen_ip = if req.allow_lan { "0.0.0.0" } else { "127.0.0.1" };
+    let mut inbounds = vec![
+        json!({
+            "tag": "http-in",
+            "listen": listen_ip,
+            "port": http_port,
+            "protocol": "http",
+            "sniffing": { "enabled": true, "destOverride": ["http", "tls", "quic"] }
+        }),
+        json!({
+            "tag": "socks-in",
+            "listen": listen_ip,
+            "port": socks_port,
+            "protocol": "socks",
+            "settings": { "auth": "noauth", "udp": true },
+            "sniffing": { "enabled": true, "destOverride": ["http", "tls", "quic"] }
+        }),
+    ];
+
+    if mode == "tun" {
+        let mtu = req.tun_mtu.unwrap_or(1500).clamp(1280, 9000);
+        inbounds.push(json!({
+            "tag": "tun-in",
+            "protocol": "tun",
+            "settings": {
+                "name": "echelon-xray-tun",
+                "mtu": mtu,
+                "gateway": ["10.0.0.1/16"],
+                "dns": ["1.1.1.1", "8.8.8.8"],
+                "autoSystemRoutingTable": ["0.0.0.0/0", "::/0"],
+                "autoOutboundsInterface": "auto"
+            }
+        }));
+    }
+
+    let mut rules: Vec<Value> = vec![json!({
+        "type": "field",
+        "inboundTag": ["tun-in"],
+        "port": 53,
+        "outboundTag": "dns-out"
+    })];
+    match routing_mode {
+        "direct" => {
+            rules.push(json!({ "type": "field", "network": "tcp,udp", "outboundTag": "direct" }));
+        }
+        "rule" => {
+            rules.push(json!({
+                "type": "field",
+                "ip": ["geoip:private"],
+                "outboundTag": "direct"
+            }));
+            if mixed_settings.ad_block {
+                let (ab_rules, _) = crate::mixed::adblock::build_xray_adblock_parts(
+                    mixed_settings,
+                    &selected_name,
+                    &[],
+                );
+                rules.extend(ab_rules);
+            }
+            rules.push(json!({
+                "type": "field",
+                "network": "tcp,udp",
+                "outboundTag": selected_name
+            }));
+        }
+        _ => {
+            rules.push(json!({
+                "type": "field",
+                "network": "tcp,udp",
+                "outboundTag": selected_name
+            }));
+        }
+    }
+
+    let doc = json!({
+        "log": { "loglevel": "warning" },
+        "dns": {
+            "servers": ["https://1.1.1.1/dns-query", "8.8.8.8"]
+        },
+        "inbounds": inbounds,
+        "outbounds": outbounds,
+        "routing": {
+            "domainStrategy": "IPIfNonMatch",
+            "rules": rules
+        }
+    });
+
+    Ok(BuiltVpnXrayConfig {
+        json: serde_json::to_string_pretty(&doc).unwrap_or_default(),
+        selected_name,
+        selected_protocol,
+        chain_summary,
+        chain_hops,
     })
 }

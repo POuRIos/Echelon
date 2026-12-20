@@ -1453,7 +1453,8 @@ html[data-ui-scale="110"] { font-size: 16.5px; }
 html[data-ui-scale="125"] { font-size: 18px; }
 
 @media (max-width: 1180px) {
-  .app-shell:not(.sidebar-collapsed) { grid-template-columns: 232px 1fr; }
+  .app-shell:not(.sidebar-collapsed) { grid-template-columns: 260px 1fr; }
+  .nav-btn kbd { display: none; }
   .grid3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 

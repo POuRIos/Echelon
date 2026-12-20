@@ -9,21 +9,20 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/POuRIos/Echelon/releases/tag/v3.0.0"><img src="https://img.shields.io/badge/Release-v3.0.0-0ea5e9.svg?style=flat-square" alt="Echelon v3.0.0" /></a>
-  <a href="https://github.com/POuRIos/Echelon/releases/tag/v2.2.0"><img src="https://img.shields.io/badge/Previous-v2.2.0-38bdf8.svg?style=flat-square" alt="Echelon v2.2.0" /></a>
-  <a href="https://github.com/POuRIos/Echelon/releases/tag/v2.1.0-pre"><img src="https://img.shields.io/badge/Pre--Release-v2.1.0--pre-6366f1.svg?style=flat-square" alt="Echelon v2.1.0-pre" /></a>
-  <a href="https://github.com/POuRIos/Echelon/releases/tag/v2.0.0"><img src="https://img.shields.io/badge/Archive-v2.0.0-10b981.svg?style=flat-square" alt="Echelon v2.0.0" /></a>
+  <a href="https://github.com/POuRIos/Echelon/releases/tag/v3.1.0"><img src="https://img.shields.io/badge/Release-v3.1.0-0ea5e9.svg?style=flat-square" alt="Echelon v3.1.0" /></a>
+  <a href="https://github.com/POuRIos/Echelon/releases/tag/v3.0.0"><img src="https://img.shields.io/badge/Previous-v3.0.0-38bdf8.svg?style=flat-square" alt="Echelon v3.0.0" /></a>
+  <a href="https://github.com/POuRIos/Echelon/releases/tag/v2.2.0"><img src="https://img.shields.io/badge/Archive-v2.2.0-6366f1.svg?style=flat-square" alt="Echelon v2.2.0" /></a>
   <img src="https://img.shields.io/badge/Rust-Edition%202021-f97316.svg?style=flat-square" alt="Rust Edition 2021" />
   <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20x64-0284c7.svg?style=flat-square" alt="Windows x64" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-10b981.svg?style=flat-square" alt="MIT License" /></a>
 </p>
 
 <p align="center">
-  <img src="docs/preview-vpn.png" alt="Echelon v3.0.0 Connection Workspace with Intent Studio & Adaptive Depth" width="880" />
+  <img src="docs/preview-vpn.png" alt="Echelon v3.1.0 English Connection Workspace & Intent Studio" width="880" />
 </p>
 
 <p align="center">
-  <img src="docs/preview-diagnostics.png" alt="Echelon v3.0.0 Diagnostics Workspace with ISP Forensics" width="880" />
+  <img src="docs/preview-diagnostics.png" alt="Echelon v3.1.0 English Network Diagnostics & ISP Forensics" width="880" />
 </p>
 
 ---

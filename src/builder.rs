@@ -10,6 +10,8 @@ pub struct BuilderOutput {
     pub share_link: String,
     pub clash_yaml: String,
     pub singbox_json: String,
+    #[serde(default)]
+    pub xray_json: String,
     pub native_client_yaml: String,
     pub custom_node: CustomNode,
     pub validation: ValidationReport,
@@ -361,10 +363,26 @@ pub fn build_protocol_node(spec: &BuilderSpec) -> Result<BuilderOutput, String> 
     let sb_text = serde_json::to_string_pretty(&sb_wrapper).unwrap_or_default();
     let validation = validate_output("singbox", &sb_text, 1);
 
+    let xray_json = match crate::mixed::singbox_to_xray_outbound_pub(ob, &custom_node.name) {
+        Some(xob) => {
+            let doc = json!({
+                "outbounds": [
+                    xob,
+                    { "tag": "direct", "protocol": "freedom" }
+                ]
+            });
+            serde_json::to_string_pretty(&doc).unwrap_or_default()
+        }
+        None => serde_json::to_string_pretty(&json!({
+            "note": format!("Protocol '{}' requires Mihomo (Clash) or sing-box; Xray-core v26 supports VLESS/XHTTP/REALITY, Hysteria2, MASQUE, VMess, Trojan, SS & WireGuard.", custom_node.protocol)
+        })).unwrap_or_default(),
+    };
+
     Ok(BuilderOutput {
         share_link,
         clash_yaml,
         singbox_json,
+        xray_json,
         native_client_yaml,
         custom_node,
         validation,

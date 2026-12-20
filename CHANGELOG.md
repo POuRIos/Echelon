@@ -4,6 +4,24 @@ All notable changes to **Echelon** are documented in this file. Format follows [
 
 ---
 
+## [3.1.0] - 2026-12-20
+
+### Added
+- **Full `Xray-core v26.x` Protocol & Schema Parity:**
+  - **VLESS XHTTP (`xhttpSettings`) & `raw` Transport:** Full URI parsing (`path`, `host`, `mode`, JSON `extra`) and Xray JSON compilation.
+  - **VLESS Encryption & Post-Quantum REALITY (`mldsa65Verify`):** Preserves non-`none` VLESS `encryption` values and parses/emits `pqv` / `mldsa65Verify` inside `realitySettings`.
+  - **Native Xray v26 Hysteria2 (`protocol: "hysteria"`):** Emits `settings.version: 2`, `streamSettings.network: "hysteria"`, `hysteriaSettings`, `finalmask.udp` (Salamander), and `finalmask.quicParams` (`congestion`, `brutalUp`/`brutalDown`, `udpHop`), with full validator checks in `src/validator.rs`.
+  - **TLS ECH (`echConfigList`) & Native `streamSettings.finalmask`:** `apply_sni_spoof_xray` now supports `echConfigList` (`cloudflare-ech.com+https://1.1.1.1/dns-query` default or custom) and an optional **Xray v26 Native Finalmask** toggle (`#sniXrayFinalmask`).
+  - **UDP Builder `Xray v26 JSON` Tab:** `BuilderOutput.xray_json` adds direct Xray v26 JSON export right alongside Share URI, Clash YAML, and sing-box JSON.
+- **Dual-Engine Built-in VPN (`Mihomo` | `Xray-core v26`):** Added `#vpnEngineSeg` on `#tab-vpn`, `core_engine` / `xray_available` fields in `VpnConnectRequest` / `VpnStatus`, and `build_vpn_xray_config` supporting `system_proxy`, `tun` (`protocol: "tun"`), `local_only`, Stealth AdBlock, and 2-hop `dialerProxy` chaining.
+- **100% English Repository Preview Screenshots:** Replaced `docs/preview-vpn.png` and `docs/preview-diagnostics.png` with crisp, untruncated English `1280×800` captures.
+
+### Fixed
+- **Responsive English Sidebar Labels (`@media (max-width: 1180px)`):** Widened `.app-shell:not(.sidebar-collapsed)` to `260px 1fr` and hid `.nav-btn kbd` on narrower desktop widths so **8 / 8** English sidebar labels render cleanly with zero ellipsis truncation.
+- **Complete English Diagnostics Localization:** Added `auditUseVpnBtn` (`"VPN Port"` / `"پورت VPN"`) to `I18N.en` / `I18N.fa`.
+
+---
+
 ## [3.0.0] - 2026-12-20
 
 ### Added

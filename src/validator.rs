@@ -190,6 +190,26 @@ fn check_xray_doc(
                     }
                 }
             }
+            if proto == "hysteria" {
+                let ver = ob
+                    .get("settings")
+                    .and_then(|s| s.get("version"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                if ver != 2 {
+                    errors.push(format!("{prefix}Xray hysteria '{tag}' settings.version must be 2"));
+                }
+                let auth_ok = ob
+                    .get("streamSettings")
+                    .and_then(|s| s.get("hysteriaSettings"))
+                    .and_then(|h| h.get("auth"))
+                    .and_then(|a| a.as_str())
+                    .map(|s| !s.is_empty())
+                    .unwrap_or(false);
+                if !auth_ok {
+                    errors.push(format!("{prefix}Xray hysteria '{tag}' missing streamSettings.hysteriaSettings.auth"));
+                }
+            }
             if let Some(dp) = ob
                 .get("streamSettings")
                 .and_then(|s| s.get("sockopt"))

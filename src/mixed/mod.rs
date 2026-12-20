@@ -793,6 +793,26 @@ fn singbox_to_xray_outbound(ob: &Value, tag: &str, dialer_proxy: Option<&str>) -
         } else if tr_type == "grpc" && !grpc_svc.is_empty() {
             ss.insert("network".into(), json!("grpc"));
             ss.insert("grpcSettings".into(), json!({ "serviceName": grpc_svc }));
+        } else if tr_type == "xhttp" || tr_type == "splithttp" {
+            ss.insert("network".into(), json!("xhttp"));
+            let mut xh = serde_json::Map::new();
+            xh.insert("path".into(), json!(ws_path));
+            let xmode = ob
+                .get("transport")
+                .and_then(|t| t.get("mode"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("auto");
+            xh.insert("mode".into(), json!(xmode));
+            if !ws_host.is_empty() {
+                xh.insert("host".into(), json!(ws_host));
+            }
+            if let Some(extra) = ob.get("transport").and_then(|t| t.get("extra")) {
+                xh.insert("extra".into(), extra.clone());
+            }
+            ss.insert("xhttpSettings".into(), Value::Object(xh));
+        } else if tr_type == "raw" {
+            ss.insert("network".into(), json!("raw"));
         } else {
             ss.insert("network".into(), json!("tcp"));
         }
@@ -823,9 +843,25 @@ fn singbox_to_xray_outbound(ob: &Value, tag: &str, dialer_proxy: Option<&str>) -
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
 
+            let encryption = ob
+                .get("encryption")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("none");
+            let pqv = tls
+                .and_then(|t| t.get("reality"))
+                .and_then(|r| r.get("mldsa65_verify").or_else(|| r.get("mldsa65Verify")))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let ech_list = tls
+                .and_then(|t| t.get("ech_config_list").or_else(|| t.get("echConfigList")))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+
             let mut user = serde_json::Map::new();
             user.insert("id".into(), json!(uuid));
-            user.insert("encryption".into(), json!("none"));
+            user.insert("encryption".into(), json!(encryption));
             if !flow.is_empty() {
                 user.insert("flow".into(), json!(flow));
             }
@@ -834,15 +870,15 @@ fn singbox_to_xray_outbound(ob: &Value, tag: &str, dialer_proxy: Option<&str>) -
             apply_transport(&mut ss);
             if !pbk.is_empty() {
                 ss.insert("security".into(), json!("reality"));
-                ss.insert(
-                    "realitySettings".into(),
-                    json!({
-                        "serverName": sni,
-                        "fingerprint": fp,
-                        "publicKey": pbk,
-                        "shortId": sid
-                    }),
-                );
+                let mut rs = serde_json::Map::new();
+                rs.insert("serverName".into(), json!(sni));
+                rs.insert("fingerprint".into(), json!(fp));
+                rs.insert("publicKey".into(), json!(pbk));
+                rs.insert("shortId".into(), json!(sid));
+                if !pqv.is_empty() {
+                    rs.insert("mldsa65Verify".into(), json!(pqv));
+                }
+                ss.insert("realitySettings".into(), Value::Object(rs));
             } else if tls.and_then(|t| t.get("enabled")).and_then(|v| v.as_bool()).unwrap_or(false) {
                 ss.insert("security".into(), json!("tls"));
                 let mut ts = serde_json::Map::new();
@@ -853,6 +889,9 @@ fn singbox_to_xray_outbound(ob: &Value, tag: &str, dialer_proxy: Option<&str>) -
                 }
                 if let Some(alpn) = tls.and_then(|t| t.get("alpn")).and_then(|v| v.as_array()) {
                     ts.insert("alpn".into(), Value::Array(alpn.clone()));
+                }
+                if !ech_list.is_empty() {
+                    ts.insert("echConfigList".into(), json!(ech_list));
                 }
                 ss.insert("tlsSettings".into(), Value::Object(ts));
             }
@@ -1002,6 +1041,114 @@ fn singbox_to_xray_outbound(ob: &Value, tag: &str, dialer_proxy: Option<&str>) -
                 m.insert("streamSettings".into(), json!({ "sockopt": Value::Object(sockopt) }));
             }
             Some(Value::Object(m))
+        }
+        "hysteria2" | "hysteria2x" => {
+            let password = ob.get("password").and_then(|v| v.as_str()).unwrap_or("");
+            let tls = ob.get("tls");
+            let sni = tls
+                .and_then(|t| t.get("server_name"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(server);
+            let skip_cert = if typ == "hysteria2x" {
+                true
+            } else {
+                tls.and_then(|t| t.get("insecure"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+            };
+            let mut ts = serde_json::Map::new();
+            ts.insert("serverName".into(), json!(sni));
+            ts.insert("alpn".into(), json!(["h3"]));
+            if skip_cert {
+                ts.insert("allowInsecure".into(), json!(true));
+            }
+            if let Some(ech) = tls
+                .and_then(|t| t.get("ech_config_list").or_else(|| t.get("echConfigList")))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                ts.insert("echConfigList".into(), json!(ech));
+            }
+
+            let mut finalmask = serde_json::Map::new();
+            if let Some(obfs) = ob.get("obfs") {
+                let ot = obfs.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                let op = obfs.get("password").and_then(|v| v.as_str()).unwrap_or("");
+                if ot.eq_ignore_ascii_case("salamander") && !op.is_empty() {
+                    finalmask.insert(
+                        "udp".into(),
+                        json!([{ "type": "salamander", "settings": { "password": op } }]),
+                    );
+                }
+            }
+            let up_mbps = ob.get("up_mbps").and_then(|v| v.as_u64()).unwrap_or(0);
+            let down_mbps = ob.get("down_mbps").and_then(|v| v.as_u64()).unwrap_or(0);
+            let mut quic_params = serde_json::Map::new();
+            if up_mbps > 0 || down_mbps > 0 {
+                quic_params.insert("congestion".into(), json!("brutal"));
+                if up_mbps > 0 {
+                    quic_params.insert("brutalUp".into(), json!(format!("{up_mbps} mbps")));
+                }
+                if down_mbps > 0 {
+                    quic_params.insert("brutalDown".into(), json!(format!("{down_mbps} mbps")));
+                }
+            } else {
+                quic_params.insert("congestion".into(), json!("bbr"));
+            }
+            let hop_spec = ob
+                .get("server_ports")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str())
+                        .map(|s| s.replace(':', "-"))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    ob.get("hop_ports")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.replace(':', "-"))
+                        .filter(|s| !s.is_empty())
+                });
+            if let Some(ports) = hop_spec {
+                let hi_raw = ob
+                    .get("hop_interval")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("30s");
+                let hi = if hi_raw.ends_with('s') {
+                    hi_raw.to_string()
+                } else {
+                    format!("{hi_raw}s")
+                };
+                quic_params.insert("udpHop".into(), json!({ "ports": ports, "interval": hi }));
+            }
+            finalmask.insert("quicParams".into(), Value::Object(quic_params));
+
+            let mut ss = serde_json::Map::new();
+            ss.insert("network".into(), json!("hysteria"));
+            ss.insert("security".into(), json!("tls"));
+            ss.insert("tlsSettings".into(), Value::Object(ts));
+            ss.insert(
+                "hysteriaSettings".into(),
+                json!({ "version": 2, "auth": password }),
+            );
+            ss.insert("finalmask".into(), Value::Object(finalmask));
+            if !sockopt.is_empty() {
+                ss.insert("sockopt".into(), Value::Object(sockopt));
+            }
+            Some(json!({
+                "tag": tag,
+                "protocol": "hysteria",
+                "settings": {
+                    "version": 2,
+                    "address": server,
+                    "port": port
+                },
+                "streamSettings": Value::Object(ss)
+            }))
         }
         _ => None,
     }
@@ -2404,7 +2551,7 @@ pub fn generate_mixed_config(
                     json!([
                         "Mixed Xray Config (MASQUE + Lantern VLESS/VMess/SS/Trojan)",
                         if skipped_non_xray > 0 {
-                            format!("{skipped_non_xray} Hysteria/Hysteria2 (UDP) node(s) skipped: Xray JSON cannot carry them; use Clash/Mihomo or sing-box/Hiddify")
+                            format!("{skipped_non_xray} Hysteria v1 / unsupported UDP node(s) skipped: Xray v26 natively carries Hysteria2, VLESS XHTTP, REALITY & MASQUE; use Clash/Mihomo or sing-box for Hysteria v1 / TUIC")
                         } else {
                             "All nodes included".into()
                         }
@@ -2445,7 +2592,7 @@ pub fn generate_mixed_config(
             let mut validation = validate_output(format, &text, count);
             if skipped_non_xray > 0 {
                 validation.warnings.push(format!(
-                    "{skipped_non_xray} Hysteria/Hysteria2 (UDP) node(s) skipped: Xray JSON cannot carry them; use Clash/Mihomo or sing-box/Hiddify"
+                    "{skipped_non_xray} Hysteria v1 / unsupported UDP node(s) skipped: Xray v26 natively carries Hysteria2, VLESS XHTTP, REALITY & MASQUE; use Clash/Mihomo or sing-box for Hysteria v1 / TUIC"
                 ));
             }
             validation.warnings.extend(pin_warnings);
@@ -2920,17 +3067,53 @@ pub fn apply_sni_spoof_xray(outbounds: &mut Vec<Value>, spoof: &SniSpoofSettings
                 if spoof.allow_insecure {
                     tls.insert("allowInsecure".into(), json!(true));
                 }
+                if spoof.ech_enabled {
+                    let ech_val = if spoof.ech_config.trim().is_empty() {
+                        "cloudflare-ech.com+https://1.1.1.1/dns-query"
+                    } else {
+                        spoof.ech_config.trim()
+                    };
+                    tls.insert("echConfigList".into(), json!(ech_val));
+                }
             }
             if spoof.tls_fragment && !is_masque {
                 let net = stream.get("network").and_then(|v| v.as_str()).unwrap_or("tcp");
                 if matches!(net, "tcp" | "raw" | "ws" | "websocket" | "grpc" | "httpupgrade" | "xhttp" | "h2") {
-                    let sockopt = stream
-                        .entry("sockopt".to_string())
-                        .or_insert_with(|| json!({}));
-                    if let Some(so) = sockopt.as_object_mut() {
-                        if !so.contains_key("dialerProxy") {
-                            so.insert("dialerProxy".into(), json!("sni-fragment"));
-                            used_fragment = true;
+                    if spoof.xray_finalmask {
+                        let fm = stream
+                            .entry("finalmask".to_string())
+                            .or_insert_with(|| json!({}));
+                        if let Some(fm_obj) = fm.as_object_mut() {
+                            fm_obj.insert(
+                                "tcp".into(),
+                                json!([{
+                                    "type": "fragment",
+                                    "settings": {
+                                        "packets": "tlshello",
+                                        "lengths": [frag_len],
+                                        "delays": [frag_int]
+                                    }
+                                }]),
+                            );
+                            if spoof.padding_noise {
+                                fm_obj.insert(
+                                    "udp".into(),
+                                    json!([{
+                                        "type": "noise",
+                                        "settings": { "reset": "10-30", "type": "exp", "packet": "<b 0d0a0d0a><t><r 24>" }
+                                    }]),
+                                );
+                            }
+                        }
+                    } else {
+                        let sockopt = stream
+                            .entry("sockopt".to_string())
+                            .or_insert_with(|| json!({}));
+                        if let Some(so) = sockopt.as_object_mut() {
+                            if !so.contains_key("dialerProxy") {
+                                so.insert("dialerProxy".into(), json!("sni-fragment"));
+                                used_fragment = true;
+                            }
                         }
                     }
                 }

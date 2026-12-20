@@ -401,6 +401,9 @@
       latSimpleTitle: "بررسی یک‌کلیکی سلامت اینترنت",
       latSimpleSub: "بررسی سریع دسترسی، اختلال DNS/TLS و وضعیت اتصال بدون گزینه‌های پیچیده.",
       latQuickHealthBtn: "بررسی سلامت اتصال من",
+      vpnEngineLbl: "هسته اجرای VPN",
+      sniXrayFinalmaskLbl: "Xray v26 Native Finalmask",
+      auditUseVpnBtn: "پورت VPN",
     },
     en: {
       appSub: "Network Tunnel & Routing Client",
@@ -700,6 +703,9 @@
       latSimpleTitle: "One-Click Connection Health Check",
       latSimpleSub: "Fast check for reachability, DNS/TLS interference, and tunnel readiness without technical knobs.",
       latQuickHealthBtn: "Check My Connection Health",
+      vpnEngineLbl: "VPN Core Engine",
+      sniXrayFinalmaskLbl: "Xray v26 Native Finalmask",
+      auditUseVpnBtn: "VPN Port",
     },
   };
 
@@ -1839,6 +1845,7 @@
         apply_to_proxies: $("spoofApplyProxies") ? $("spoofApplyProxies").checked : true,
         ech_enabled: $("sniEchEnabled") ? $("sniEchEnabled").checked : false,
         ech_config: $("sniEchConfig") ? $("sniEchConfig").value.trim() : "",
+        xray_finalmask: $("sniXrayFinalmask") ? $("sniXrayFinalmask").checked : false,
       },
     };
   }
@@ -1870,6 +1877,7 @@
       if ($("spoofApplyProxies")) $("spoofApplyProxies").checked = sp.apply_to_proxies !== false;
       if ($("sniEchEnabled")) $("sniEchEnabled").checked = !!sp.ech_enabled;
       if ($("sniEchConfig")) $("sniEchConfig").value = sp.ech_config || "";
+      if ($("sniXrayFinalmask")) $("sniXrayFinalmask").checked = !!sp.xray_finalmask;
     }
     if (ms.masque) {
       if (ms.masque.os) setOs(ms.masque.os);
@@ -3650,6 +3658,7 @@
   let vpnState = {
     mode: "system_proxy",
     routing_mode: "rule",
+    core_engine: "mihomo",
     filter: "all",
     regionFilter: "all",
     chainPreset: "custom_2hop",
@@ -4142,6 +4151,10 @@
         vpnState.routing_mode = st.routing_mode;
         $("vpnRouteSeg")?.querySelectorAll("button").forEach((x) => x.classList.toggle("active", x.dataset.vroute === st.routing_mode));
       }
+      if (st.core_engine && $("vpnEngineSeg")) {
+        vpnState.core_engine = st.core_engine;
+        $("vpnEngineSeg").querySelectorAll("button").forEach((x) => x.classList.toggle("active", x.dataset.vengine === st.core_engine));
+      }
       if ($("vpnMixedPort") && st.mixed_port && document.activeElement !== $("vpnMixedPort")) {
         $("vpnMixedPort").value = st.mixed_port;
       }
@@ -4245,6 +4258,7 @@
         server_name: $("vpnServerSelect")?.value || null,
         mode: vpnState.mode,
         routing_mode: vpnState.routing_mode,
+        core_engine: vpnState.core_engine || "mihomo",
         chain_enabled: !!$("vpnChainEnabled")?.checked,
         chain_preset: vpnState.chainPreset || "custom_2hop",
         chain_front_name: $("vpnChainFront")?.value || null,
@@ -4514,6 +4528,15 @@
             if (res.status) applyVpnStatus(res.status);
           } catch (e) { toast(e.message, true); }
         }
+      }));
+    }
+    if ($("vpnEngineSeg")) {
+      $("vpnEngineSeg").querySelectorAll("button").forEach((b) => b.addEventListener("click", () => {
+        $("vpnEngineSeg").querySelectorAll("button").forEach((x) => x.classList.remove("active"));
+        b.classList.add("active");
+        vpnState.core_engine = b.dataset.vengine || "mihomo";
+        requestAnimationFrame(() => updatePillGlide($("vpnEngineSeg")));
+        toast(`VPN Engine: ${vpnState.core_engine === "xray" ? "Xray-core v26" : "Mihomo"}`);
       }));
     }
     if ($("vpnElevateBtn")) {
@@ -4947,7 +4970,7 @@
     ["mixIncMasque", "mixIncLantern", "mixIncCustom", "mixAdBlock", "mixBlockQuic", "mixChainMode", "mixRoutingMode", "mixFormat",
       "exitEnabled", "exitServer", "exitCountry", "exitViaMasque", "exitStrict", "exitSvcGoogle", "exitSvcAntigravity", "exitSvcGemini", "exitSvcYoutube", "exitCustomDomains",
       "psiphonEnabled", "psiphonUseExit", "psiphonMode", "psiphonHost", "psiphonPort", "psiphonRegion",
-      "spoofEnabled", "spoofSni", "spoofReplaceSni", "spoofTlsFrag", "spoofRecFrag", "spoofPadding", "spoofUtls", "spoofFragLen", "spoofFragInt", "spoofAllowInsecure", "spoofApplyMasque", "spoofApplyProxies", "sniEchEnabled", "sniEchConfig",
+      "spoofEnabled", "spoofSni", "spoofReplaceSni", "spoofTlsFrag", "spoofRecFrag", "spoofPadding", "spoofUtls", "spoofFragLen", "spoofFragInt", "spoofAllowInsecure", "spoofApplyMasque", "spoofApplyProxies", "sniEchEnabled", "sniEchConfig", "sniXrayFinalmask",
       "abMode", "abSilentDrop", "abAntiBypass", "abDnsNoError", "abWhitelist", "abBlacklist", "abCustomLists",
       "tunEnabled", "tunStack", "clashPort", "singboxPort", "allowLan", "dnsStrategy", "clashDash", "urlTestInt", "strictExitDns"
     ].forEach((id) => {

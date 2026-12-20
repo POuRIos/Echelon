@@ -107,7 +107,7 @@ pub fn psiphon_fallback_available(settings: &MixedSettings) -> bool {
 pub fn is_xray_compatible_outbound(ob: &Value) -> bool {
     matches!(
         ob.get("type").and_then(|v| v.as_str()).unwrap_or(""),
-        "vless" | "vmess" | "shadowsocks" | "trojan"
+        "vless" | "vmess" | "shadowsocks" | "trojan" | "hysteria2" | "hysteria2x"
     )
 }
 
@@ -1460,6 +1460,7 @@ pub fn synthesize_goal_profile(
         s.sni_spoof.utls_fingerprint = "firefox".into();
         s.sni_spoof.apply_to_masque = true;
         s.sni_spoof.apply_to_proxies = true;
+        s.sni_spoof.xray_finalmask = true;
         if !is_gaming {
             s.masque.mode = "h2".into();
             s.masque.sni = "chatgpt.com".into();

@@ -183,17 +183,23 @@ fn test_3_and_4_and_5_hysteria_clash_singbox_xray() {
     assert_eq!(sb_doc["route"]["rules"][0]["action"], "sniff");
     assert_eq!(sb_doc["route"]["rules"][1]["action"], "hijack-dns");
 
-    // 5. Xray
+    // 5. Xray v26 natively carries Hysteria2 while skipping Hysteria v1 with a warning
     for fmt in ["xray_pc", "xray_mobile"] {
         let mut ms_x = MixedSettings::default();
         ms_x.output_format = fmt.into();
         let out_x = generate_mixed_config(Some(&key), &lantern, &[h1.clone(), h2.clone()], &ms_x);
         assert!(out_x.validation.valid, "{fmt} errors: {:?}", out_x.validation.errors);
-        assert!(!out_x.text.contains("\"hysteria\""));
-        assert!(!out_x.text.contains("\"hysteria2\""));
+        assert!(
+            out_x.text.contains("\"protocol\": \"hysteria\""),
+            "expected native Xray v26 hysteria2 in {fmt}"
+        );
+        assert!(
+            out_x.text.contains("\"hysteriaSettings\""),
+            "expected hysteriaSettings in {fmt}"
+        );
         assert!(
             out_x.validation.warnings.iter().any(|w| w.contains("Hysteria")),
-            "expected Hysteria warning in {fmt}: {:?}",
+            "expected Hysteria v1 skip warning in {fmt}: {:?}",
             out_x.validation.warnings
         );
     }
@@ -271,7 +277,8 @@ fn test_6_exit_pin_across_formats() {
         .iter()
         .find(|o| o["tag"] == "pinned-exit")
         .unwrap();
-    assert_eq!(pin_ob["protocol"], "vless");
+    // Xray v26 natively supports Hysteria2, so pinned-exit uses the Sweden Hysteria2 node directly
+    assert_eq!(pin_ob["protocol"], "hysteria");
 
     // sing-box
     let mut ms_sb = MixedSettings::default();

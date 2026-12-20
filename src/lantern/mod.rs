@@ -1805,17 +1805,34 @@ pub fn parse_custom_link(raw_link: &str) -> Result<CustomNode, String> {
             let sid = params.get("sid").cloned().unwrap_or_default();
             let fp = params.get("fp").cloned().unwrap_or_else(|| "chrome".into());
             let flow = params.get("flow").cloned().unwrap_or_default();
+            let encryption = params
+                .get("encryption")
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
             let net = params.get("type").cloned().unwrap_or_else(|| "tcp".into());
             let security = params.get("security").cloned().unwrap_or_default();
             let path = params.get("path").cloned().unwrap_or_default();
             let ws_host = params.get("host").cloned().unwrap_or_default();
             let svc = params.get("serviceName").cloned().unwrap_or_default();
+            let pqv = params
+                .get("pqv")
+                .or_else(|| params.get("mldsa65Verify"))
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            let ech = params
+                .get("ech")
+                .or_else(|| params.get("echConfigList"))
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
             let mut ob = serde_json::Map::new();
             ob.insert("type".into(), json!("vless"));
             ob.insert("tag".into(), json!(name));
             ob.insert("server".into(), json!(host));
             ob.insert("server_port".into(), json!(port));
             ob.insert("uuid".into(), json!(uuid_dec));
+            if !encryption.is_empty() && encryption != "none" {
+                ob.insert("encryption".into(), json!(encryption));
+            }
             if !flow.is_empty() {
                 ob.insert("flow".into(), json!(flow));
             }
@@ -1850,7 +1867,16 @@ pub fn parse_custom_link(raw_link: &str) -> Result<CustomNode, String> {
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| "auto".into());
                 tr.insert("mode".into(), json!(xmode));
+                if let Some(raw_extra) = params.get("extra").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                    if let Ok(parsed_extra) = serde_json::from_str::<Value>(raw_extra) {
+                        tr.insert("extra".into(), parsed_extra);
+                    } else {
+                        tr.insert("extra".into(), json!(raw_extra));
+                    }
+                }
                 ob.insert("transport".into(), Value::Object(tr));
+            } else if net == "raw" {
+                ob.insert("transport".into(), json!({ "type": "raw" }));
             }
             if !sni.is_empty() || !pbk.is_empty() || security == "tls" || security == "reality" {
                 let mut tls = serde_json::Map::new();
@@ -1876,6 +1902,9 @@ pub fn parse_custom_link(raw_link: &str) -> Result<CustomNode, String> {
                         tls.insert("alpn".into(), json!(list));
                     }
                 }
+                if !ech.is_empty() {
+                    tls.insert("ech_config_list".into(), json!(ech));
+                }
                 tls.insert("utls".into(), json!({ "enabled": true, "fingerprint": fp }));
                 if !pbk.is_empty() {
                     let mut r = serde_json::Map::new();
@@ -1883,6 +1912,9 @@ pub fn parse_custom_link(raw_link: &str) -> Result<CustomNode, String> {
                     r.insert("public_key".into(), json!(pbk));
                     if !sid.is_empty() {
                         r.insert("short_id".into(), json!(sid));
+                    }
+                    if !pqv.is_empty() {
+                        r.insert("mldsa65_verify".into(), json!(pqv));
                     }
                     tls.insert("reality".into(), Value::Object(r));
                 }
