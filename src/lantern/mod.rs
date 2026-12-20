@@ -34,12 +34,21 @@ fn is_forbidden_ip(ip: IpAddr) -> bool {
                 || o[0] == 0
                 || o[0] >= 240
                 || (o[0] == 100 && (64..=127).contains(&o[1]))
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                || (o[0] == 192 && o[1] == 0 && o[2] == 2)
+                || (o[0] == 198 && (18..=19).contains(&o[1]))
+                || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+                || (o[0] == 203 && o[1] == 0 && o[2] == 113)
         }
         IpAddr::V6(v6) => {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return is_forbidden_ip(IpAddr::V4(v4));
             }
             let seg = v6.segments();
+            // Documentation prefix 2001:db8::/32
+            if seg[0] == 0x2001 && seg[1] == 0x0db8 {
+                return true;
+            }
             // NAT64 64:ff9b::/96 wrapping embedded IPv4
             if seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0 {
                 let embedded = std::net::Ipv4Addr::new(
@@ -66,14 +75,55 @@ pub fn validate_external_url_syntax(raw: &str) -> Result<reqwest::Url, String> {
         "http" | "https" => {}
         s => return Err(format!("Unsupported URL scheme '{s}'; only http/https allowed")),
     }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("Embedded credentials in external URL are not allowed".into());
+    }
     let host = url.host_str().ok_or("URL missing host")?.trim();
     let lower = host.to_ascii_lowercase();
     if lower == "localhost"
+        || lower.ends_with(".localhost")
         || lower.ends_with(".local")
+        || lower.ends_with(".localdomain")
         || lower.ends_with(".internal")
+        || lower.ends_with(".lan")
+        || lower.ends_with(".home.arpa")
+        || lower == "metadata"
+        || lower == "instance-data"
         || lower == "metadata.google.internal"
+        || lower == "metadata.azure.com"
     {
         return Err(format!("Blocked internal host '{host}'"));
+    }
+    if let Some(port) = url.port() {
+        if matches!(
+            port,
+            22 | 23
+                | 25
+                | 53
+                | 110
+                | 135
+                | 137
+                | 138
+                | 139
+                | 143
+                | 445
+                | 587
+                | 1433
+                | 1521
+                | 2049
+                | 2375
+                | 2376
+                | 3306
+                | 3389
+                | 5432
+                | 5900
+                | 6379
+                | 9200
+                | 11211
+                | 27017
+        ) {
+            return Err(format!("Blocked sensitive service port {port}"));
+        }
     }
     let clean_host = host.trim_start_matches('[').trim_end_matches(']');
     if let Ok(ip) = clean_host.parse::<IpAddr>() {
@@ -110,6 +160,68 @@ pub async fn validate_and_resolve_external_url(raw: &str) -> Result<(reqwest::Ur
 pub async fn validate_external_url(raw: &str) -> Result<reqwest::Url, String> {
     let (url, _) = validate_and_resolve_external_url(raw).await?;
     Ok(url)
+}
+
+/// Validates an optional local proxy URL used for fetching chained subscriptions.
+/// Only loopback `http://`, `socks5://`, or `socks5h://` endpoints are permitted.
+pub fn validate_local_proxy_url(raw: &str) -> Result<reqwest::Url, String> {
+    let url = reqwest::Url::parse(raw.trim()).map_err(|e| format!("Invalid proxy URL: {e}"))?;
+    match url.scheme() {
+        "http" | "socks5" | "socks5h" => {}
+        s => return Err(format!("Unsupported proxy scheme '{s}'; only http/socks5/socks5h allowed")),
+    }
+    let host = url
+        .host_str()
+        .ok_or("Proxy URL missing host")?
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    if !matches!(host.as_str(), "127.0.0.1" | "::1" | "localhost") {
+        return Err(format!("Proxy URL host '{host}' must be loopback (127.0.0.1 / localhost / ::1)"));
+    }
+    Ok(url)
+}
+
+/// Rejects binary executables, media, archives, and bare HTML error pages from subscription fetches.
+pub fn validate_subscription_payload(content_type: Option<&str>, bytes: &[u8]) -> Result<(), String> {
+    if let Some(ct) = content_type {
+        let lower = ct.trim().to_ascii_lowercase();
+        let mime = lower.split(';').next().unwrap_or("").trim();
+        if mime.starts_with("image/")
+            || mime.starts_with("video/")
+            || mime.starts_with("audio/")
+            || mime.starts_with("font/")
+            || matches!(
+                mime,
+                "application/pdf"
+                    | "application/zip"
+                    | "application/gzip"
+                    | "application/x-gzip"
+                    | "application/x-msdownload"
+                    | "application/x-executable"
+                    | "application/vnd.microsoft.portable-executable"
+            )
+        {
+            return Err(format!("Disallowed subscription Content-Type '{mime}'"));
+        }
+    }
+    if bytes.starts_with(b"MZ")
+        || bytes.starts_with(b"\x7fELF")
+        || bytes.starts_with(b"%PDF")
+        || bytes.starts_with(b"\x89PNG")
+        || bytes.starts_with(b"PK\x03\x04")
+        || bytes.starts_with(b"\x1f\x8b")
+    {
+        return Err("Subscription response appears to be binary content".into());
+    }
+    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(512)]).to_ascii_lowercase();
+    if (head.contains("<!doctype html") || head.contains("<html"))
+        && !bytes.windows(3).any(|w| w == b"://")
+        && !head.contains("proxies:")
+    {
+        return Err("Subscription URL returned an HTML page instead of proxy config".into());
+    }
+    Ok(())
 }
 
 pub struct LanternClient {
@@ -535,81 +647,101 @@ impl LanternClient {
         url: &str,
         proxy_url: Option<&str>,
     ) -> Result<Vec<CustomNode>, String> {
+        let proxy_clean = proxy_url.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(p_url) = proxy_clean {
+            validate_local_proxy_url(p_url)?;
+        }
         let mut current = url.to_string();
         let mut bytes: Vec<u8> = Vec::new();
+        let mut content_type: Option<String> = None;
         let mut fetched = false;
 
-        for hop in 0..=5 {
-            let proxy_clean = proxy_url.map(str::trim).filter(|s| !s.is_empty());
-            let (validated, addrs) = if proxy_clean.is_some() {
-                (validate_external_url_syntax(&current)?, Vec::new())
-            } else {
-                validate_and_resolve_external_url(&current).await?
-            };
-            let host = validated
-                .host_str()
-                .ok_or("URL missing host")?
-                .trim_start_matches('[')
-                .trim_end_matches(']')
-                .to_string();
-            let mut builder = reqwest::Client::builder()
-                .timeout(Duration::from_secs(20))
-                .redirect(reqwest::redirect::Policy::none())
-                .user_agent(concat!("Echelon/", env!("CARGO_PKG_VERSION")));
-            if let Some(p_url) = proxy_clean {
-                let proxy = reqwest::Proxy::all(p_url)
-                    .map_err(|e| format!("Invalid proxy URL {p_url}: {e}"))?;
-                builder = builder.proxy(proxy);
-            } else if host.parse::<IpAddr>().is_err() && !addrs.is_empty() {
-                builder = builder.resolve_to_addrs(&host, &addrs);
-            }
-            let client = builder.build().map_err(|e| format!("HTTP client error: {e}"))?;
-            let mut resp = client
-                .get(validated.clone())
-                .send()
-                .await
-                .map_err(|e| format!("Failed to fetch subscription URL: {e}"))?;
-
-            let status = resp.status();
-            if status.is_redirection() {
-                if hop == 5 {
-                    return Err("Too many redirects (max 5)".into());
-                }
-                let loc = resp
-                    .headers()
-                    .get(reqwest::header::LOCATION)
-                    .and_then(|v| v.to_str().ok())
-                    .ok_or("Redirect missing Location header")?;
-                current = validated
-                    .join(loc)
-                    .map_err(|e| format!("Invalid redirect URL: {e}"))?
+        let fetch_res = tokio::time::timeout(Duration::from_secs(30), async {
+            for hop in 0..=5 {
+                let (validated, addrs) = if proxy_clean.is_some() {
+                    (validate_external_url_syntax(&current)?, Vec::new())
+                } else {
+                    validate_and_resolve_external_url(&current).await?
+                };
+                let host = validated
+                    .host_str()
+                    .ok_or("URL missing host")?
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
                     .to_string();
-                continue;
-            }
-            if !status.is_success() {
-                return Err(format!("Subscription URL returned HTTP {}", status.as_u16()));
-            }
-            if let Some(len) = resp.content_length() {
-                if len as usize > MAX_SUB_BYTES {
-                    return Err("Subscription response exceeds 5 MB limit".into());
+                let mut builder = reqwest::Client::builder()
+                    .connect_timeout(Duration::from_secs(6))
+                    .timeout(Duration::from_secs(12))
+                    .redirect(reqwest::redirect::Policy::none())
+                    .user_agent(concat!("Echelon/", env!("CARGO_PKG_VERSION")));
+                if let Some(p_url) = proxy_clean {
+                    let proxy = reqwest::Proxy::all(p_url)
+                        .map_err(|e| format!("Invalid proxy URL {p_url}: {e}"))?;
+                    builder = builder.proxy(proxy);
+                } else if host.parse::<IpAddr>().is_err() && !addrs.is_empty() {
+                    builder = builder.resolve_to_addrs(&host, &addrs);
                 }
-            }
-            while let Some(chunk) = resp
-                .chunk()
-                .await
-                .map_err(|e| format!("Failed to read subscription body: {e}"))?
-            {
-                if bytes.len() + chunk.len() > MAX_SUB_BYTES {
-                    return Err("Subscription response exceeds 5 MB limit".into());
+                let client = builder.build().map_err(|e| format!("HTTP client error: {e}"))?;
+                let mut resp = client
+                    .get(validated.clone())
+                    .send()
+                    .await
+                    .map_err(|e| format!("Failed to fetch subscription URL: {e}"))?;
+
+                let status = resp.status();
+                if status.is_redirection() {
+                    if hop == 5 {
+                        return Err("Too many redirects (max 5)".into());
+                    }
+                    let loc = resp
+                        .headers()
+                        .get(reqwest::header::LOCATION)
+                        .and_then(|v| v.to_str().ok())
+                        .ok_or("Redirect missing Location header")?;
+                    current = validated
+                        .join(loc)
+                        .map_err(|e| format!("Invalid redirect URL: {e}"))?
+                        .to_string();
+                    continue;
                 }
-                bytes.extend_from_slice(&chunk);
+                if !status.is_success() {
+                    return Err(format!("Subscription URL returned HTTP {}", status.as_u16()));
+                }
+                content_type = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.to_string());
+                if let Some(len) = resp.content_length() {
+                    if len as usize > MAX_SUB_BYTES {
+                        return Err("Subscription response exceeds 5 MB limit".into());
+                    }
+                }
+                while let Some(chunk) = resp
+                    .chunk()
+                    .await
+                    .map_err(|e| format!("Failed to read subscription body: {e}"))?
+                {
+                    if bytes.len() + chunk.len() > MAX_SUB_BYTES {
+                        return Err("Subscription response exceeds 5 MB limit".into());
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+                fetched = true;
+                break;
             }
-            fetched = true;
-            break;
+            Ok::<(), String>(())
+        })
+        .await;
+        match fetch_res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(e),
+            Err(_) => return Err("Subscription fetch timed out (max 30s)".into()),
         }
         if !fetched {
             return Err("Failed to fetch subscription".into());
         }
+        validate_subscription_payload(content_type.as_deref(), &bytes)?;
         let body = String::from_utf8_lossy(&bytes);
         let trimmed = body.trim();
         let text = if !trimmed.contains("://") && !trimmed.contains("proxies:") {

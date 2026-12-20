@@ -28,6 +28,171 @@ extern "system" {
         b_initial_owner: i32,
         lp_name: *const u16,
     ) -> HANDLE;
+    fn CreateJobObjectW(
+        lp_job_attributes: *const core::ffi::c_void,
+        lp_name: *const u16,
+    ) -> HANDLE;
+    fn SetInformationJobObject(
+        h_job: HANDLE,
+        job_object_information_class: u32,
+        lp_job_object_information: *const core::ffi::c_void,
+        cb_job_object_information_length: u32,
+    ) -> i32;
+    fn AssignProcessToJobObject(h_job: HANDLE, h_process: HANDLE) -> i32;
+    fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> HANDLE;
+    fn QueryFullProcessImageNameW(
+        h_process: HANDLE,
+        dw_flags: u32,
+        lp_exe_name: *mut u16,
+        lpdw_size: *mut u32,
+    ) -> i32;
+}
+
+/// Win32 Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
+/// Guarantees supervised `mihomo.exe` / `xray.exe` child processes are terminated by the OS
+/// kernel immediately if Echelon crashes or exits abruptly.
+pub struct ChildJobObject {
+    #[cfg(windows)]
+    handle: HANDLE,
+}
+
+#[cfg(windows)]
+unsafe impl Send for ChildJobObject {}
+#[cfg(windows)]
+unsafe impl Sync for ChildJobObject {}
+
+impl ChildJobObject {
+    pub fn new_kill_on_close() -> Option<Self> {
+        #[cfg(windows)]
+        unsafe {
+            #[repr(C)]
+            #[derive(Default)]
+            struct JobObjectBasicLimitInformation {
+                per_process_user_time_limit: i64,
+                per_job_user_time_limit: i64,
+                limit_flags: u32,
+                minimum_working_set_size: usize,
+                maximum_working_set_size: usize,
+                active_process_limit: u32,
+                affinity: usize,
+                priority_class: u32,
+                scheduling_class: u32,
+            }
+            #[repr(C)]
+            #[derive(Default)]
+            struct IoCounters {
+                read_operation_count: u64,
+                write_operation_count: u64,
+                other_operation_count: u64,
+                read_transfer_count: u64,
+                write_transfer_count: u64,
+                other_transfer_count: u64,
+            }
+            #[repr(C)]
+            #[derive(Default)]
+            struct JobObjectExtendedLimitInformation {
+                basic_limit_information: JobObjectBasicLimitInformation,
+                io_info: IoCounters,
+                process_memory_limit: usize,
+                job_memory_limit: usize,
+                peak_process_memory_used: usize,
+                peak_job_memory_used: usize,
+            }
+            const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+            const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
+
+            let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if handle.is_null() {
+                return None;
+            }
+            let mut info = JobObjectExtendedLimitInformation::default();
+            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                handle,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                (&info as *const JobObjectExtendedLimitInformation).cast(),
+                std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+            );
+            if ok == 0 {
+                CloseHandle(handle);
+                return None;
+            }
+            Some(Self { handle })
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
+    pub fn assign_child(&self, child: &std::process::Child) -> bool {
+        #[cfg(windows)]
+        unsafe {
+            use std::os::windows::io::AsRawHandle;
+            if self.handle.is_null() {
+                return false;
+            }
+            let proc_handle = child.as_raw_handle() as HANDLE;
+            AssignProcessToJobObject(self.handle, proc_handle) != 0
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = child;
+            false
+        }
+    }
+}
+
+impl Drop for ChildJobObject {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        unsafe {
+            if !self.handle.is_null() {
+                CloseHandle(self.handle);
+                self.handle = std::ptr::null_mut();
+            }
+        }
+    }
+}
+
+/// Verifies that a live OS PID still belongs to the expected VPN engine (`mihomo` or `xray`)
+/// before sending a termination signal, preventing accidental termination of recycled PIDs.
+pub fn process_image_matches_engine(pid: u32, expected_engine: &str) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(windows)]
+    unsafe {
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return false;
+        }
+        let mut buf = vec![0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len);
+        CloseHandle(h);
+        if ok == 0 || len == 0 {
+            return false;
+        }
+        let path_str = String::from_utf16_lossy(&buf[..len as usize]);
+        let base = std::path::Path::new(&path_str)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let exp = expected_engine.trim().to_ascii_lowercase();
+        if exp.is_empty() {
+            base.contains("mihomo") || base.contains("xray") || base.contains("sing-box")
+        } else {
+            base.contains(&exp)
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (pid, expected_engine);
+        false
+    }
 }
 
 fn to_wide(s: &str) -> Vec<u16> {
@@ -758,10 +923,31 @@ pub struct SystemProxySnapshot {
     pub proxy_override: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProxyGuardRecord {
     pub pid: u32,
     pub snapshot: SystemProxySnapshot,
+    #[serde(default)]
+    pub engine_name: String,
+    #[serde(default)]
+    pub exe_path: String,
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub listen_port: u16,
+    #[serde(default)]
+    pub created_at_unix: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct NetworkRecoveryReport {
+    pub proxy_guard_found: bool,
+    pub pid_checked: Option<u32>,
+    pub pid_terminated: bool,
+    pub pid_skipped_mismatch: bool,
+    pub proxy_restored: bool,
+    pub stale_configs_removed: usize,
+    pub egress_cache_invalidated: bool,
 }
 
 fn proxy_guard_path(data_dir: &std::path::Path) -> std::path::PathBuf {
@@ -773,13 +959,34 @@ pub fn save_proxy_guard(
     snapshot: &SystemProxySnapshot,
     pid: u32,
 ) -> Result<(), String> {
+    save_proxy_guard_detailed(data_dir, snapshot, pid, "", "", "system_proxy", 0)
+}
+
+pub fn save_proxy_guard_detailed(
+    data_dir: &std::path::Path,
+    snapshot: &SystemProxySnapshot,
+    pid: u32,
+    engine_name: &str,
+    exe_path: &str,
+    mode: &str,
+    listen_port: u16,
+) -> Result<(), String> {
     let path = proxy_guard_path(data_dir);
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
+    let created_at_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
     let rec = ProxyGuardRecord {
         pid,
         snapshot: snapshot.clone(),
+        engine_name: engine_name.to_string(),
+        exe_path: exe_path.to_string(),
+        mode: mode.to_string(),
+        listen_port,
+        created_at_unix,
     };
     let bytes = serde_json::to_vec_pretty(&rec).map_err(|e| e.to_string())?;
     let tmp = path.with_extension("json.tmp");
@@ -791,27 +998,56 @@ pub fn clear_proxy_guard(data_dir: &std::path::Path) {
     let _ = std::fs::remove_file(proxy_guard_path(data_dir));
 }
 
-pub fn recover_orphaned_proxy_guard(data_dir: &std::path::Path) -> bool {
+pub fn recover_network_state(data_dir: &std::path::Path) -> NetworkRecoveryReport {
+    let mut report = NetworkRecoveryReport::default();
     let path = proxy_guard_path(data_dir);
-    if !path.is_file() {
-        return false;
-    }
-    if let Ok(raw) = std::fs::read_to_string(&path) {
-        if let Ok(rec) = serde_json::from_str::<ProxyGuardRecord>(&raw) {
-            #[cfg(windows)]
-            if rec.pid > 0 {
-                use std::os::windows::process::CommandExt;
-                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                let _ = std::process::Command::new("taskkill")
-                    .args(["/F", "/PID", &rec.pid.to_string()])
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .output();
+    if path.is_file() {
+        report.proxy_guard_found = true;
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            if let Ok(rec) = serde_json::from_str::<ProxyGuardRecord>(&raw) {
+                if rec.pid > 0 {
+                    report.pid_checked = Some(rec.pid);
+                    if process_image_matches_engine(rec.pid, &rec.engine_name) {
+                        #[cfg(windows)]
+                        {
+                            use std::os::windows::process::CommandExt;
+                            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                            let out = std::process::Command::new("taskkill")
+                                .args(["/F", "/PID", &rec.pid.to_string()])
+                                .creation_flags(CREATE_NO_WINDOW)
+                                .output();
+                            if out.map(|o| o.status.success()).unwrap_or(false) {
+                                report.pid_terminated = true;
+                            }
+                        }
+                    } else {
+                        report.pid_skipped_mismatch = true;
+                    }
+                }
+                if rec.mode.is_empty() || rec.mode == "system_proxy" || rec.snapshot.proxy_enable != 0 {
+                    if restore_windows_system_proxy(&rec.snapshot).is_ok() {
+                        report.proxy_restored = true;
+                    }
+                }
             }
-            let _ = restore_windows_system_proxy(&rec.snapshot);
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    let rt_dir = data_dir.join("vpn_runtime");
+    for fname in ["config.yaml", "xray-config.json"] {
+        let p = rt_dir.join(fname);
+        if p.is_file() && std::fs::remove_file(&p).is_ok() {
+            report.stale_configs_removed += 1;
         }
     }
-    let _ = std::fs::remove_file(&path);
-    true
+    invalidate_physical_egress_cache();
+    report.egress_cache_invalidated = true;
+    report
+}
+
+pub fn recover_orphaned_proxy_guard(data_dir: &std::path::Path) -> bool {
+    recover_network_state(data_dir).proxy_guard_found
 }
 
 #[cfg(windows)]
@@ -1102,8 +1338,12 @@ pub fn restore_windows_system_proxy(snapshot: &SystemProxySnapshot) -> Result<()
         }
         let mut res = reg_write_dword(hkey, "ProxyEnable", snapshot.proxy_enable)
             .and_then(|_| reg_write_sz(hkey, "ProxyServer", &snapshot.proxy_server));
-        if res.is_ok() && !snapshot.proxy_override.is_empty() {
-            res = reg_write_sz(hkey, "ProxyOverride", &snapshot.proxy_override);
+        if res.is_ok() {
+            if !snapshot.proxy_override.is_empty() {
+                res = reg_write_sz(hkey, "ProxyOverride", &snapshot.proxy_override);
+            } else {
+                let _ = unsafe { RegDeleteValueW(hkey, to_wide("ProxyOverride").as_ptr()) };
+            }
         }
         unsafe { RegCloseKey(hkey); }
         res?;

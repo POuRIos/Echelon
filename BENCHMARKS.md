@@ -1,10 +1,10 @@
-# Echelon `v3.0.0` Performance Benchmarks
+# Echelon `v3.2.0` Performance Benchmarks
 
 All measurements below were captured on **Windows 11 x64** using the `--release` profile (`opt-level = 3`, `lto = "thin"`, `codegen-units = 1`) and the deployed `Echelon.exe` binary.
 
 ---
 
-## 0. `v3.0.0` Headline Gains (Verified `--release` & Live Browser QA)
+## 0. Current Headline Gains (`v3.0.0–v3.2.0`, Verified `--release` & Live Browser QA)
 
 | Metric | Legacy / Before | `v3.0.0` Optimized | Improvement | Speedup |
 | --- | ---: | ---: | ---: | ---: |

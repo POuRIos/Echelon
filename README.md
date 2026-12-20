@@ -9,20 +9,20 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/POuRIos/Echelon/releases/tag/v3.1.0"><img src="https://img.shields.io/badge/Release-v3.1.0-0ea5e9.svg?style=flat-square" alt="Echelon v3.1.0" /></a>
-  <a href="https://github.com/POuRIos/Echelon/releases/tag/v3.0.0"><img src="https://img.shields.io/badge/Previous-v3.0.0-38bdf8.svg?style=flat-square" alt="Echelon v3.0.0" /></a>
-  <a href="https://github.com/POuRIos/Echelon/releases/tag/v2.2.0"><img src="https://img.shields.io/badge/Archive-v2.2.0-6366f1.svg?style=flat-square" alt="Echelon v2.2.0" /></a>
+  <a href="https://github.com/POuRIos/Echelon/releases/tag/v3.2.0"><img src="https://img.shields.io/badge/Release-v3.2.0-0ea5e9.svg?style=flat-square" alt="Echelon v3.2.0" /></a>
+  <a href="https://github.com/POuRIos/Echelon/releases/tag/v3.1.0"><img src="https://img.shields.io/badge/Previous-v3.1.0-38bdf8.svg?style=flat-square" alt="Echelon v3.1.0" /></a>
+  <a href="https://github.com/POuRIos/Echelon/releases/tag/v3.0.0"><img src="https://img.shields.io/badge/Archive-v3.0.0-6366f1.svg?style=flat-square" alt="Echelon v3.0.0" /></a>
   <img src="https://img.shields.io/badge/Rust-Edition%202021-f97316.svg?style=flat-square" alt="Rust Edition 2021" />
   <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20x64-0284c7.svg?style=flat-square" alt="Windows x64" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-10b981.svg?style=flat-square" alt="MIT License" /></a>
 </p>
 
 <p align="center">
-  <img src="docs/preview-vpn.png" alt="Echelon v3.1.0 English Connection Workspace & Intent Studio" width="880" />
+  <img src="docs/preview-vpn.png" alt="Echelon v3.2.0 English Connection Workspace & Intent Studio" width="880" />
 </p>
 
 <p align="center">
-  <img src="docs/preview-diagnostics.png" alt="Echelon v3.1.0 English Network Diagnostics & ISP Forensics" width="880" />
+  <img src="docs/preview-diagnostics.png" alt="Echelon v3.2.0 English Network Diagnostics & ISP Forensics" width="880" />
 </p>
 
 ---
@@ -84,7 +84,36 @@ Most desktop proxy and VPN tools either bundle heavyweight browser runtimes arou
 +-----------------------------------+ +-----------------------------------+
 ```
 
-For module-level responsibilities across all 15 Rust source files, concurrency primitives, and lifecycle invariants, see [ARCHITECTURE.md](ARCHITECTURE.md).
+For module-level responsibilities across all 23 Rust source files, concurrency primitives, security guards, and lifecycle invariants, see [ARCHITECTURE.md](ARCHITECTURE.md) and [SECURITY.md](SECURITY.md).
+
+---
+
+## Feature Provenance & Version Matrix
+
+| Feature | Introduced | Current Status (`v3.2.0`) |
+| --- | :---: | --- |
+| Dual-Engine VPN (`Mihomo` \| `Xray-core v26`), `VLESS XHTTP`, `mldsa65Verify`, `ECH`, Native `Hysteria2` | `v3.1.0` | Active & tested |
+| Spatial Liquid Glass 3.0, Per-Workspace Adaptive Depth (`Simple \| Guided \| Expert`), Intent Studio, `CompiledRouteEngine` (`46.81×`) | `v3.0.0` | Active & tested |
+| `AnyTLS`, `AmneziaWG`, `ISP Censorship Forensics` + Offline HTML Report, 10 Physics Micro-Interactions | `v2.2.0` | Active & tested |
+| Progressive Disclosure, WCAG 2.2 AA Contrast, `:focus-visible`, Automated UX/A11y Tests | `v2.1.0-pre` | Active & superseded in depth by `v3.0.0` |
+| Win32 Registry FFI, 15s NIC Cache, Hedged DoH, Concurrent Mirror Racing, Gzip/`ETag` Assets | `v2.0.0` | Active & tested |
+| `IP_UNICAST_IF` Direct-Socket Probe Bypass & Restricted Network Mode | `v1.5.0` | Active & tested |
+| Per-Session CSRF Token (`X-Echelon-Token`), Exact-Port Host/CORS, SSRF MIME/Magic Checks, Win32 Job Object & PID-Verified Recovery, `SHA256SUMS.txt` + `PROVENANCE.json` | **`v3.2.0`** | **Active & tested** |
+
+---
+
+## Verify Release Integrity (`v3.2.0`)
+
+Every release ships with `SHA256SUMS.txt` and `PROVENANCE.json`:
+
+```powershell
+# Verify archive hash against SHA256SUMS.txt
+Get-FileHash .\Echelon-v3.2.0-win64.zip -Algorithm SHA256
+Get-Content .\SHA256SUMS.txt
+Get-Content .\PROVENANCE.json
+```
+
+> **Note:** Local Windows builds are currently **unsigned (`authenticode_signed: false`)**. Automated Authenticode signing and `actions/attest-build-provenance@v2` are wired in `.github/workflows/release.yml` when `WINDOWS_CERT_PFX` is configured.
 
 ---
 
@@ -92,18 +121,19 @@ For module-level responsibilities across all 15 Rust source files, concurrency p
 
 All measurements were recorded in `--release` builds and against the live headless server. Full methodology, hardware specs, and variance notes are published in [BENCHMARKS.md](BENCHMARKS.md).
 
-| Benchmark | Baseline (`v1.5.0`) | Current (`v2.0.0+`) | Measured Gain |
+| Benchmark | Baseline | Current (`v3.2.0`) | Measured Gain |
 | --- | ---: | ---: | --- |
-| **Physical NIC Egress Detection** (`200` calls) | `687.01 ms` | **`0.22 ms`** | **99.97% faster** (`3,122×`) |
-| **Windows System Proxy Registry Read** (`20` reads) | `607.73 ms` | **`0.90 ms`** | **99.85% faster** (`675×`) |
-| **Unpoisoned DNS Resolution** (`50` cached lookups) | `50.47 ms` | **`0.03 ms`** | **99.94% faster** (`1,682×`) |
-| **Mirror Failover** (`2× 450ms` stall + `15ms` fast) | `1,005.51 ms` | **`26.63 ms`** | **97.35% faster** (`37.8×`) |
-| **Clash Config Validator** (`500` suffix rules × `20`) | `733.77 ms` | **`42.66 ms`** | **94.19% faster** (`17.2×`) |
-| **VPN Auto-Failover Probe** (`8` proxies) | `1,341.55 ms` | **`201.62 ms`** | **84.97% faster** (`6.65×`) |
-| **Latency Probe Batch** (`48` TCP mocks) | `278.88 ms` | **`80.68 ms`** | **71.07% faster** (`3.46×`) |
-| **Clean IP Handshake Scan** (`48` TLS mocks) | `373.72 ms` | **`160.90 ms`** | **56.95% faster** (`2.32×`) |
-| **UI Wire Payload** (`/`, `/styles.css`, `/app.js`) | `449,212 B` | **`100,419 B`** | **77.65% smaller** (`gzip` + `ETag`) |
-| **`GET /sub?mode=mixed&format=clash`** | `19.215 ms` | **`3.65 ms`** | **81.00% faster** |
+| **`CompiledRouteEngine` Batch Simulator** (`200` targets × `400` rules × `5` passes, `--release`) | `266.89 ms` | **`5.70 ms`** | **+4,581% faster** (`46.81×`) |
+| **Physical NIC Egress Detection** (`200` calls, `v2.0.0+`) | `687.01 ms` | **`0.22 ms`** | **99.97% faster** (`3,122×`) |
+| **Windows System Proxy Registry Read** (`20` reads, `v2.0.0+`) | `607.73 ms` | **`0.90 ms`** | **99.85% faster** (`675×`) |
+| **Unpoisoned DNS Resolution** (`50` cached lookups, `v2.0.0+`) | `50.47 ms` | **`0.03 ms`** | **99.94% faster** (`1,682×`) |
+| **Mirror Failover** (`2× 450ms` stall + `15ms` fast, `v2.0.0+`) | `1,005.51 ms` | **`26.63 ms`** | **97.35% faster** (`37.8×`) |
+| **Clash Config Validator** (`500` suffix rules × `20`, `v2.0.0+`) | `733.77 ms` | **`42.66 ms`** | **94.19% faster** (`17.2×`) |
+| **VPN Auto-Failover Probe** (`8` proxies, `v2.0.0+`) | `1,341.55 ms` | **`201.62 ms`** | **84.97% faster** (`6.65×`) |
+| **Latency Probe Batch** (`48` TCP mocks, `v2.0.0+`) | `278.88 ms` | **`80.68 ms`** | **71.07% faster** (`3.46×`) |
+| **Clean IP Handshake Scan** (`48` TLS mocks, `v2.0.0+`) | `373.72 ms` | **`160.90 ms`** | **56.95% faster** (`2.32×`) |
+| **UI Wire Payload** (`/`, `/styles.css`, `/app.js`, `v2.0.0+`) | `449,212 B` | **`100,419 B`** | **77.65% smaller** (`gzip` + `ETag`) |
+| **`GET /sub?mode=mixed&format=clash`** (`v2.0.0+`) | `19.215 ms` | **`3.65 ms`** | **81.00% faster** |
 
 ---
 

@@ -295,6 +295,7 @@ async fn test_r5_security_cors_and_lan_admin_isolation() {
     // 2. Non-loopback client calling /sub without token -> 401 Unauthorized
     let mut sub_unauth = Request::builder()
         .uri("/sub?mode=mixed&format=links")
+        .header("Host", "192.168.1.50:8787")
         .method("GET")
         .body(Body::empty())
         .unwrap();
@@ -305,6 +306,7 @@ async fn test_r5_security_cors_and_lan_admin_isolation() {
     // 3. Non-loopback client calling /sub with valid token -> 200 OK
     let mut sub_ok = Request::builder()
         .uri("/sub?mode=mixed&format=links&token=secret-r5-token")
+        .header("Host", "192.168.1.50:8787")
         .method("GET")
         .body(Body::empty())
         .unwrap();

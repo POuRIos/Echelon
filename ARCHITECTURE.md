@@ -1,6 +1,6 @@
-# Echelon Architecture
+# Echelon Architecture (`v3.2.0`)
 
-This document describes the internal architecture of **Echelon**, its 15 Rust modules in `src/`, asynchronous concurrency model, Win32 native integration, and supervised data-plane lifecycle.
+This document describes the internal architecture of **Echelon `v3.2.0`**, all **23 Rust source files** in `src/`, asynchronous concurrency model, Win32 native integration, security controls, and dual-engine data-plane lifecycle.
 
 ---
 
@@ -10,54 +10,52 @@ Echelon splits cleanly into three planes:
 
 1. **Presentation Plane (`src/ui/` + `src/main.rs`)**
    - Embedded `WebView2` window managed by `tao` and `wry`, plus system-tray integration (`tray-icon` / `muda`).
-   - Pre-gzipped static asset serving with `ETag` / `304 Not Modified` caching and progressive-disclosure views across 8 workspaces.
-   - Deterministic `WM_CLOSE` handling restores any active Windows System Proxy mutations, terminates supervised child processes, and exits with zero orphaned processes.
+   - Spatial Liquid Glass 3.0 UI with independent per-workspace adaptive depth (`Simple | Guided | Expert`), 10 GPU-composited motion physics patterns, Intent Studio, and bilingual **English (LTR) / Persian (RTL)** parity.
+   - Pre-gzipped CSS/JS assets with `ETag` / `304 Not Modified`; `index.html` is served with `Cache-Control: no-store, private` to inject the per-session CSRF token (`<meta name="echelon-csrf">`).
+   - Deterministic `WM_CLOSE` handling terminates supervised child processes via Win32 Job Objects, restores Windows System Proxy settings, clears `proxy_guard.json`, and exits with zero orphaned processes.
 
 2. **Control Plane (`src/server.rs` + domain modules)**
-   - `tokio` multi-threaded async runtime + `axum` HTTP/JSON router (~95 routes across 8 workspaces) bound strictly to `127.0.0.1` (with opt-in read-only LAN subscription exposure).
-   - Compiled subscription cache (60s TTL, invalidated automatically on any node, profile, rule, or setting mutation).
-   - Concurrent `JoinSet`-backed network probing, 2-stage Clean-IP discovery, and hedged DoH DNS racing.
+   - `tokio` multi-threaded async runtime + `axum` HTTP/JSON router bound to `127.0.0.1` by default (opt-in read-only LAN subscription exposure).
+   - Enforces per-session `X-Echelon-Token` CSRF validation, exact-port `Host`/`Origin`/`Referer`/CORS checks, `X-Echelon-Focus-Token` internal handoff auth, and dedicated unauthorized API rate limiting (`429`).
+   - `CompiledRouteEngine` (`O(labels)`/`O(1)`) batch simulator (`46.81×` faster than legacy `simulate_route`), compiled subscription cache (60s TTL, mutation-invalidated), and hedged DoH DNS racing.
 
-3. **Data Plane (`src/vpn.rs` + `mihomo` + `wintun.dll`)**
-   - Supervised `mihomo` core process configured via ephemeral YAML profiles and authenticated with a per-session 256-bit Bearer secret.
-   - Supports three Windows isolation modes: **System Proxy** (Win32 Registry), **TUN Mode** (`wintun.dll` Layer 3), and **Local Port Only** (`127.0.0.1:17890`).
+3. **Data Plane (`src/vpn.rs` + Dual-Engine `Mihomo` / `Xray-core v26` + `wintun.dll`)**
+   - **Mihomo (default):** Full multi-protocol stack (`MASQUE`, `VLESS XHTTP`, `Hysteria2`, `Hysteria v1`, `TUIC v5`, `AnyTLS`, `AmneziaWG`, `TUN`, multi-hop `dialer-proxy`), authenticated with an ephemeral 256-bit Bearer secret.
+   - **Xray-core v26:** Native `xhttpSettings`, `raw`, VLESS `encryption`, REALITY `mldsa65Verify`, TLS `echConfigList`, native `hysteria` v2 (`hysteriaSettings` + `finalmask.quicParams` / `udpHop` / `salamander`), `streamSettings.finalmask`, `protocol: "tun"`, and 2-hop `dialerProxy` chaining.
+   - Every engine process is serialized by `connect_lock`, assigned to a Win32 `ChildJobObject` (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), guarded by PID-verified `proxy_guard.json`, and continuously reconciled via `child.try_wait()`.
 
 ---
 
-## 2. Module Map (`src/`)
+## 2. Complete Module Map (`23` Rust Source Files in `src/`)
 
 | Module | Responsibility |
 | --- | --- |
-| `main.rs` | Single-instance guard, Per-Monitor DPI v2 initialization, `tao`/`wry` desktop window, tray menu, `--headless` / `--minimized` / `--port` CLI flags |
-| `lib.rs` | Public library crate exports shared by `Echelon.exe` and integration test targets |
-| `server.rs` | `axum` HTTP/JSON API (~95 routes), anti-CSRF/Origin/Host middleware, pre-gzipped UI delivery, `/sub` smart User-Agent routing, `/u/<slug>` user endpoints, MASQUE/Lantern/Mixed/Subscription compilers |
-| `vpn.rs` | Native VPN lifecycle, `mihomo` supervision, 256-bit controller auth, multi-hop `dialer-proxy` builder (`2-Hop`, `Pre-Chain`, `Post-Chain`, `3-Hop Onion`), HTTP `204` verification, Auto-Failover Watchdog |
-| `win_native.rs` | Direct Win32 FFI (`windows-sys`): Registry System Proxy + `proxy_guard.json` recovery, `IP_UNICAST_IF` physical NIC binding, DPAPI `CryptProtectData`/`CryptUnprotectData`, DWM dark frame, UAC elevation, native file dialogs |
-| `storage.rs` | Atomic JSON persistence, corruption recovery, encrypted token/key vault, named profiles, content-hashed snapshots, SHA-256 hash-chained audit log |
-| `security.rs` | Loopback `Host` / `Origin` / `Sec-Fetch-Site` anti-CSRF guards, SSRF/DNS-pinning protections, secret redaction |
-| `models.rs` | Strongly-typed `serde` schemas shared across storage, API routes, VPN state, and config compilers |
-| `latency.rs` | 48-worker TCP/UDP/QUIC/HTTP `204` latency matrix, 2-stage Clean-IP scanner (`S`–`F` grading), White-SNI/White-Port scanner, multi-checker dual-hop IP-leak audit, Cloudflare trace, hedged DoH resolver |
-| `validator.rs` | O(N) Clash/sing-box/Xray configuration validator (0–100 score), bitwise IPv4/IPv6 CIDR & domain route simulator, LCS diff, conflict/shadowing checks |
-| `region_discovery.rs` | Multi-CDN regional server discovery (`AE`, `QA`, `OM`, `SA`, `BH`, `TR`, EU, US, APAC), concurrent GeoIP batch verification, ephemeral `local_only` tunnel bootstrap |
-| `core_check.rs` | Local core binary auto-detection (`mihomo` / `sing-box` / `xray`), live config syntax verification, and RAII-guarded live tunnel `204` checks |
-| `builder.rs` | Precision UDP protocol config builder & URI parser/exporter for Hysteria2, Hysteria v1, and TUIC v5 |
-| `psiphon_mgr.rs` | Local Psiphon binary discovery, HTTP `204` reachability probing, and managed local bridge supervision |
-| `sync_util.rs` | Lock-unpoisoning helpers (`lock_unpoison`) preventing mutex poisoning cascades across async/sync boundaries |
+| `src/main.rs` | Single-instance mutex guard, `X-Echelon-Focus-Token` handoff, Per-Monitor DPI v2, `tao`/`wry` window, tray menu, `--headless` / `--minimized` / `--port` |
+| `src/lib.rs` | Public library crate exports shared by `Echelon.exe` and all 23 integration test targets |
+| `src/server.rs` | `axum` HTTP/JSON API, per-session CSRF & exact-port Host/Origin/CORS middleware, `GET /api/security/posture`, `POST /api/vpn/recover-network`, `POST /api/wizard/synthesize`, pre-gzipped asset serving |
+| `src/vpn.rs` | Dual-engine VPN manager (`Mihomo` & `Xray-core v26`), `connect_lock`, `ChildJobObject` assignment, `child.try_wait()` truth sync, Xray crash supervisor, multi-hop chains, Auto-Failover Watchdog |
+| `src/win_native.rs` | Direct Win32 FFI (`windows-sys`): `ChildJobObject`, `QueryFullProcessImageNameW` PID verification, `recover_network_state` / `NetworkRecoveryReport`, Registry System Proxy + `proxy_guard.json`, `IP_UNICAST_IF`, DPAPI, DWM dark frame, UAC elevation |
+| `src/storage.rs` | Atomic JSON persistence, corruption recovery, encrypted token/key vault, `runtime.port` / `runtime.token`, named profiles, snapshots, SHA-256 hash-chained audit log |
+| `src/security.rs` | Pure-Rust SHA-256 & HMAC-SHA256, `ct_eq_hmac`, `zeroize_bytes`, secret redaction, `AuthRateLimiter`, runtime metrics |
+| `src/models.rs` | Strongly-typed `serde` schemas shared across API routes, storage, VPN state, Goal Composer, and config compilers |
+| `src/latency.rs` | 48-worker TCP/UDP/QUIC/HTTP `204` latency matrix, 2-stage Clean-IP scanner, White-SNI/White-Port scanner, ISP Censorship Forensics + offline HTML report, hedged DoH resolver |
+| `src/validator.rs` | `O(N)` Clash/sing-box/Xray v26 configuration validator (0–100 score, including Hysteria2 v2 checks), cycle/shadowing checks |
+| `src/region_discovery.rs` | Multi-CDN regional server discovery (`AE`, `QA`, `OM`, `SA`, EU, US, APAC), SSRF-checked streaming mirror racing, GeoIP verification |
+| `src/core_check.rs` | Local core binary auto-detection (`mihomo` / `sing-box` / `xray`), live config syntax verification, RAII-guarded live tunnel `204` checks |
+| `src/builder.rs` | Multi-protocol config builder exporting Share URI, Clash YAML, sing-box JSON, `Xray v26 JSON`, and native configs (Hysteria2, Hysteria v1, TUIC v5, AnyTLS, AmneziaWG) |
+| `src/psiphon_mgr.rs` | Local Psiphon binary discovery, HTTP `204` reachability probing, managed local bridge supervision |
+| `src/sync_util.rs` | `lock_unpoison`, `ct_eq`, `fnv1a_128_hex` concurrency and comparison helpers |
+| `src/lantern/mod.rs` | Lantern live node engine, custom URI/Clash YAML parser (VLESS `XHTTP`/`encryption`/`mldsa65Verify`/`ech`), hardened SSRF/DNS-pinning/MIME/magic external subscription fetcher |
+| `src/masque/mod.rs` | MASQUE client registration, key import, and orchestration |
+| `src/masque/data.rs` | Endpoint catalogs, White-SNI / White-Port lists, and Clean-IP candidate generators |
+| `src/masque/generator.rs` | MASQUE config generation for Clash, sing-box, Xray (`finalmask`), and share URIs |
+| `src/masque/templates.rs` | Reusable Clash/Mihomo routing templates and proxy-group builders |
+| `src/mixed/mod.rs` | Mixed subscription compiler across Clash/Mihomo, sing-box, Xray v26 (`xhttpSettings`, native `hysteria` v2, `finalmask`, `echConfigList`), and universal URI formats |
+| `src/mixed/adblock.rs` | Stealth AdBlock rule compiler (`REJECT-DROP`, `NOERROR`, anti-adblock bait bypass, regional Persian/international lists) |
+| `src/mixed/exit_pin.rs` | `CompiledRouteEngine` (`46.81×` faster batch simulator), `synthesize_goal_profile` Intent Studio engine, exit pinning & compatibility helpers |
 
 ---
 
 ## 3. Physical-NIC Probe Isolation (`IP_UNICAST_IF`)
 
-When a system-wide TUN VPN or System Proxy is active, standard OS sockets route through the virtual adapter, corrupting latency scans and clean-IP discovery. Echelon avoids this at the socket level:
-
-1. Enumerates active Windows network adapters and excludes virtual interfaces (`WinTun`, `mihomo`, `warp`, `cloudflare`, `psiphon`, `v2ray`, `hiddify`, `nekobox`, `outline`, `sing`).
-2. Resolves the physical Ethernet/Wi-Fi adapter IPv4 and interface index via `GetBestInterface`.
-3. Binds outbound TCP/UDP/TLS/QUIC probe sockets with `IP_UNICAST_IF` and configures `reqwest` clients with `.no_proxy()` and interface-bound connectors, ensuring probes hit the physical ISP link directly when `direct_probe_bypass` is enabled.
-
----
-
-## 4. Resilience & Performance Patterns
-
-- **Hedged DoH Resolution:** Rejects known ISP sinkholes (`10.10.34.34–36`, private/loopback hijacks) and races numeric DoH JSON endpoints (`1.1.1.1`, `1.0.0.1`, `9.9.9.9:5053`) with a 300s TTL cache.
-- **Concurrent Mirror Racing:** Fires mirror fetches in parallel and returns the fastest valid payload instead of waiting sequentially on stalled CDNs.
-- **Zero-Lock Hot Paths:** `sync_util::lock_unpoison` prevents mutex poisoning cascades; heavy network scans run on bounded `tokio::task::JoinSet` pools with explicit per-probe timeouts.
+When a system-wide TUN VPN or System Proxy is active, standard OS sockets route through the virtual adapter. Echelon binds diagnostic TCP/UDP/TLS/QUIC sockets directly to the physical Ethernet/Wi-Fi interface via `GetBestInterface` + `IP_UNICAST_IF` and `.no_proxy()`.

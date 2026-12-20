@@ -216,19 +216,35 @@ fn push_parsed_link(
 }
 
 pub async fn fetch_first_working_text(client: &reqwest::Client, urls: &[String]) -> Option<String> {
+    const MAX_MIRROR_BYTES: usize = 5 * 1024 * 1024;
     if urls.is_empty() {
         return None;
     }
     let mut set = JoinSet::new();
     for u in urls {
+        if crate::lantern::validate_external_url_syntax(u).is_err() {
+            continue;
+        }
         let c = client.clone();
         let url = u.clone();
         set.spawn(async move {
-            let resp = c.get(&url).send().await.ok()?;
+            let mut resp = c.get(&url).send().await.ok()?;
             if !resp.status().is_success() {
                 return None;
             }
-            let txt = resp.text().await.ok()?;
+            if let Some(len) = resp.content_length() {
+                if len as usize > MAX_MIRROR_BYTES {
+                    return None;
+                }
+            }
+            let mut buf = Vec::new();
+            while let Ok(Some(chunk)) = resp.chunk().await {
+                if buf.len() + chunk.len() > MAX_MIRROR_BYTES {
+                    return None;
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            let txt = String::from_utf8_lossy(&buf).into_owned();
             if txt.trim().is_empty() {
                 None
             } else {

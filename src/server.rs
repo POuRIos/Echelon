@@ -37,15 +37,18 @@ use crate::region_discovery::{
     discover_regional_servers_with_feed_proxy, regional_node_to_custom,
     regional_node_to_lantern_entry,
 };
-use crate::security::{hmac_sha256_hex, redact_secrets, sha256_hex, AuthRateLimiter, RuntimeMetrics};
+use crate::security::{
+    ct_eq_hmac, hex_lower, hmac_sha256_hex, redact_secrets, sha256_hex, AuthRateLimiter,
+    RuntimeMetrics,
+};
 use crate::storage::AppStorage;
 use crate::sync_util::{ct_eq, fnv1a_128_hex, lock_unpoison};
 use crate::validator::validate_output;
 use crate::vpn::{build_vpn_clash_config, VpnConnectRequest, VpnManager};
 use crate::win_native::{
     dpapi_decrypt_string, dpapi_encrypt_string, get_lan_ipv4, is_autostart_enabled,
-    is_dpapi_available, is_dpapi_ciphertext, open_folder_in_explorer, recover_orphaned_proxy_guard,
-    relaunch_as_admin, set_autostart,
+    is_dpapi_available, is_dpapi_ciphertext, open_folder_in_explorer, recover_network_state,
+    recover_orphaned_proxy_guard, relaunch_as_admin, set_autostart,
 };
 use axum::{
     body::Body,
@@ -137,7 +140,6 @@ fn serve_cached_asset(
         .into_response()
 }
 
-static GZIP_HTML: OnceLock<CompressedAsset> = OnceLock::new();
 static GZIP_CSS: OnceLock<CompressedAsset> = OnceLock::new();
 static GZIP_JS: OnceLock<CompressedAsset> = OnceLock::new();
 
@@ -163,7 +165,10 @@ pub struct AppState {
     pub last_forensics: Mutex<Option<crate::models::IspForensicsReport>>,
     pub compiled_cache: RwLock<CompiledCacheMap>,
     pub runtime_port: AtomicU16,
+    pub session_csrf_token: String,
+    pub focus_token: String,
     pub rate_limiter: AuthRateLimiter,
+    pub api_rate_limiter: AuthRateLimiter,
     pub metrics: RuntimeMetrics,
     pub vpn: Arc<VpnManager>,
     pub psiphon: Arc<PsiphonManager>,
@@ -207,6 +212,12 @@ impl AppState {
         }
         lantern_client.seed_radiance_account(storage.load_lantern_account());
         lantern_client.set_custom_worker_url(settings.custom_lantern_url.clone());
+        let mut csrf_bytes = [0u8; 32];
+        let mut focus_bytes = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut csrf_bytes);
+        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut focus_bytes);
+        let session_csrf_token = hex_lower(&csrf_bytes);
+        let focus_token = hex_lower(&focus_bytes);
         Arc::new(Self {
             storage,
             masque_client: MasqueClient::new(),
@@ -224,7 +235,10 @@ impl AppState {
             last_forensics: Mutex::new(None),
             compiled_cache: RwLock::new(std::collections::HashMap::new()),
             runtime_port: AtomicU16::new(initial_port),
+            session_csrf_token,
+            focus_token,
             rate_limiter: AuthRateLimiter::default_limiter(),
+            api_rate_limiter: AuthRateLimiter::new(20, 60),
             metrics: RuntimeMetrics::default(),
             vpn: Arc::new(VpnManager::new()),
             psiphon: Arc::new(PsiphonManager::new()),
@@ -315,18 +329,52 @@ impl AppState {
     }
 }
 
-fn is_trusted_host_header(host_raw: &str, is_sub_get: bool) -> bool {
+fn is_sensitive_control_path(path: &str) -> bool {
+    path.starts_with("/api/vpn/")
+        || path.starts_with("/api/settings")
+        || path.starts_with("/api/backup/")
+        || path.starts_with("/api/vault")
+        || path == "/api/audit/clear"
+        || path == "/api/app/exit"
+        || path.starts_with("/api/native/")
+        || path.starts_with("/api/identities")
+        || path.starts_with("/api/psiphon/")
+        || path.starts_with("/api/subscriptions")
+        || path.starts_with("/api/custom")
+}
+
+fn is_sensitive_read_path(path: &str) -> bool {
+    path.starts_with("/api/vault")
+        || path.starts_with("/api/backup/export")
+        || path.starts_with("/api/settings")
+        || path.starts_with("/api/identities")
+        || path == "/api/diagnostics"
+}
+
+fn parse_host_and_port(host_raw: &str) -> (String, Option<u16>) {
     let trimmed = host_raw.trim();
-    let host_only = if trimmed.starts_with('[') {
-        trimmed
-            .split(']')
-            .next()
-            .unwrap_or("")
-            .trim_start_matches('[')
-    } else {
-        trimmed.split(':').next().unwrap_or("")
-    };
-    let lower = host_only.to_ascii_lowercase();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some((addr, after)) = rest.split_once(']') {
+            let port = after.strip_prefix(':').and_then(|p| p.parse::<u16>().ok());
+            return (addr.to_ascii_lowercase(), port);
+        }
+        return (rest.to_ascii_lowercase(), None);
+    }
+    if let Some((h, p_str)) = trimmed.rsplit_once(':') {
+        if let Ok(port) = p_str.parse::<u16>() {
+            return (h.to_ascii_lowercase(), Some(port));
+        }
+    }
+    (trimmed.to_ascii_lowercase(), None)
+}
+
+fn is_trusted_host_header(host_raw: &str, is_sub_get: bool, runtime_port: u16) -> bool {
+    let (lower, parsed_port) = parse_host_and_port(host_raw);
+    if let Some(p) = parsed_port {
+        if runtime_port > 0 && p != runtime_port {
+            return false;
+        }
+    }
     if matches!(lower.as_str(), "127.0.0.1" | "localhost" | "::1") {
         return true;
     }
@@ -345,6 +393,29 @@ fn is_trusted_host_header(host_raw: &str, is_sub_get: bool) -> bool {
     false
 }
 
+fn is_exact_loopback_origin(origin_raw: &str, port: u16) -> bool {
+    if port == 0 {
+        return false;
+    }
+    let o = origin_raw.trim().to_ascii_lowercase();
+    o == format!("http://127.0.0.1:{port}")
+        || o == format!("http://localhost:{port}")
+        || o == format!("http://[::1]:{port}")
+}
+
+fn is_exact_loopback_referer(ref_raw: &str, port: u16) -> bool {
+    if port == 0 {
+        return false;
+    }
+    let r = ref_raw.trim().to_ascii_lowercase();
+    r.starts_with(&format!("http://127.0.0.1:{port}/"))
+        || r.starts_with(&format!("http://localhost:{port}/"))
+        || r.starts_with(&format!("http://[::1]:{port}/"))
+        || r == format!("http://127.0.0.1:{port}")
+        || r == format!("http://localhost:{port}")
+        || r == format!("http://[::1]:{port}")
+}
+
 async fn security_guard_middleware(
     State(state): State<Arc<AppState>>,
     req: Request<Body>,
@@ -352,23 +423,37 @@ async fn security_guard_middleware(
 ) -> Response {
     state.metrics.http_requests.fetch_add(1, Ordering::Relaxed);
     let path = req.uri().path().to_string();
+    let runtime_port = state.runtime_port.load(Ordering::Relaxed);
+    let peer_addr = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0);
+    let is_live_socket = peer_addr.is_some();
     let is_sub_get = req.method() == Method::GET
         && (matches!(
             path.as_str(),
             "/sub" | "/config" | "/health" | "/api/download/mixed"
         ) || path.starts_with("/u/"));
 
-    if let Some(host_hdr) = req.headers().get(header::HOST).and_then(|v| v.to_str().ok()) {
-        if !is_trusted_host_header(host_hdr, is_sub_get) {
+    match req.headers().get(header::HOST) {
+        Some(hv) => match hv.to_str() {
+            Ok(host_hdr) if is_trusted_host_header(host_hdr, is_sub_get, runtime_port) => {}
+            _ => {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({ "ok": false, "error": "Untrusted Host header (DNS rebinding protection)" })),
+                )
+                    .into_response();
+            }
+        },
+        None if is_live_socket => {
             return (
                 StatusCode::FORBIDDEN,
-                Json(json!({ "ok": false, "error": "Untrusted Host header (DNS rebinding protection)" })),
+                Json(json!({ "ok": false, "error": "Missing Host header" })),
             )
                 .into_response();
         }
+        None => {}
     }
 
-    if let Some(ConnectInfo(addr)) = req.extensions().get::<ConnectInfo<SocketAddr>>() {
+    if let Some(addr) = peer_addr {
         if !addr.ip().is_loopback() && !is_sub_get {
             return (
                 StatusCode::FORBIDDEN,
@@ -378,13 +463,40 @@ async fn security_guard_middleware(
         }
     }
 
+    let sfs_hdr = req
+        .headers()
+        .get("Sec-Fetch-Site")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_ascii_lowercase());
+    let origin_hdr = req
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    let referer_hdr = req
+        .headers()
+        .get(header::REFERER)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    let is_browser_ctx = origin_hdr.is_some()
+        || referer_hdr.is_some()
+        || sfs_hdr.is_some()
+        || req.headers().contains_key("Sec-Fetch-Mode");
+
+    let provided_csrf = req
+        .headers()
+        .get("X-Echelon-Token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let csrf_valid = !provided_csrf.is_empty()
+        && ct_eq_hmac(provided_csrf.as_bytes(), state.session_csrf_token.as_bytes());
+
     let is_mutating = matches!(
         *req.method(),
         Method::POST | Method::PUT | Method::DELETE | Method::PATCH
     );
     if is_mutating {
-        if let Some(sfs) = req.headers().get("Sec-Fetch-Site").and_then(|v| v.to_str().ok()) {
-            let s = sfs.trim().to_ascii_lowercase();
+        if let Some(ref s) = sfs_hdr {
             if s != "same-origin" && s != "none" {
                 return (
                     StatusCode::FORBIDDEN,
@@ -393,19 +505,88 @@ async fn security_guard_middleware(
                     .into_response();
             }
         }
-        if let Some(origin) = req.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
-            let port = state.runtime_port.load(Ordering::Relaxed);
-            let o = origin.trim().to_ascii_lowercase();
-            let ok_origin = o == format!("http://127.0.0.1:{port}")
-                || o == format!("http://localhost:{port}")
-                || o == format!("http://[::1]:{port}");
-            if !ok_origin {
+        if let Some(ref origin) = origin_hdr {
+            if !is_exact_loopback_origin(origin, runtime_port) {
                 return (
                     StatusCode::FORBIDDEN,
                     Json(json!({ "ok": false, "error": "Untrusted Origin on mutating request" })),
                 )
                     .into_response();
             }
+        } else if let Some(ref referer) = referer_hdr {
+            if !is_exact_loopback_referer(referer, runtime_port) {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({ "ok": false, "error": "Untrusted Referer on mutating request" })),
+                )
+                    .into_response();
+            }
+        }
+
+        if path == "/api/internal/focus" {
+            if is_live_socket {
+                let ft = req
+                    .headers()
+                    .get("X-Echelon-Focus-Token")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                if ft.is_empty() || !ct_eq_hmac(ft.as_bytes(), state.focus_token.as_bytes()) {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({ "ok": false, "error": "Invalid internal focus token" })),
+                    )
+                        .into_response();
+                }
+            }
+        } else if is_browser_ctx || (is_live_socket && is_sensitive_control_path(&path)) {
+            let client_ip = peer_addr
+                .map(|a| a.ip())
+                .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+            if let Some(retry) = state.api_rate_limiter.check_blocked(client_ip) {
+                state.metrics.rate_limited.fetch_add(1, Ordering::Relaxed);
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    [("Retry-After", retry.to_string())],
+                    Json(json!({ "ok": false, "error": "Too many unauthorized API attempts" })),
+                )
+                    .into_response();
+            }
+            if !csrf_valid {
+                state.api_rate_limiter.record_failure(client_ip);
+                state.metrics.auth_failures.fetch_add(1, Ordering::Relaxed);
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({ "ok": false, "error": "Missing or invalid X-Echelon-Token CSRF header" })),
+                )
+                    .into_response();
+            }
+            state.api_rate_limiter.record_success(client_ip);
+        }
+    } else if req.method() == Method::GET && is_sensitive_read_path(&path) && is_browser_ctx {
+        if let Some(ref s) = sfs_hdr {
+            if s != "same-origin" && s != "none" {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({ "ok": false, "error": "Cross-site read of sensitive endpoint blocked" })),
+                )
+                    .into_response();
+            }
+        }
+        if let Some(ref origin) = origin_hdr {
+            if !is_exact_loopback_origin(origin, runtime_port) {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({ "ok": false, "error": "Untrusted Origin on sensitive read" })),
+                )
+                    .into_response();
+            }
+        }
+        if !csrf_valid {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "ok": false, "error": "Missing or invalid X-Echelon-Token on sensitive read" })),
+            )
+                .into_response();
         }
     }
 
@@ -430,20 +611,21 @@ async fn security_guard_middleware(
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
+    let cors_state = state.clone();
     let cors = CorsLayer::new()
-        .allow_origin(AllowOrigin::predicate(|origin: &HeaderValue, _| {
+        .allow_origin(AllowOrigin::predicate(move |origin: &HeaderValue, _| {
             let Ok(s) = origin.to_str() else {
                 return false;
             };
-            s == "http://127.0.0.1"
-                || s.starts_with("http://127.0.0.1:")
-                || s == "http://localhost"
-                || s.starts_with("http://localhost:")
-                || s == "http://[::1]"
-                || s.starts_with("http://[::1]:")
+            let port = cors_state.runtime_port.load(Ordering::Relaxed);
+            is_exact_loopback_origin(s, port)
         }))
         .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
-        .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION]);
+        .allow_headers([
+            header::CONTENT_TYPE,
+            header::AUTHORIZATION,
+            axum::http::header::HeaderName::from_static("x-echelon-token"),
+        ]);
 
     Router::new()
         .route("/", get(serve_index))
@@ -518,6 +700,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/vpn/connections", get(get_vpn_connections).delete(delete_vpn_connections))
         .route("/api/vpn/connections/:id", delete(delete_vpn_connection_by_id))
         .route("/api/vpn/flush-dns", post(post_vpn_flush_dns))
+        .route("/api/vpn/recover-network", post(post_vpn_recover_network))
+        .route("/api/security/posture", get(get_security_posture))
         .route("/api/vpn/recheck", post(post_vpn_recheck))
         .route("/api/core/verify", post(post_core_verify))
         .route("/api/core/live-test", post(post_core_live_test))
@@ -562,8 +746,20 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
-async fn serve_index(headers: HeaderMap) -> Response {
-    serve_cached_asset(&headers, UI_HTML, "text/html; charset=utf-8", &GZIP_HTML)
+async fn serve_index(State(state): State<Arc<AppState>>) -> Response {
+    let meta = format!(
+        "<meta name=\"echelon-csrf\" content=\"{}\">\n</head>",
+        state.session_csrf_token
+    );
+    let injected = UI_HTML.replace("</head>", &meta);
+    (
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store, private"),
+        ],
+        injected,
+    )
+        .into_response()
 }
 
 async fn serve_css(headers: HeaderMap) -> Response {
@@ -4352,6 +4548,41 @@ async fn post_vpn_connect(
 async fn post_vpn_disconnect(State(state): State<Arc<AppState>>) -> Json<Value> {
     state.vpn.disconnect_sync();
     Json(json!({ "ok": true, "status": state.vpn.status() }))
+}
+
+async fn post_vpn_recover_network(State(state): State<Arc<AppState>>) -> Json<Value> {
+    state.vpn.disconnect_sync();
+    let report = recover_network_state(state.storage.data_dir());
+    state.storage.append_audit(
+        "info",
+        "network_recover",
+        format!(
+            "Network recovery executed (guard={}, proxy_restored={}, stale_removed={})",
+            report.proxy_guard_found, report.proxy_restored, report.stale_configs_removed
+        ),
+        None,
+        None,
+    );
+    Json(json!({ "ok": true, "report": report, "status": state.vpn.status() }))
+}
+
+async fn get_security_posture(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let st = state.vpn.status();
+    Json(json!({
+        "ok": true,
+        "version": env!("CARGO_PKG_VERSION"),
+        "csrf_token_active": !state.session_csrf_token.is_empty(),
+        "focus_token_active": !state.focus_token.is_empty(),
+        "exact_port_cors": true,
+        "host_port_validation": true,
+        "ssrf_dns_pinning": true,
+        "subscription_mime_magic_check": true,
+        "job_object_isolation": cfg!(windows),
+        "pid_image_verification": cfg!(windows),
+        "proxy_guard_active": true,
+        "engine_alive": st.engine_alive,
+        "engine_pid": st.engine_pid,
+    }))
 }
 
 #[derive(Deserialize)]

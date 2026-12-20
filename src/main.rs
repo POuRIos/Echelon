@@ -82,8 +82,12 @@ fn main() {
                     &SocketAddr::from(([127, 0, 0, 1], target_port)),
                     std::time::Duration::from_millis(800),
                 ) {
+                    let tok_hdr = storage
+                        .load_runtime_token()
+                        .map(|t| format!("X-Echelon-Focus-Token: {t}\r\n"))
+                        .unwrap_or_default();
                     let req = format!(
-                        "POST /api/internal/focus HTTP/1.1\r\nHost: 127.0.0.1:{target_port}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        "POST /api/internal/focus HTTP/1.1\r\nHost: 127.0.0.1:{target_port}\r\n{tok_hdr}Content-Length: 0\r\nConnection: close\r\n\r\n"
                     );
                     let _ = stream.write_all(req.as_bytes());
                 }
@@ -168,6 +172,7 @@ fn main() {
                 }
             };
             server_state.storage.save_runtime_port(bound_port);
+            server_state.storage.save_runtime_token(&server_state.focus_token);
             let bg_state = server_state.clone();
             tokio::spawn(async move {
                 loop {

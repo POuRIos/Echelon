@@ -4,6 +4,24 @@ All notable changes to **Echelon** are documented in this file. Format follows [
 
 ---
 
+## [3.2.0] - 2026-12-20
+
+### Security
+- **Per-Session CSRF Token (`X-Echelon-Token`):** 256-bit random token injected into `index.html` (`<meta name="echelon-csrf">`, `Cache-Control: no-store, private`) and validated via `ct_eq_hmac` on browser-context mutating requests, live sensitive control endpoints, and sensitive browser-context `GET` reads.
+- **Exact-Port `Host` / `Origin` / `Referer` / CORS Enforcement:** Live sockets require a `Host` header matching the active runtime port; `CorsLayer` echoes only exact-port loopback origins; single-instance focus handoff requires `X-Echelon-Focus-Token` (`data/runtime.token`).
+- **Dedicated Unauthorized API Rate Limiter (`429`)** and **`GET /api/security/posture`**.
+- **Hardened External Subscription SSRF Defense:** Blocks embedded URL credentials, sensitive internal service ports, metadata/internal hostnames, documentation/benchmark/NAT64 CIDRs, non-loopback fetch proxies, disallowed MIME types, binary magic bytes, and bare HTML pages, with `6s` connect / `12s` per-hop / `30s` total fetch timeouts and DNS-pinned redirects.
+
+### Reliability & Supply Chain
+- **Win32 `ChildJobObject` (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`):** Guarantees supervised `mihomo.exe` and `xray.exe` engines terminate on crash or abrupt exit.
+- **PID-Verified Recovery (`QueryFullProcessImageNameW`) & `POST /api/vpn/recover-network`:** Saves extended `proxy_guard.json` before mutating Windows Registry, clears `ProxyOverride` when originally empty, serializes `connect()` with `connect_lock`, syncs `VpnManager::status()` with `child.try_wait()`, and supervises `xray.exe` every 2s.
+- **Supply-Chain Provenance & CI/Release Workflows:** Added `.github/workflows/ci.yml`, `.github/workflows/release.yml`, `SHA256SUMS.txt`, and `PROVENANCE.json` (explicit `authenticode_signed: false` disclosure).
+
+### Documentation
+- Reconciled `SECURITY.md`, `README.md`, `ARCHITECTURE.md` (all **23** `.rs` files), `BENCHMARKS.md`, and `CHANGELOG.md` to **`v3.2.0`**, adding a Feature Provenance & Version Matrix and Release Integrity verification guide.
+
+---
+
 ## [3.1.0] - 2026-12-20
 
 ### Added

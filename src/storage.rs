@@ -510,6 +510,26 @@ impl AppStorage {
         let _ = fs::remove_file(self.dir.join("runtime.port"));
     }
 
+    pub fn save_runtime_token(&self, token: &str) {
+        let _guard = lock_unpoison(&self.io_lock);
+        let _xproc = acquire_cross_process_lock(&self.process_lock_name);
+        let _ = fs::create_dir_all(&self.dir);
+        let _ = fs::write(self.dir.join("runtime.token"), token.trim());
+    }
+
+    pub fn load_runtime_token(&self) -> Option<String> {
+        fs::read_to_string(self.dir.join("runtime.token"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn remove_runtime_token(&self) {
+        let _guard = lock_unpoison(&self.io_lock);
+        let _xproc = acquire_cross_process_lock(&self.process_lock_name);
+        let _ = fs::remove_file(self.dir.join("runtime.token"));
+    }
+
     pub fn append_audit(
         &self,
         level: &str,

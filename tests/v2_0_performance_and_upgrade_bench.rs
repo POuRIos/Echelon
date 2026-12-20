@@ -233,7 +233,7 @@ async fn test_v2_0_gzip_etag_304_and_compiled_sub_cache() {
     let state = AppState::new_with_storage(AppStorage::with_dir(dir.clone()), None, None);
     let app = build_router(state);
 
-    // Uncompressed GET / still returns plain HTML for standard callers
+    // Uncompressed GET / returns plain HTML with no-store CSRF token injection
     let r_plain = app
         .clone()
         .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
@@ -241,7 +241,13 @@ async fn test_v2_0_gzip_etag_304_and_compiled_sub_cache() {
         .unwrap();
     assert_eq!(r_plain.status(), StatusCode::OK);
     assert!(r_plain.headers().get(header::CONTENT_ENCODING).is_none());
-    let etag = r_plain.headers().get(header::ETAG).expect("ETag header").to_str().unwrap().to_string();
+    let r_css = app
+        .clone()
+        .oneshot(Request::builder().uri("/styles.css").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(r_css.status(), StatusCode::OK);
+    let etag = r_css.headers().get(header::ETAG).expect("ETag header").to_str().unwrap().to_string();
 
     // Gzip GET /styles.css and /app.js
     let r_gz = app
@@ -265,7 +271,7 @@ async fn test_v2_0_gzip_etag_304_and_compiled_sub_cache() {
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/")
+                .uri("/styles.css")
                 .header(header::IF_NONE_MATCH, etag.as_str())
                 .body(Body::empty())
                 .unwrap(),
@@ -330,7 +336,7 @@ async fn test_v2_0_parallel_mirror_and_exit_ip_racing() {
 fn test_v2_0_first_party_ownership_copy_clean() {
     let html = include_str!("../src/ui/index.html");
     let js = include_str!("../src/ui/app.js");
-    assert!(html.contains("<title>Echelon v3.1.0</title>"));
+    assert!(html.contains("<title>Echelon v3.2.0</title>"));
 
     // Extract I18N object only to ensure zero third-party brand names appear in user-facing UI strings
     let start = js.find("const I18N = {").expect("I18N start");

@@ -44,7 +44,7 @@ fn test_v1_3_manifest_and_rc_per_monitor_dpi_v2() {
     assert!(manifest.contains("dpiAware"));
     assert!(manifest.contains("longPathAware"));
     assert!(rc.contains("1 24 \"app.manifest\""));
-    assert!(rc.contains("3,1,0,0"));
+    assert!(rc.contains("3,2,0,0"));
 }
 
 #[test]
@@ -151,7 +151,7 @@ async fn test_v1_3_api_regions_status_and_app_exit_route() {
         qflag.store(true, Ordering::SeqCst);
     }));
 
-    let app = build_router(state);
+    let app = build_router(state.clone());
 
     let res_reg = app
         .clone()
@@ -180,6 +180,7 @@ async fn test_v1_3_api_regions_status_and_app_exit_route() {
         .unwrap();
     assert_eq!(res_csrf.status(), StatusCode::FORBIDDEN);
 
+    let csrf_tok = state.session_csrf_token.clone();
     // Same-origin POST /api/app/exit must succeed and trigger quit_cb
     let res_exit = app
         .oneshot(
@@ -188,6 +189,7 @@ async fn test_v1_3_api_regions_status_and_app_exit_route() {
                 .uri("/api/app/exit")
                 .header("Origin", "http://127.0.0.1:8787")
                 .header("Sec-Fetch-Site", "same-origin")
+                .header("X-Echelon-Token", &csrf_tok)
                 .body(Body::empty())
                 .unwrap(),
         )

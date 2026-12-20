@@ -778,10 +778,17 @@
     $("globalStatusText").textContent = text;
   }
 
+  const ECHELON_CSRF = document.querySelector('meta[name="echelon-csrf"]')?.getAttribute("content") || "";
+
   async function api(path, opts = {}) {
+    const mergedHeaders = {
+      "Content-Type": "application/json",
+      ...(ECHELON_CSRF ? { "X-Echelon-Token": ECHELON_CSRF } : {}),
+      ...(opts.headers || {}),
+    };
     const res = await fetch(path, {
-      headers: { "Content-Type": "application/json" },
       ...opts,
+      headers: mergedHeaders,
     });
     const data = await res.json();
     if (!res.ok || data.ok === false) {
