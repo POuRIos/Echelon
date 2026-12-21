@@ -328,14 +328,16 @@ fn audit_job_object_exact_pid_match_and_resilient_proxy_guard() {
 
     // User-modified proxy must NOT be overwritten
     let rec = ProxyGuardRecord {
-        schema_version: 2,
+        schema_version: 3,
         pid: 0,
         snapshot: SystemProxySnapshot {
             proxy_enable: 0,
             proxy_server: String::new(),
             proxy_override: String::new(),
         },
+        applied_proxy_enable: Some(1),
         applied_proxy_server: Some("127.0.0.1:17890".into()),
+        applied_proxy_override: Some(masque_lantern_studio::win_native::ECHELON_PROXY_OVERRIDE.into()),
         engine_name: "mihomo".into(),
         exe_path: "mihomo.exe".into(),
         mode: "system_proxy".into(),
@@ -345,13 +347,13 @@ fn audit_job_object_exact_pid_match_and_resilient_proxy_guard() {
     let user_proxy = SystemProxySnapshot {
         proxy_enable: 1,
         proxy_server: "10.0.0.2:8080".into(),
-        proxy_override: String::new(),
+        proxy_override: "internal.corp".into(),
     };
     assert!(!should_restore_proxy_guard(&rec, &user_proxy));
     let echelon_proxy = SystemProxySnapshot {
         proxy_enable: 1,
         proxy_server: "127.0.0.1:17890".into(),
-        proxy_override: String::new(),
+        proxy_override: masque_lantern_studio::win_native::ECHELON_PROXY_OVERRIDE.into(),
     };
     assert!(should_restore_proxy_guard(&rec, &echelon_proxy));
 

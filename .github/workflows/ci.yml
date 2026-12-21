@@ -25,22 +25,77 @@ jobs:
       - name: Build release binary (locked)
         run: cargo build --release --locked --bin Echelon
 
-      - name: Headless /health smoke test
+      - name: Headless /health smoke test (schema + negative Host check)
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
+          $cargoToml = Get-Content "Cargo.toml" -Raw
+          if ($cargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw "Could not parse version from Cargo.toml"
+          }
+          $expectedVersion = $Matches[1]
           $port = 18991
-          $proc = Start-Process -FilePath "target\release\Echelon.exe" -ArgumentList "--headless","--port","$port","--no-browser" -PassThru
+          $outLog = Join-Path $env:RUNNER_TEMP "echelon_ci_stdout.log"
+          $errLog = Join-Path $env:RUNNER_TEMP "echelon_ci_stderr.log"
+          if (Test-Path $outLog) { Remove-Item -Force $outLog }
+          if (Test-Path $errLog) { Remove-Item -Force $errLog }
+          $proc = Start-Process -FilePath "target\release\Echelon.exe" `
+            -ArgumentList "--headless","--port","$port" `
+            -RedirectStandardOutput $outLog `
+            -RedirectStandardError $errLog `
+            -PassThru
           try {
             $ok = $false
-            for ($i = 0; $i -lt 30; $i++) {
+            $lastDiag = "no response yet"
+            for ($i = 0; $i -lt 40; $i++) {
               Start-Sleep -Milliseconds 300
+              if ($proc.HasExited) {
+                $lastDiag = "process exited early with code $($proc.ExitCode)"
+                break
+              }
               try {
-                $resp = Invoke-RestMethod -Uri "http://127.0.0.1:$port/health" -TimeoutSec 2
-                if ($resp.status -eq "ok") { $ok = $true; break }
-              } catch {}
+                $r = Invoke-WebRequest -Uri "http://127.0.0.1:$port/health" -TimeoutSec 2 -UseBasicParsing
+                $bodyText = $r.Content
+                $lastDiag = "HTTP $($r.StatusCode): $bodyText"
+                if ($r.StatusCode -ne 200) { continue }
+                $resp = $bodyText | ConvertFrom-Json
+                if ($resp.ok -ne $true) {
+                  throw "/health returned ok=$($resp.ok), expected true. Body: $bodyText"
+                }
+                if ($resp.app -ne "Echelon") {
+                  throw "/health returned app='$($resp.app)', expected 'Echelon'. Body: $bodyText"
+                }
+                if ($resp.version -ne $expectedVersion) {
+                  throw "/health returned version='$($resp.version)', expected '$expectedVersion'. Body: $bodyText"
+                }
+                Write-Host "Headless /health OK: HTTP $($r.StatusCode), ok=true, app=$($resp.app), version=$($resp.version)"
+                $ok = $true
+                break
+              } catch {
+                $lastDiag = $_.Exception.Message
+              }
             }
-            if (-not $ok) { throw "Headless /health smoke test failed." }
-            Write-Host "Headless /health OK on port $port"
+            if (-not $ok) {
+              Write-Host "=== Last /health diagnostic: $lastDiag ==="
+              if (Test-Path $outLog) { Write-Host "=== STDOUT ==="; Get-Content $outLog }
+              if (Test-Path $errLog) { Write-Host "=== STDERR ==="; Get-Content $errLog }
+              throw "Headless /health smoke test failed: $lastDiag"
+            }
+
+            # Negative check: mismatched Host header port MUST be rejected with HTTP 403
+            $badHostStatus = 0
+            try {
+              $badResp = Invoke-WebRequest -Uri "http://127.0.0.1:$port/api/security/posture" -Headers @{ Host = "127.0.0.1:9999" } -TimeoutSec 2 -UseBasicParsing
+              $badHostStatus = [int]$badResp.StatusCode
+            } catch {
+              if ($_.Exception.Response) {
+                $badHostStatus = [int]$_.Exception.Response.StatusCode
+              }
+            }
+            if ($badHostStatus -ne 403) {
+              throw "Expected HTTP 403 for mismatched Host header port, got $badHostStatus"
+            }
+            Write-Host "Negative Host header check OK: HTTP $badHostStatus"
           } finally {
             if ($proc -and -not $proc.HasExited) { Stop-Process -Id $proc.Id -Force }
           }
@@ -51,7 +106,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Verify Cargo.lock, portability, and ignored tests
+      - name: Verify Cargo.lock, portability, and ignored test gate
         shell: bash
         run: |
           set -euo pipefail
@@ -60,8 +115,13 @@ jobs:
             echo "ERROR: Hardcoded developer machine path detected."
             exit 1
           fi
-          ignored_count=$(grep -rn '#\[ignore' tests src | wc -l | tr -d ' ')
-          echo "Found $ignored_count #[ignore] test annotation(s)."
-          grep -rn '#\[ignore' tests src || true
+          ignored_lines=$(grep -rn '#\[ignore' tests src || true)
+          ignored_count=$(printf '%s\n' "$ignored_lines" | sed '/^$/d' | wc -l | tr -d ' ')
+          echo "Found $ignored_count #[ignore] test annotation(s):"
+          printf '%s\n' "$ignored_lines"
+          if [ "$ignored_count" -ne 1 ]; then
+            echo "ERROR: Expected exactly 1 #[ignore] annotation (bench_echelon_suite), found $ignored_count."
+            exit 1
+          fi
           grep -q 'bench_echelon_suite' BENCHMARKS.md
-          echo "Static portability and doc audit passed."
+          echo "Static portability and ignored-test gate passed."

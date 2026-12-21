@@ -44,7 +44,7 @@ fn test_v1_3_manifest_and_rc_per_monitor_dpi_v2() {
     assert!(manifest.contains("dpiAware"));
     assert!(manifest.contains("longPathAware"));
     assert!(rc.contains("1 24 \"app.manifest\""));
-    assert!(rc.contains("3,2,0,0"));
+    assert!(rc.contains("3,2,1,0"));
 }
 
 #[test]

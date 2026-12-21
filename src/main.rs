@@ -200,7 +200,10 @@ fn main() {
                 }
             };
             server_state.storage.save_runtime_port(bound_port);
-            server_state.storage.save_runtime_token(&server_state.focus_token);
+            if let Err(e) = server_state.storage.save_runtime_token(&server_state.focus_token) {
+                eprintln!("FATAL: failed to persist ACL-protected runtime.token: {e}");
+                std::process::exit(1);
+            }
             let (bg_stop_tx, bg_stop_rx) = tokio::sync::watch::channel(false);
             let bg_state = server_state.clone();
             let mut bg_rx1 = bg_stop_rx.clone();

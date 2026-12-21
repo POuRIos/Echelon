@@ -226,7 +226,7 @@ fn test_champ_ui_aetherglass_menus_and_optics() {
     let css = include_str!("../src/ui/styles.css");
     let js = include_str!("../src/ui/app.js");
 
-    assert!(html.contains("<title>Echelon v3.2.0</title>"));
+    assert!(html.contains("<title>Echelon v3.2.1</title>"));
     assert!(html.contains("id=\"mixedSubNav\""));
     assert!(html.contains("id=\"latencySubNav\""));
     assert!(html.contains("id=\"vpnTrafficCanvas\""));

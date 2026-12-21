@@ -43,6 +43,7 @@ extern "system" {
     fn TerminateJobObject(h_job: HANDLE, u_exit_code: u32) -> i32;
     fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> HANDLE;
     fn TerminateProcess(h_process: HANDLE, u_exit_code: u32) -> i32;
+    fn GetExitCodeProcess(h_process: HANDLE, lp_exit_code: *mut u32) -> i32;
     fn QueryFullProcessImageNameW(
         h_process: HANDLE,
         dw_flags: u32,
@@ -197,16 +198,68 @@ impl Drop for ChildJobObject {
 #[serde(rename_all = "snake_case")]
 pub enum ProcessTerminationOutcome {
     NotChecked,
-    NotRunningOrInaccessible,
+    ProcessNotFound,
+    AccessDenied,
+    OpenFailed,
+    InspectFailed,
     SkippedIdentityMismatch,
     Terminated,
     TerminateFailed,
+    TerminationTimedOut,
+    TerminationUnverified,
 }
 
 impl Default for ProcessTerminationOutcome {
     fn default() -> Self {
         Self::NotChecked
     }
+}
+
+/// Classifies an `OpenProcess` failure OS error code into an unambiguous outcome.
+pub fn classify_open_process_error(raw_os_error: Option<i32>) -> ProcessTerminationOutcome {
+    match raw_os_error {
+        // ERROR_INVALID_PARAMETER (87) or ERROR_NOT_FOUND (1168) => PID does not exist
+        Some(87) | Some(1168) => ProcessTerminationOutcome::ProcessNotFound,
+        // ERROR_ACCESS_DENIED (5) => process exists or is protected, cannot inspect/terminate
+        Some(5) => ProcessTerminationOutcome::AccessDenied,
+        _ => ProcessTerminationOutcome::OpenFailed,
+    }
+}
+
+/// Validates `WaitForSingleObject` return value together with `GetExitCodeProcess`.
+pub fn classify_wait_and_exit(
+    wait_result: u32,
+    exit_code_ok: bool,
+    exit_code: u32,
+) -> ProcessTerminationOutcome {
+    const WAIT_OBJECT_0: u32 = 0;
+    const WAIT_TIMEOUT: u32 = 0x0000_0102;
+    const STILL_ACTIVE: u32 = 259;
+
+    match wait_result {
+        WAIT_OBJECT_0 => {
+            if exit_code_ok && exit_code != STILL_ACTIVE {
+                ProcessTerminationOutcome::Terminated
+            } else {
+                ProcessTerminationOutcome::TerminationUnverified
+            }
+        }
+        WAIT_TIMEOUT => ProcessTerminationOutcome::TerminationTimedOut,
+        _ => ProcessTerminationOutcome::TerminationUnverified,
+    }
+}
+
+/// Returns `true` when process state could not be definitively proven exited or unrelated.
+pub fn is_process_outcome_unresolved(outcome: &ProcessTerminationOutcome) -> bool {
+    matches!(
+        outcome,
+        ProcessTerminationOutcome::AccessDenied
+            | ProcessTerminationOutcome::OpenFailed
+            | ProcessTerminationOutcome::InspectFailed
+            | ProcessTerminationOutcome::TerminateFailed
+            | ProcessTerminationOutcome::TerminationTimedOut
+            | ProcessTerminationOutcome::TerminationUnverified
+    )
 }
 
 /// Strictly compares an executable path against the expected engine identity and/or full path.
@@ -283,11 +336,13 @@ pub fn process_image_matches_engine(pid: u32, expected_engine: &str) -> bool {
 }
 
 /// Race-free PID verification and termination using a SINGLE Win32 process handle.
-/// Avoids the TOCTOU PID-reuse window between querying the image name and calling `taskkill`.
-pub fn verify_and_terminate_engine_process(
+/// Distinguishes `ProcessNotFound` from `AccessDenied`/`OpenFailed` and validates both
+/// `WaitForSingleObject` and `GetExitCodeProcess` before reporting `Terminated`.
+pub fn verify_and_terminate_engine_process_with_timeout(
     pid: u32,
     expected_engine: &str,
     expected_exe_path: &str,
+    wait_timeout_ms: u32,
 ) -> (ProcessTerminationOutcome, Option<String>) {
     if pid == 0 {
         return (ProcessTerminationOutcome::NotChecked, None);
@@ -304,10 +359,8 @@ pub fn verify_and_terminate_engine_process(
         );
         if h.is_null() {
             let err = std::io::Error::last_os_error();
-            return (
-                ProcessTerminationOutcome::NotRunningOrInaccessible,
-                Some(format!("OpenProcess({pid}) failed: {err}")),
-            );
+            let outcome = classify_open_process_error(err.raw_os_error());
+            return (outcome, Some(format!("OpenProcess({pid}) failed: {err}")));
         }
         let mut buf = vec![0u16; 1024];
         let mut len = buf.len() as u32;
@@ -316,7 +369,7 @@ pub fn verify_and_terminate_engine_process(
             let err = std::io::Error::last_os_error();
             CloseHandle(h);
             return (
-                ProcessTerminationOutcome::NotRunningOrInaccessible,
+                ProcessTerminationOutcome::InspectFailed,
                 Some(format!("QueryFullProcessImageNameW({pid}) failed: {err}")),
             );
         }
@@ -334,15 +387,35 @@ pub fn verify_and_terminate_engine_process(
                 Some(format!("TerminateProcess({pid}) failed: {err}")),
             );
         }
-        let _ = WaitForSingleObject(h, 3000);
+        let wait_rc = WaitForSingleObject(h, wait_timeout_ms);
+        let mut exit_code: u32 = 0;
+        let exit_ok = GetExitCodeProcess(h, &mut exit_code) != 0;
+        let outcome = classify_wait_and_exit(wait_rc, exit_ok, exit_code);
         CloseHandle(h);
-        (ProcessTerminationOutcome::Terminated, None)
+        let err_msg = match outcome {
+            ProcessTerminationOutcome::Terminated => None,
+            ProcessTerminationOutcome::TerminationTimedOut => {
+                Some(format!("WaitForSingleObject({pid}) timed out after {wait_timeout_ms}ms"))
+            }
+            _ => Some(format!(
+                "Could not verify termination of PID {pid} (wait_rc={wait_rc}, exit_ok={exit_ok}, exit_code={exit_code})"
+            )),
+        };
+        (outcome, err_msg)
     }
     #[cfg(not(windows))]
     {
-        let _ = (pid, expected_engine, expected_exe_path);
-        (ProcessTerminationOutcome::NotRunningOrInaccessible, None)
+        let _ = (pid, expected_engine, expected_exe_path, wait_timeout_ms);
+        (ProcessTerminationOutcome::ProcessNotFound, None)
     }
+}
+
+pub fn verify_and_terminate_engine_process(
+    pid: u32,
+    expected_engine: &str,
+    expected_exe_path: &str,
+) -> (ProcessTerminationOutcome, Option<String>) {
+    verify_and_terminate_engine_process_with_timeout(pid, expected_engine, expected_exe_path, 3000)
 }
 
 /// Registers a Windows console control handler (CTRL_C, CTRL_BREAK, CTRL_CLOSE, CTRL_SHUTDOWN)
@@ -1110,8 +1183,10 @@ pub struct SystemProxySnapshot {
     pub proxy_override: String,
 }
 
+pub const ECHELON_PROXY_OVERRIDE: &str = "localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;192.168.*;<local>";
+
 fn default_guard_schema() -> u32 {
-    2
+    3
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1121,7 +1196,11 @@ pub struct ProxyGuardRecord {
     pub pid: u32,
     pub snapshot: SystemProxySnapshot,
     #[serde(default)]
+    pub applied_proxy_enable: Option<u32>,
+    #[serde(default)]
     pub applied_proxy_server: Option<String>,
+    #[serde(default)]
+    pub applied_proxy_override: Option<String>,
     #[serde(default)]
     pub engine_name: String,
     #[serde(default)]
@@ -1132,6 +1211,17 @@ pub struct ProxyGuardRecord {
     pub listen_port: u16,
     #[serde(default)]
     pub created_at_unix: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyRestorePlan {
+    pub restore_enable: bool,
+    pub restore_server: bool,
+    pub restore_override: bool,
+    pub user_modified_enable: bool,
+    pub user_modified_server: bool,
+    pub user_modified_override: bool,
+    pub target_snapshot: SystemProxySnapshot,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1146,9 +1236,15 @@ pub struct NetworkRecoveryReport {
     pub pid_termination_outcome: ProcessTerminationOutcome,
     pub proxy_restored: bool,
     #[serde(default)]
+    pub proxy_restored_fields: Vec<String>,
+    #[serde(default)]
     pub proxy_restore_skipped_user_modified: bool,
+    #[serde(default)]
+    pub proxy_user_modified_fields: Vec<String>,
     pub stale_configs_removed: usize,
     pub egress_cache_invalidated: bool,
+    #[serde(default)]
+    pub recovery_unresolved: bool,
     #[serde(default)]
     pub degraded: bool,
     #[serde(default)]
@@ -1159,9 +1255,8 @@ fn proxy_guard_path(data_dir: &std::path::Path) -> std::path::PathBuf {
     data_dir.join("vpn_runtime").join("proxy_guard.json")
 }
 
-/// Restricts a file or directory DACL on Windows to the current user SID and SYSTEM only.
-pub fn restrict_path_to_current_user(path: &std::path::Path) -> Result<(), String> {
-    #[cfg(windows)]
+#[cfg(windows)]
+fn current_user_sid_string() -> Result<String, String> {
     unsafe {
         #[link(name = "advapi32")]
         extern "system" {
@@ -1169,34 +1264,9 @@ pub fn restrict_path_to_current_user(path: &std::path::Path) -> Result<(), Strin
                 sid: *const core::ffi::c_void,
                 string_sid: *mut *mut u16,
             ) -> i32;
-            fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                string_sd: *const u16,
-                string_sd_revision: u32,
-                security_descriptor: *mut *mut core::ffi::c_void,
-                security_descriptor_size: *mut u32,
-            ) -> i32;
-            fn GetSecurityDescriptorDacl(
-                sd: *const core::ffi::c_void,
-                dacl_present: *mut i32,
-                dacl: *mut *mut core::ffi::c_void,
-                dacl_defaulted: *mut i32,
-            ) -> i32;
-            fn SetNamedSecurityInfoW(
-                object_name: *mut u16,
-                object_type: u32,
-                security_info: u32,
-                owner: *mut core::ffi::c_void,
-                group: *mut core::ffi::c_void,
-                dacl: *mut core::ffi::c_void,
-                sacl: *mut core::ffi::c_void,
-            ) -> u32;
         }
         const TOKEN_QUERY: u32 = 0x0008;
         const TOKEN_USER_CLASS: u32 = 1;
-        const SDDL_REVISION_1: u32 = 1;
-        const SE_FILE_OBJECT: u32 = 1;
-        const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
-        const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
 
         let mut token: isize = 0;
         if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
@@ -1220,7 +1290,6 @@ pub fn restrict_path_to_current_user(path: &std::path::Path) -> Result<(), Strin
         if ok == 0 {
             return Err("GetTokenInformation(TokenUser) failed".into());
         }
-        // TOKEN_USER starts with SID_AND_ATTRIBUTES { PSID Sid; DWORD Attributes; }
         let psid = *(buf.as_ptr() as *const *const core::ffi::c_void);
         if psid.is_null() {
             return Err("Current user SID pointer is null".into());
@@ -1235,7 +1304,44 @@ pub fn restrict_path_to_current_user(path: &std::path::Path) -> Result<(), Strin
         }
         let user_sid = String::from_utf16_lossy(std::slice::from_raw_parts(sid_str_ptr, sid_len));
         LocalFree(sid_str_ptr.cast());
+        Ok(user_sid)
+    }
+}
 
+/// Restricts a file or directory DACL on Windows to the current user SID and SYSTEM only.
+pub fn restrict_path_to_current_user(path: &std::path::Path) -> Result<(), String> {
+    #[cfg(windows)]
+    unsafe {
+        #[link(name = "advapi32")]
+        extern "system" {
+            fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                string_sd: *const u16,
+                string_sd_revision: u32,
+                security_descriptor: *mut *mut core::ffi::c_void,
+                security_descriptor_size: *mut u32,
+            ) -> i32;
+            fn GetSecurityDescriptorDacl(
+                sd: *const core::ffi::c_void,
+                dacl_present: *mut i32,
+                dacl: *mut *mut core::ffi::c_void,
+                dacl_defaulted: *mut i32,
+            ) -> i32;
+            fn SetNamedSecurityInfoW(
+                object_name: *mut u16,
+                object_type: u32,
+                security_info: u32,
+                owner: *mut core::ffi::c_void,
+                group: *mut core::ffi::c_void,
+                dacl: *mut core::ffi::c_void,
+                sacl: *mut core::ffi::c_void,
+            ) -> u32;
+        }
+        const SDDL_REVISION_1: u32 = 1;
+        const SE_FILE_OBJECT: u32 = 1;
+        const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+        const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+
+        let user_sid = current_user_sid_string()?;
         let sddl = format!("D:P(A;OICI;FA;;;{user_sid})(A;OICI;FA;;;SY)");
         let w_sddl = to_wide(&sddl);
         let mut sd_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
@@ -1279,6 +1385,170 @@ pub fn restrict_path_to_current_user(path: &std::path::Path) -> Result<(), Strin
         let _ = path;
         Ok(())
     }
+}
+
+/// Reads back the live Win32 NTFS security descriptor on `path` and verifies that:
+/// 1. The DACL is present and protected (`SE_DACL_PROTECTED`).
+/// 2. The current user SID is explicitly present.
+/// 3. Every ACE grants access ONLY to the current user SID or `LOCAL_SYSTEM` (`S-1-5-18`).
+pub fn verify_path_restricted_to_current_user(path: &std::path::Path) -> Result<(), String> {
+    #[cfg(windows)]
+    unsafe {
+        #[repr(C)]
+        struct AclSizeInformation {
+            ace_count: u32,
+            acl_bytes_in_use: u32,
+            acl_bytes_free: u32,
+        }
+        #[repr(C)]
+        struct AceHeader {
+            ace_type: u8,
+            ace_flags: u8,
+            ace_size: u16,
+        }
+        #[link(name = "advapi32")]
+        extern "system" {
+            fn GetNamedSecurityInfoW(
+                object_name: *const u16,
+                object_type: u32,
+                security_info: u32,
+                owner: *mut *mut core::ffi::c_void,
+                group: *mut *mut core::ffi::c_void,
+                dacl: *mut *mut core::ffi::c_void,
+                sacl: *mut *mut core::ffi::c_void,
+                security_descriptor: *mut *mut core::ffi::c_void,
+            ) -> u32;
+            fn GetSecurityDescriptorControl(
+                sd: *const core::ffi::c_void,
+                control: *mut u16,
+                revision: *mut u32,
+            ) -> i32;
+            fn GetAclInformation(
+                acl: *const core::ffi::c_void,
+                acl_info: *mut core::ffi::c_void,
+                acl_info_len: u32,
+                acl_info_class: u32,
+            ) -> i32;
+            fn GetAce(
+                acl: *const core::ffi::c_void,
+                ace_index: u32,
+                ace: *mut *mut core::ffi::c_void,
+            ) -> i32;
+            fn ConvertSidToStringSidW(
+                sid: *const core::ffi::c_void,
+                string_sid: *mut *mut u16,
+            ) -> i32;
+        }
+        const SE_FILE_OBJECT: u32 = 1;
+        const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+        const SE_DACL_PROTECTED: u16 = 0x1000;
+        const ACL_SIZE_INFORMATION_CLASS: u32 = 2;
+
+        let user_sid = current_user_sid_string()?;
+        let w_path = to_wide(&path.to_string_lossy());
+        let mut dacl_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+        let mut sd_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+        let rc = GetNamedSecurityInfoW(
+            w_path.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut dacl_ptr,
+            std::ptr::null_mut(),
+            &mut sd_ptr,
+        );
+        if rc != 0 || sd_ptr.is_null() {
+            return Err(format!("GetNamedSecurityInfoW failed (code {rc})"));
+        }
+        let mut control: u16 = 0;
+        let mut rev: u32 = 0;
+        if GetSecurityDescriptorControl(sd_ptr, &mut control, &mut rev) == 0 {
+            LocalFree(sd_ptr);
+            return Err("GetSecurityDescriptorControl failed".into());
+        }
+        if (control & SE_DACL_PROTECTED) == 0 {
+            LocalFree(sd_ptr);
+            return Err(format!("DACL is not protected on '{}'", path.display()));
+        }
+        if dacl_ptr.is_null() {
+            LocalFree(sd_ptr);
+            return Err(format!("Null DACL (everyone allowed) on '{}'", path.display()));
+        }
+        let mut size_info = AclSizeInformation {
+            ace_count: 0,
+            acl_bytes_in_use: 0,
+            acl_bytes_free: 0,
+        };
+        if GetAclInformation(
+            dacl_ptr,
+            (&mut size_info as *mut AclSizeInformation).cast(),
+            std::mem::size_of::<AclSizeInformation>() as u32,
+            ACL_SIZE_INFORMATION_CLASS,
+        ) == 0
+        {
+            LocalFree(sd_ptr);
+            return Err("GetAclInformation failed".into());
+        }
+        if size_info.ace_count == 0 {
+            LocalFree(sd_ptr);
+            return Err(format!("Empty DACL on '{}'", path.display()));
+        }
+        let mut found_user = false;
+        for i in 0..size_info.ace_count {
+            let mut ace_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+            if GetAce(dacl_ptr, i, &mut ace_ptr) == 0 || ace_ptr.is_null() {
+                LocalFree(sd_ptr);
+                return Err(format!("GetAce({i}) failed"));
+            }
+            let hdr = &*(ace_ptr as *const AceHeader);
+            // ACCESS_ALLOWED_ACE (0) / ACCESS_DENIED_ACE (1): SID starts at byte offset 8
+            if hdr.ace_type != 0 && hdr.ace_type != 1 {
+                LocalFree(sd_ptr);
+                return Err(format!("Unexpected ACE type {} on '{}'", hdr.ace_type, path.display()));
+            }
+            let sid_ptr = (ace_ptr as *const u8).add(8) as *const core::ffi::c_void;
+            let mut sid_str_ptr: *mut u16 = std::ptr::null_mut();
+            if ConvertSidToStringSidW(sid_ptr, &mut sid_str_ptr) == 0 || sid_str_ptr.is_null() {
+                LocalFree(sd_ptr);
+                return Err("ConvertSidToStringSidW failed on ACE SID".into());
+            }
+            let mut len = 0usize;
+            while *sid_str_ptr.add(len) != 0 {
+                len += 1;
+            }
+            let sid_str = String::from_utf16_lossy(std::slice::from_raw_parts(sid_str_ptr, len));
+            LocalFree(sid_str_ptr.cast());
+            if sid_str.eq_ignore_ascii_case(&user_sid) {
+                found_user = true;
+            } else if sid_str != "S-1-5-18" {
+                LocalFree(sd_ptr);
+                return Err(format!(
+                    "Unexpected principal SID '{sid_str}' in DACL of '{}'",
+                    path.display()
+                ));
+            }
+        }
+        LocalFree(sd_ptr);
+        if !found_user {
+            return Err(format!(
+                "Current user SID '{user_sid}' missing from DACL of '{}'",
+                path.display()
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+/// Applies the protected user+SYSTEM DACL and immediately verifies the live descriptor.
+pub fn restrict_and_verify_path_to_current_user(path: &std::path::Path) -> Result<(), String> {
+    restrict_path_to_current_user(path)?;
+    verify_path_restricted_to_current_user(path)
 }
 
 pub fn save_proxy_guard(
@@ -1325,21 +1595,28 @@ pub fn save_proxy_guard_with_applied(
     mode: &str,
     listen_port: u16,
 ) -> Result<(), String> {
+    let (applied_proxy_enable, applied_proxy_override) = if applied_proxy_server.is_some() {
+        (Some(1), Some(ECHELON_PROXY_OVERRIDE.to_string()))
+    } else {
+        (None, None)
+    };
     let path = proxy_guard_path(data_dir);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("Failed to create vpn_runtime dir: {e}"))?;
-        let _ = restrict_path_to_current_user(parent);
+        restrict_and_verify_path_to_current_user(parent)?;
     }
     let created_at_unix = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let rec = ProxyGuardRecord {
-        schema_version: 2,
+        schema_version: 3,
         pid,
         snapshot: snapshot.clone(),
+        applied_proxy_enable,
         applied_proxy_server,
+        applied_proxy_override,
         engine_name: engine_name.to_string(),
         exe_path: exe_path.to_string(),
         mode: mode.to_string(),
@@ -1354,41 +1631,136 @@ pub fn save_proxy_guard_with_applied(
         f.write_all(&bytes).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
     }
-    let _ = restrict_path_to_current_user(&tmp);
-    atomic_replace_file(&tmp, &path)?;
-    let _ = restrict_path_to_current_user(&path);
+    if let Err(e) = restrict_and_verify_path_to_current_user(&tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("Failed enforcing ACL on proxy_guard temp file: {e}"));
+    }
+    if let Err(e) = atomic_replace_file(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    restrict_and_verify_path_to_current_user(&path)?;
     Ok(())
+}
+
+pub fn load_proxy_guard(data_dir: &std::path::Path) -> Option<ProxyGuardRecord> {
+    let raw = std::fs::read_to_string(proxy_guard_path(data_dir)).ok()?;
+    serde_json::from_str::<ProxyGuardRecord>(&raw).ok()
 }
 
 pub fn clear_proxy_guard(data_dir: &std::path::Path) {
     let _ = std::fs::remove_file(proxy_guard_path(data_dir));
 }
 
+/// Evaluates `ProxyEnable`, `ProxyServer`, and `ProxyOverride` independently against what
+/// Echelon actually applied so unrelated user changes are never overwritten during recovery
+/// or normal disconnect.
+pub fn compute_proxy_restore_plan(
+    rec: &ProxyGuardRecord,
+    current: &SystemProxySnapshot,
+) -> ProxyRestorePlan {
+    let mut plan = ProxyRestorePlan {
+        target_snapshot: rec.snapshot.clone(),
+        ..Default::default()
+    };
+
+    let applied_server = rec.applied_proxy_server.clone().or_else(|| {
+        if (rec.mode.is_empty() || rec.mode == "system_proxy") && rec.listen_port > 0 {
+            Some(format!("127.0.0.1:{}", rec.listen_port))
+        } else {
+            None
+        }
+    });
+    let Some(expected_srv) = applied_server else {
+        return plan;
+    };
+    let expected_enable = rec.applied_proxy_enable.unwrap_or(1);
+    let expected_override = rec
+        .applied_proxy_override
+        .as_deref()
+        .unwrap_or(ECHELON_PROXY_OVERRIDE);
+
+    // 1. ProxyServer
+    if current.proxy_server.trim().eq_ignore_ascii_case(expected_srv.trim()) {
+        plan.restore_server = true;
+    } else if current.proxy_server.trim() != rec.snapshot.proxy_server.trim() {
+        plan.user_modified_server = true;
+    }
+
+    // 2. ProxyOverride
+    if current.proxy_override.trim() == expected_override.trim() {
+        plan.restore_override = true;
+    } else if current.proxy_override.trim() != rec.snapshot.proxy_override.trim() {
+        plan.user_modified_override = true;
+    }
+
+    // 3. ProxyEnable — keep enabled if the user switched ProxyServer to their own proxy
+    if current.proxy_enable == expected_enable {
+        if plan.user_modified_server && current.proxy_enable == 1 {
+            plan.user_modified_enable = true;
+        } else {
+            plan.restore_enable = true;
+        }
+    } else if current.proxy_enable != rec.snapshot.proxy_enable {
+        plan.user_modified_enable = true;
+    }
+
+    plan
+}
+
 pub fn should_restore_proxy_guard(
     rec: &ProxyGuardRecord,
     current: &SystemProxySnapshot,
 ) -> bool {
-    if let Some(ref applied) = rec.applied_proxy_server {
-        let applied_norm = applied.trim().to_ascii_lowercase();
-        let cur_norm = current.proxy_server.trim().to_ascii_lowercase();
-        if !applied_norm.is_empty() && current.proxy_enable == 1 {
-            return cur_norm == applied_norm;
+    let plan = compute_proxy_restore_plan(rec, current);
+    plan.restore_enable || plan.restore_server || plan.restore_override
+}
+
+/// Applies ONLY the proxy fields marked `restore_*` in `plan`.
+/// Returns `Ok(true)` if any field was written, or `Ok(false)` if no restoration was needed.
+pub fn apply_proxy_restore_plan(plan: &ProxyRestorePlan) -> Result<bool, String> {
+    if !plan.restore_enable && !plan.restore_server && !plan.restore_override {
+        return Ok(false);
+    }
+    #[cfg(windows)]
+    {
+        let subkey = to_wide(INET_SETTINGS_KEY);
+        let mut hkey = std::ptr::null_mut();
+        let rc = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_WRITE, &mut hkey) };
+        if rc != 0 {
+            return Err(format!("RegOpenKeyExW Internet Settings failed (code {rc})"));
         }
-        // User already disabled proxy or cleared server
-        return false;
+        let mut res = Ok(());
+        if plan.restore_enable {
+            res = res.and_then(|_| reg_write_dword(hkey, "ProxyEnable", plan.target_snapshot.proxy_enable));
+        }
+        if plan.restore_server {
+            res = res.and_then(|_| reg_write_sz(hkey, "ProxyServer", &plan.target_snapshot.proxy_server));
+        }
+        if plan.restore_override && res.is_ok() {
+            if !plan.target_snapshot.proxy_override.is_empty() {
+                res = reg_write_sz(hkey, "ProxyOverride", &plan.target_snapshot.proxy_override);
+            } else {
+                let _ = unsafe { RegDeleteValueW(hkey, to_wide("ProxyOverride").as_ptr()) };
+            }
+        }
+        unsafe { RegCloseKey(hkey); }
+        res?;
+        notify_wininet_proxy_changed();
+        Ok(true)
     }
-    // Legacy v1 guard record: restore only if proxy is still pointing at loopback listen_port
-    if rec.listen_port > 0 && current.proxy_enable == 1 {
-        let expected = format!("127.0.0.1:{}", rec.listen_port);
-        return current.proxy_server.trim().eq_ignore_ascii_case(&expected);
+    #[cfg(not(windows))]
+    {
+        let _ = plan;
+        Ok(false)
     }
-    rec.mode.is_empty() || rec.mode == "system_proxy" || rec.snapshot.proxy_enable != 0
 }
 
 pub fn recover_network_state(data_dir: &std::path::Path) -> NetworkRecoveryReport {
     let mut report = NetworkRecoveryReport::default();
     let path = proxy_guard_path(data_dir);
     let mut keep_guard_file = false;
+    let mut process_unresolved = false;
     if path.is_file() {
         report.proxy_guard_found = true;
         match std::fs::read_to_string(&path) {
@@ -1404,8 +1776,11 @@ pub fn recover_network_state(data_dir: &std::path::Path) -> NetworkRecoveryRepor
                         report.pid_terminated = outcome == ProcessTerminationOutcome::Terminated;
                         report.pid_skipped_mismatch =
                             outcome == ProcessTerminationOutcome::SkippedIdentityMismatch;
-                        if outcome == ProcessTerminationOutcome::TerminateFailed {
+                        if is_process_outcome_unresolved(&outcome) {
+                            process_unresolved = true;
+                            report.recovery_unresolved = true;
                             report.degraded = true;
+                            keep_guard_file = true;
                         }
                         report.pid_termination_outcome = outcome;
                         if let Some(e) = err {
@@ -1417,21 +1792,38 @@ pub fn recover_network_state(data_dir: &std::path::Path) -> NetworkRecoveryRepor
                         || rec.applied_proxy_server.is_some()
                     {
                         let current = read_windows_system_proxy_snapshot();
-                        if should_restore_proxy_guard(&rec, &current) {
-                            match restore_windows_system_proxy(&rec.snapshot) {
-                                Ok(()) => {
-                                    report.proxy_restored = true;
+                        let plan = compute_proxy_restore_plan(&rec, &current);
+                        if plan.user_modified_enable {
+                            report.proxy_user_modified_fields.push("ProxyEnable".into());
+                        }
+                        if plan.user_modified_server {
+                            report.proxy_user_modified_fields.push("ProxyServer".into());
+                        }
+                        if plan.user_modified_override {
+                            report.proxy_user_modified_fields.push("ProxyOverride".into());
+                        }
+                        if !report.proxy_user_modified_fields.is_empty() {
+                            report.proxy_restore_skipped_user_modified = true;
+                        }
+                        match apply_proxy_restore_plan(&plan) {
+                            Ok(true) => {
+                                report.proxy_restored = true;
+                                if plan.restore_enable {
+                                    report.proxy_restored_fields.push("ProxyEnable".into());
                                 }
-                                Err(e) => {
-                                    report.degraded = true;
-                                    report.errors.push(format!("Proxy restore failed: {e}"));
-                                    keep_guard_file = true;
+                                if plan.restore_server {
+                                    report.proxy_restored_fields.push("ProxyServer".into());
+                                }
+                                if plan.restore_override {
+                                    report.proxy_restored_fields.push("ProxyOverride".into());
                                 }
                             }
-                        } else if current.proxy_enable == 1
-                            && current.proxy_server != rec.snapshot.proxy_server
-                        {
-                            report.proxy_restore_skipped_user_modified = true;
+                            Ok(false) => {}
+                            Err(e) => {
+                                report.degraded = true;
+                                report.errors.push(format!("Proxy restore failed: {e}"));
+                                keep_guard_file = true;
+                            }
                         }
                     }
                 }
@@ -1446,6 +1838,7 @@ pub fn recover_network_state(data_dir: &std::path::Path) -> NetworkRecoveryRepor
             },
             Err(e) => {
                 report.degraded = true;
+                report.recovery_unresolved = true;
                 report.errors.push(format!("Failed reading proxy_guard.json: {e}"));
                 keep_guard_file = true;
             }
@@ -1455,11 +1848,14 @@ pub fn recover_network_state(data_dir: &std::path::Path) -> NetworkRecoveryRepor
         }
     }
 
-    let rt_dir = data_dir.join("vpn_runtime");
-    for fname in ["config.yaml", "xray-config.json"] {
-        let p = rt_dir.join(fname);
-        if p.is_file() && std::fs::remove_file(&p).is_ok() {
-            report.stale_configs_removed += 1;
+    // Do NOT delete runtime configs while engine process status is uncertain/unresolved
+    if !process_unresolved {
+        let rt_dir = data_dir.join("vpn_runtime");
+        for fname in ["config.yaml", "xray-config.json"] {
+            let p = rt_dir.join(fname);
+            if p.is_file() && std::fs::remove_file(&p).is_ok() {
+                report.stale_configs_removed += 1;
+            }
         }
     }
     invalidate_physical_egress_cache();
@@ -1732,10 +2128,9 @@ pub fn enable_windows_system_proxy(listen_port: u16) -> Result<SystemProxySnapsh
             return Err(format!("RegOpenKeyExW Internet Settings failed (code {rc})"));
         }
         let server_str = format!("127.0.0.1:{listen_port}");
-        let bypass_str = "localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;192.168.*;<local>";
         let res = reg_write_dword(hkey, "ProxyEnable", 1)
             .and_then(|_| reg_write_sz(hkey, "ProxyServer", &server_str))
-            .and_then(|_| reg_write_sz(hkey, "ProxyOverride", bypass_str));
+            .and_then(|_| reg_write_sz(hkey, "ProxyOverride", ECHELON_PROXY_OVERRIDE));
         unsafe { RegCloseKey(hkey); }
         res?;
         notify_wininet_proxy_changed();

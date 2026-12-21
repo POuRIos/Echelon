@@ -16,9 +16,11 @@ use crate::mixed::{
 use crate::models::{CustomNode, LanternPayload, MasqueKey, MixedSettings};
 use crate::security::{hex_lower, redact_secrets, zeroize_bytes};
 use crate::win_native::{
-    clear_proxy_guard, enable_windows_system_proxy, find_wintun_dll, is_elevated_admin,
-    read_windows_system_proxy_snapshot, recover_network_state, restore_windows_system_proxy,
-    restrict_path_to_current_user, save_proxy_guard_detailed, ChildJobObject, SystemProxySnapshot,
+    apply_proxy_restore_plan, clear_proxy_guard, compute_proxy_restore_plan,
+    enable_windows_system_proxy, find_wintun_dll, is_elevated_admin, load_proxy_guard,
+    read_windows_system_proxy_snapshot, recover_network_state,
+    restrict_and_verify_path_to_current_user, restore_windows_system_proxy,
+    save_proxy_guard_detailed, ChildJobObject, SystemProxySnapshot,
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -129,6 +131,8 @@ pub struct VpnStatus {
     pub chain_enabled: bool,
     pub chain_summary: Option<String>,
     pub mixed_port: u16,
+    #[serde(default)]
+    pub socks_port: u16,
     pub controller_port: u16,
     #[serde(default)]
     pub dns_port: u16,
@@ -202,6 +206,7 @@ impl Default for VpnStatus {
             chain_enabled: false,
             chain_summary: None,
             mixed_port: 17890,
+            socks_port: 0,
             controller_port: 0,
             dns_port: 0,
             up_bps: 0,
@@ -418,6 +423,7 @@ impl VpnManager {
             rt.status.engine_alive = false;
             rt.status.engine_pid = None;
             rt.status.resolved_server = None;
+            rt.status.socks_port = 0;
             rt.status.dns_port = 0;
             rt.status.up_bps = 0;
             rt.status.down_bps = 0;
@@ -448,7 +454,17 @@ impl VpnManager {
             let _ = std::fs::remove_file(cfg);
         }
         if let Some(snap) = snapshot {
-            let _ = restore_windows_system_proxy(&snap);
+            if let Some(ref dd) = data_dir {
+                if let Some(rec) = load_proxy_guard(dd) {
+                    let current = read_windows_system_proxy_snapshot();
+                    let plan = compute_proxy_restore_plan(&rec, &current);
+                    let _ = apply_proxy_restore_plan(&plan);
+                } else {
+                    let _ = crate::win_native::restore_windows_system_proxy(&snap);
+                }
+            } else {
+                let _ = crate::win_native::restore_windows_system_proxy(&snap);
+            }
         }
         if let Some(dd) = data_dir {
             clear_proxy_guard(&dd);
@@ -530,9 +546,14 @@ impl VpnManager {
             )?;
 
             let cfg_path = runtime_dir.join("xray-config.json");
+            restrict_and_verify_path_to_current_user(&runtime_dir)
+                .map_err(|e| (format!("Failed enforcing ACL on vpn_runtime dir: {e}"), Some("ACL_ENFORCEMENT_FAILED".into())))?;
             std::fs::write(&cfg_path, &built_x.json)
                 .map_err(|e| (format!("Failed to write Xray runtime config: {e}"), None))?;
-            let _ = restrict_path_to_current_user(&cfg_path);
+            if let Err(e) = restrict_and_verify_path_to_current_user(&cfg_path) {
+                let _ = std::fs::remove_file(&cfg_path);
+                return Err((format!("Failed enforcing ACL on Xray runtime config: {e}"), Some("ACL_ENFORCEMENT_FAILED".into())));
+            }
 
             let log_path = runtime_dir.join("xray.log");
             let log_file = std::fs::File::create(&log_path).ok();
@@ -717,6 +738,7 @@ impl VpnManager {
                 rt.status.routing_mode = routing_mode.clone();
                 rt.status.server_name = Some(built_x.selected_name.clone());
                 rt.status.server_protocol = Some(built_x.selected_protocol.clone());
+                rt.status.socks_port = socks_port;
                 rt.status.chain_enabled = req.chain_enabled && built_x.chain_summary.is_some();
                 rt.status.chain_summary = built_x.chain_summary.clone();
                 rt.status.chain_hops = built_x.chain_hops.clone();
@@ -836,9 +858,14 @@ impl VpnManager {
         )?;
 
         let cfg_path = runtime_dir.join("config.yaml");
+        restrict_and_verify_path_to_current_user(&runtime_dir)
+            .map_err(|e| (format!("Failed enforcing ACL on vpn_runtime dir: {e}"), Some("ACL_ENFORCEMENT_FAILED".into())))?;
         std::fs::write(&cfg_path, &built.yaml)
             .map_err(|e| (format!("Failed to write VPN runtime config: {e}"), None))?;
-        let _ = restrict_path_to_current_user(&cfg_path);
+        if let Err(e) = restrict_and_verify_path_to_current_user(&cfg_path) {
+            let _ = std::fs::remove_file(&cfg_path);
+            return Err((format!("Failed enforcing ACL on Mihomo runtime config: {e}"), Some("ACL_ENFORCEMENT_FAILED".into())));
+        }
 
         let log_path = runtime_dir.join("mihomo.log");
         let log_file = std::fs::File::create(&log_path).ok();
@@ -954,6 +981,7 @@ impl VpnManager {
             rt.status.chain_enabled = built.chain_active;
             rt.status.chain_summary = built.chain_summary.clone();
             rt.status.mixed_port = mixed_port;
+            rt.status.socks_port = mixed_port;
             rt.status.controller_port = ctrl_port;
             rt.status.dns_port = dns_port;
             rt.status.available_servers = built.servers.clone();
@@ -1742,7 +1770,17 @@ async fn poll_vpn_telemetry(
         // Perform blocking proxy restoration & file cleanup outside the Mutex lock
         if let Some((snap, dd)) = exited_cleanup {
             if let Some(s) = snap {
-                let _ = restore_windows_system_proxy(&s);
+                if let Some(ref d) = dd {
+                    if let Some(rec) = load_proxy_guard(d) {
+                        let current = read_windows_system_proxy_snapshot();
+                        let plan = compute_proxy_restore_plan(&rec, &current);
+                        let _ = apply_proxy_restore_plan(&plan);
+                    } else {
+                        let _ = crate::win_native::restore_windows_system_proxy(&s);
+                    }
+                } else {
+                    let _ = crate::win_native::restore_windows_system_proxy(&s);
+                }
             }
             if let Some(d) = dd {
                 clear_proxy_guard(&d);

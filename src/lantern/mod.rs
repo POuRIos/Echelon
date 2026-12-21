@@ -182,7 +182,21 @@ pub fn validate_external_url_syntax(raw: &str) -> Result<reqwest::Url, String> {
     Ok(url)
 }
 
-pub async fn validate_and_resolve_external_url(raw: &str) -> Result<(reqwest::Url, Vec<SocketAddr>), String> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FetchSecurityPolicy {
+    DirectPinned,
+    ProxyPinned,
+}
+
+pub async fn resolve_and_validate_with_resolver<F, Fut>(
+    raw: &str,
+    timeout_dur: Duration,
+    resolver: F,
+) -> Result<(reqwest::Url, Vec<SocketAddr>), String>
+where
+    F: FnOnce(String, u16) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<SocketAddr>, String>>,
+{
     let url = validate_external_url_syntax(raw)?;
     let host = url.host_str().ok_or("URL missing host")?.trim();
     let port = url.port_or_known_default().unwrap_or(443);
@@ -190,14 +204,9 @@ pub async fn validate_and_resolve_external_url(raw: &str) -> Result<(reqwest::Ur
     if let Ok(ip) = clean_host.parse::<IpAddr>() {
         return Ok((url, vec![SocketAddr::new(ip, port)]));
     }
-    let addrs: Vec<SocketAddr> = tokio::time::timeout(
-        Duration::from_secs(5),
-        tokio::net::lookup_host((clean_host, port)),
-    )
-    .await
-    .map_err(|_| format!("DNS resolution timed out for '{host}'"))?
-    .map_err(|e| format!("DNS resolution failed for '{host}': {e}"))?
-    .collect();
+    let addrs = tokio::time::timeout(timeout_dur, resolver(clean_host.to_string(), port))
+        .await
+        .map_err(|_| format!("DNS resolution timed out for '{host}'"))??;
     if addrs.is_empty() {
         return Err(format!("Host '{host}' resolved to no addresses"));
     }
@@ -209,18 +218,36 @@ pub async fn validate_and_resolve_external_url(raw: &str) -> Result<(reqwest::Ur
     Ok((url, addrs))
 }
 
+pub async fn validate_and_resolve_external_url(raw: &str) -> Result<(reqwest::Url, Vec<SocketAddr>), String> {
+    resolve_and_validate_with_resolver(raw, Duration::from_secs(5), |host, port| async move {
+        let iter = tokio::net::lookup_host((host.as_str(), port))
+            .await
+            .map_err(|e| format!("DNS resolution failed for '{host}': {e}"))?;
+        Ok(iter.collect())
+    })
+    .await
+}
+
 pub async fn validate_external_url(raw: &str) -> Result<reqwest::Url, String> {
     let (url, _) = validate_and_resolve_external_url(raw).await?;
     Ok(url)
 }
 
 /// Validates an optional local proxy URL used for fetching chained subscriptions.
-/// Only loopback `http://`, `socks5://`, or `socks5h://` endpoints are permitted.
+/// Only loopback `http://` or `socks5://` endpoints are permitted.
+/// `socks5h://` is explicitly rejected because it delegates DNS resolution remotely,
+/// bypassing client-side SSRF validation and IP pinning.
 pub fn validate_local_proxy_url(raw: &str) -> Result<reqwest::Url, String> {
     let url = reqwest::Url::parse(raw.trim()).map_err(|e| format!("Invalid proxy URL: {e}"))?;
     match url.scheme() {
-        "http" | "socks5" | "socks5h" => {}
-        s => return Err(format!("Unsupported proxy scheme '{s}'; only http/socks5/socks5h allowed")),
+        "http" | "socks5" => {}
+        "socks5h" => {
+            return Err(
+                "Proxy scheme 'socks5h' delegates DNS remotely and bypasses SSRF IP pinning; use 'socks5://' (client-pinned DNS) or 'http://' instead"
+                    .into(),
+            );
+        }
+        s => return Err(format!("Unsupported proxy scheme '{s}'; only http/socks5 allowed")),
     }
     let host = url
         .host_str()
@@ -232,6 +259,34 @@ pub fn validate_local_proxy_url(raw: &str) -> Result<reqwest::Url, String> {
         return Err(format!("Proxy URL host '{host}' must be loopback (127.0.0.1 / localhost / ::1)"));
     }
     Ok(url)
+}
+
+/// Rewrites an `http://` target URL to a validated numeric IP address while preserving
+/// the original `Host[:port]` header so an HTTP proxy never performs remote DNS resolution.
+pub fn rewrite_http_url_for_pinned_proxy(
+    url: &reqwest::Url,
+    pinned: SocketAddr,
+) -> Result<(reqwest::Url, String), String> {
+    if url.scheme() != "http" {
+        return Err("Only http:// targets may be rewritten for pinned HTTP proxy transport".into());
+    }
+    if is_forbidden_ip(pinned.ip()) {
+        return Err(format!("Refusing to pin HTTP proxy target to forbidden IP {}", pinned.ip()));
+    }
+    let orig_host = url.host_str().ok_or("URL missing host")?.trim();
+    let host_hdr = match url.port() {
+        Some(p) if p != 80 => format!("{orig_host}:{p}"),
+        _ => orig_host.to_string(),
+    };
+    let mut rewritten = url.clone();
+    let ip_str = match pinned.ip() {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => format!("[{v6}]"),
+    };
+    rewritten
+        .set_host(Some(&ip_str))
+        .map_err(|e| format!("Failed pinning HTTP proxy URL host: {e}"))?;
+    Ok((rewritten, host_hdr))
 }
 
 /// Rejects binary executables, media, archives, and bare HTML error pages from subscription fetches.
@@ -699,6 +754,25 @@ impl LanternClient {
         url: &str,
         proxy_url: Option<&str>,
     ) -> Result<Vec<CustomNode>, String> {
+        self.fetch_single_external_sub_with_resolver(url, proxy_url, |host, port| async move {
+            let iter = tokio::net::lookup_host((host.as_str(), port))
+                .await
+                .map_err(|e| format!("DNS resolution failed for '{host}': {e}"))?;
+            Ok(iter.collect())
+        })
+        .await
+    }
+
+    pub async fn fetch_single_external_sub_with_resolver<F, Fut>(
+        &self,
+        url: &str,
+        proxy_url: Option<&str>,
+        resolver: F,
+    ) -> Result<Vec<CustomNode>, String>
+    where
+        F: Fn(String, u16) -> Fut + Send + Sync,
+        Fut: std::future::Future<Output = Result<Vec<SocketAddr>, String>> + Send,
+    {
         static SUB_FETCH_SEMAPHORE: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
             std::sync::OnceLock::new();
         let sem = SUB_FETCH_SEMAPHORE
@@ -709,10 +783,15 @@ impl LanternClient {
             .await
             .map_err(|_| "Subscription fetch semaphore closed".to_string())?;
 
-        let proxy_clean = proxy_url.map(str::trim).filter(|s| !s.is_empty());
-        if let Some(p_url) = proxy_clean {
-            validate_local_proxy_url(p_url)?;
-        }
+        let proxy_parsed = match proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(p_url) => Some((p_url.to_string(), validate_local_proxy_url(p_url)?)),
+            None => None,
+        };
+        let policy = if proxy_parsed.is_some() {
+            FetchSecurityPolicy::ProxyPinned
+        } else {
+            FetchSecurityPolicy::DirectPinned
+        };
         let mut current = url.to_string();
         let mut bytes: Vec<u8> = Vec::new();
         let mut content_type: Option<String> = None;
@@ -720,58 +799,73 @@ impl LanternClient {
 
         let fetch_res = tokio::time::timeout(Duration::from_secs(30), async {
             for hop in 0..=5 {
-                let (validated, addrs) = if proxy_clean.is_some() {
-                    let v = validate_external_url_syntax(&current)?;
-                    // Pre-flight local DNS check (fail-closed if it resolves to a forbidden IP)
-                    let host_for_dns = v
-                        .host_str()
-                        .unwrap_or("")
-                        .trim_start_matches('[')
-                        .trim_end_matches(']')
-                        .to_string();
-                    let port_for_dns = v.port_or_known_default().unwrap_or(443);
-                    if !host_for_dns.is_empty() && host_for_dns.parse::<IpAddr>().is_err() {
-                        if let Ok(Ok(resolved)) = tokio::time::timeout(
-                            Duration::from_secs(3),
-                            tokio::net::lookup_host((host_for_dns.as_str(), port_for_dns)),
-                        )
-                        .await
-                        {
-                            for addr in resolved {
-                                if is_forbidden_ip(addr.ip()) {
-                                    return Err(format!(
-                                        "Blocked proxied fetch to host '{host_for_dns}' resolving to private IP {}",
-                                        addr.ip()
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                    (v, Vec::new())
-                } else {
-                    validate_and_resolve_external_url(&current).await?
-                };
+                // Fail-closed DNS resolution & SSRF validation on EVERY hop (direct AND proxy)
+                let (validated, addrs) =
+                    resolve_and_validate_with_resolver(&current, Duration::from_secs(5), |h, p| {
+                        resolver(h, p)
+                    })
+                    .await?;
                 let host = validated
                     .host_str()
                     .ok_or("URL missing host")?
                     .trim_start_matches('[')
                     .trim_end_matches(']')
                     .to_string();
+                let is_ip_literal = host.parse::<IpAddr>().is_ok();
                 let mut builder = reqwest::Client::builder()
                     .connect_timeout(Duration::from_secs(6))
                     .timeout(Duration::from_secs(12))
                     .redirect(reqwest::redirect::Policy::none())
                     .user_agent(concat!("Echelon/", env!("CARGO_PKG_VERSION")));
-                if let Some(p_url) = proxy_clean {
-                    let proxy = reqwest::Proxy::all(p_url)
-                        .map_err(|e| format!("Invalid proxy URL {p_url}: {e}"))?;
-                    builder = builder.proxy(proxy);
-                } else if host.parse::<IpAddr>().is_err() && !addrs.is_empty() {
-                    builder = builder.resolve_to_addrs(&host, &addrs);
-                }
+
+                let (mut request_url, host_override): (reqwest::Url, Option<String>) =
+                    match (policy, &proxy_parsed) {
+                        (FetchSecurityPolicy::DirectPinned, _) => {
+                            if !is_ip_literal && !addrs.is_empty() {
+                                builder = builder.resolve_to_addrs(&host, &addrs);
+                            }
+                            (validated.clone(), None)
+                        }
+                        (FetchSecurityPolicy::ProxyPinned, Some((p_str, p_url))) => {
+                            let proxy = reqwest::Proxy::all(p_str)
+                                .map_err(|e| format!("Invalid proxy URL {p_str}: {e}"))?;
+                            builder = builder.proxy(proxy);
+                            if p_url.scheme() == "socks5" {
+                                // reqwest socks5:// sends resolved numeric IP (ATYP=IPv4/IPv6)
+                                if !is_ip_literal {
+                                    builder = builder.resolve_to_addrs(&host, &addrs);
+                                }
+                                (validated.clone(), None)
+                            } else if validated.scheme() == "http" {
+                                if !is_ip_literal {
+                                    let pinned = *addrs
+                                        .first()
+                                        .ok_or("No validated IP available for pinned HTTP proxy")?;
+                                    let (rewritten, orig_host_hdr) =
+                                        rewrite_http_url_for_pinned_proxy(&validated, pinned)?;
+                                    (rewritten, Some(orig_host_hdr))
+                                } else {
+                                    (validated.clone(), None)
+                                }
+                            } else if !is_ip_literal {
+                                // HTTP proxy CONNECT sends the raw hostname remotely and cannot pin DNS
+                                return Err(
+                                    "HTTP proxy CONNECT resolves hostnames remotely and cannot enforce client-side DNS pinning for HTTPS targets; use socks5:// (client-pinned DNS) instead"
+                                        .into(),
+                                );
+                            } else {
+                                (validated.clone(), None)
+                            }
+                        }
+                        _ => (validated.clone(), None),
+                    };
+
                 let client = builder.build().map_err(|e| format!("HTTP client error: {e}"))?;
-                let mut resp = client
-                    .get(validated.clone())
+                let mut req_builder = client.get(request_url.clone());
+                if let Some(h_val) = host_override {
+                    req_builder = req_builder.header(reqwest::header::HOST, h_val);
+                }
+                let mut resp = req_builder
                     .send()
                     .await
                     .map_err(|e| format!("Failed to fetch subscription URL: {e}"))?;
@@ -790,6 +884,7 @@ impl LanternClient {
                         .join(loc)
                         .map_err(|e| format!("Invalid redirect URL: {e}"))?
                         .to_string();
+                    let _ = &mut request_url;
                     continue;
                 }
                 if !status.is_success() {

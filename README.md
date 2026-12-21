@@ -9,8 +9,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/POuRIos/Echelon/releases/tag/v3.2.0"><img src="https://img.shields.io/badge/Release-v3.2.0-0ea5e9.svg?style=flat-square" alt="Echelon v3.2.0" /></a>
-  <a href="https://github.com/POuRIos/Echelon/releases/tag/v3.1.0"><img src="https://img.shields.io/badge/Previous-v3.1.0-38bdf8.svg?style=flat-square" alt="Echelon v3.1.0" /></a>
+  <a href="https://github.com/POuRIos/Echelon/releases/tag/v3.2.1"><img src="https://img.shields.io/badge/Release-v3.2.1-0ea5e9.svg?style=flat-square" alt="Echelon v3.2.1" /></a>
+  <a href="https://github.com/POuRIos/Echelon/releases/tag/v3.2.0"><img src="https://img.shields.io/badge/Previous-v3.2.0-38bdf8.svg?style=flat-square" alt="Echelon v3.2.0" /></a>
   <a href="https://github.com/POuRIos/Echelon/releases/tag/v3.0.0"><img src="https://img.shields.io/badge/Archive-v3.0.0-6366f1.svg?style=flat-square" alt="Echelon v3.0.0" /></a>
   <img src="https://img.shields.io/badge/Rust-Edition%202021-f97316.svg?style=flat-square" alt="Rust Edition 2021" />
   <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20x64-0284c7.svg?style=flat-square" alt="Windows x64" />
@@ -98,17 +98,18 @@ For module-level responsibilities across all 23 Rust source files, concurrency p
 | Progressive Disclosure, WCAG 2.2 AA Contrast, `:focus-visible`, Automated UX/A11y Tests | `v2.1.0-pre` | Active & superseded in depth by `v3.0.0` |
 | Win32 Registry FFI, 15s NIC Cache, Hedged DoH, Concurrent Mirror Racing, Gzip/`ETag` Assets | `v2.0.0` | Active & tested |
 | `IP_UNICAST_IF` Direct-Socket Probe Bypass & Restricted Network Mode | `v1.5.0` | Active & tested |
-| Per-Session Rotatable CSRF (`X-Echelon-Token`), Strict Exact-Port Host/CORS, `Cache-Control: no-store` on `/api/*`, SSRF/DNS-Rebinding/Proxy Pre-Flight Hardening, Mandatory Win32 Job Object & Single-Handle PID Verification, Fail-Closed `proxy_guard.json` v2, Keyed HMAC Audit Log + DACLs, Strict RFC 8446 TLS `ServerHello` Parser, Portable CI/CD (`24/24` tests), `SHA256SUMS.txt` + `PROVENANCE.json` | **`v3.2.0`** | **Active & tested** |
+| Audited RustCrypto (`sha2`/`hmac`/`subtle`), Mandatory Verified Win32 DACLs, Independent Proxy Field Recovery (`ProxyGuardRecord` v3), Unambiguous Process Recovery States, Zero Audit HMAC Downgrade, Fail-Closed DNS & Client-Pinned `socks5://` Proxy Fetch, Verified CI/Release Pipeline (`25/25` tests) | **`v3.2.1`** | **Active & tested** |
+| Per-Session Rotatable CSRF (`X-Echelon-Token`), Strict Exact-Port Host/CORS, `Cache-Control: no-store` on `/api/*`, Strict RFC 8446 TLS `ServerHello` Parser, `SHA256SUMS.txt` + `PROVENANCE.json` | `v3.2.0` | Active & tested |
 
 ---
 
-## Verify Release Integrity (`v3.2.0`)
+## Verify Release Integrity (`v3.2.1`)
 
-Every release ships with `SHA256SUMS.txt` and `PROVENANCE.json`:
+Every release ships with `SHA256SUMS.txt`, `PROVENANCE.json`, and GitHub build provenance attestation:
 
 ```powershell
 # Verify archive hash against SHA256SUMS.txt
-Get-FileHash .\Echelon-v3.2.0-win64.zip -Algorithm SHA256
+Get-FileHash .\Echelon-v3.2.1-win64.zip -Algorithm SHA256
 Get-Content .\SHA256SUMS.txt
 Get-Content .\PROVENANCE.json
 ```

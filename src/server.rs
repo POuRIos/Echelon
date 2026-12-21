@@ -2775,8 +2775,13 @@ async fn post_custom_import_sub(
         }
     }
     let st_vpn = state.vpn.status();
-    let proxy_url = if req.use_active_vpn.unwrap_or(true) && st_vpn.state == "connected" && st_vpn.mixed_port > 0 {
-        Some(format!("http://127.0.0.1:{}", st_vpn.mixed_port))
+    let active_socks = if st_vpn.socks_port > 0 {
+        st_vpn.socks_port
+    } else {
+        st_vpn.mixed_port
+    };
+    let proxy_url = if req.use_active_vpn.unwrap_or(true) && st_vpn.state == "connected" && active_socks > 0 {
+        Some(format!("socks5://127.0.0.1:{active_socks}"))
     } else {
         None
     };
@@ -4944,7 +4949,12 @@ async fn post_regions_discover(
                     )
                     .await
                 {
-                    let proxy_url = format!("http://127.0.0.1:{}", tmp_st.mixed_port);
+                    let tmp_socks = if tmp_st.socks_port > 0 {
+                        tmp_st.socks_port
+                    } else {
+                        tmp_st.mixed_port
+                    };
+                    let proxy_url = format!("socks5://127.0.0.1:{tmp_socks}");
                     let via_tmp = discover_regional_servers_with_feed_proxy(
                         &req.country_code,
                         max_res,
@@ -5355,11 +5365,16 @@ async fn post_subscription_update(
     }
 
     let st_vpn = state.vpn.status();
+    let active_socks = if st_vpn.socks_port > 0 {
+        st_vpn.socks_port
+    } else {
+        st_vpn.mixed_port
+    };
     let mut result: Result<(Vec<CustomNode>, String), String> = if sub.fetch_via_proxy
         && st_vpn.state == "connected"
-        && st_vpn.mixed_port > 0
+        && active_socks > 0
     {
-        let proxy_url = format!("http://127.0.0.1:{}", st_vpn.mixed_port);
+        let proxy_url = format!("socks5://127.0.0.1:{active_socks}");
         state
             .lantern_client
             .fetch_external_subscription_with_proxy(&urls, Some(&proxy_url))
@@ -5401,7 +5416,12 @@ async fn post_subscription_update(
                     )
                     .await
                 {
-                    let proxy_url = format!("http://127.0.0.1:{}", tmp_st.mixed_port);
+                    let tmp_socks = if tmp_st.socks_port > 0 {
+                        tmp_st.socks_port
+                    } else {
+                        tmp_st.mixed_port
+                    };
+                    let proxy_url = format!("socks5://127.0.0.1:{tmp_socks}");
                     let via_tmp = state
                         .lantern_client
                         .fetch_external_subscription_with_proxy(&urls, Some(&proxy_url))

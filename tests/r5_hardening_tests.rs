@@ -324,7 +324,8 @@ async fn test_r5_ssrf_url_validator() {
     assert!(validate_external_url("http://10.0.0.1/internal").await.is_err());
     assert!(validate_external_url("http://localhost:3000/").await.is_err());
     assert!(validate_external_url("file:///etc/passwd").await.is_err());
-    assert!(validate_external_url("https://example.com/sub.txt").await.is_ok());
+    assert!(validate_external_url("https://93.184.216.34/sub.txt").await.is_ok());
+    assert!(masque_lantern_studio::lantern::validate_external_url_syntax("https://example.com/sub.txt").is_ok());
 }
 
 #[test]

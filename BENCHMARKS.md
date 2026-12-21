@@ -1,4 +1,4 @@
-# Echelon `v3.2.0` Performance Benchmarks
+# Echelon `v3.2.1` Performance Benchmarks
 
 All measurements below are reproducible across standard Windows x64 devices (Windows 10 / 11) using the `--release` profile (`opt-level = 3`, `lto = "thin"`, `codegen-units = 1`). Absolute timings vary by system hardware and network environment; algorithmic and local integration figures are explicitly separated from real-world network observations.
 

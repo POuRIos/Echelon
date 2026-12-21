@@ -6,7 +6,7 @@ use crate::security::{ct_eq_hmac, hex_lower, hmac_sha256_hex, redact_secrets, sh
 use crate::sync_util::lock_unpoison;
 use crate::win_native::{
     acquire_cross_process_lock, atomic_replace_file, dpapi_decrypt_string, dpapi_encrypt_string,
-    is_dpapi_available, is_dpapi_ciphertext, restrict_path_to_current_user,
+    is_dpapi_available, is_dpapi_ciphertext, restrict_and_verify_path_to_current_user,
 };
 use chrono::Utc;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -27,6 +27,25 @@ pub struct AppStorage {
 struct AuditKeyRing {
     active_key_id: String,
     keys: std::collections::HashMap<String, String>,
+}
+
+enum KeyRingLoadState {
+    Absent,
+    Valid(AuditKeyRing),
+    CorruptedOrUnreadable(String),
+}
+
+fn is_sensitive_storage_file(file: &str) -> bool {
+    matches!(
+        file,
+        "audit_hmac.key"
+            | "key_vault.json"
+            | "identities.json"
+            | "settings.json"
+            | "subscriptions.json"
+            | "lantern_account.json"
+            | "audit_log.json"
+    )
 }
 
 fn compute_audit_hash(
@@ -185,7 +204,11 @@ impl AppStorage {
     }
 
     fn write_json_atomic_unlocked<T: Serialize>(&self, file: &str, data: &T) -> Result<(), String> {
-        let _ = fs::create_dir_all(&self.dir);
+        let sensitive = is_sensitive_storage_file(file);
+        fs::create_dir_all(&self.dir).map_err(|e| format!("Failed creating data dir: {e}"))?;
+        if sensitive {
+            restrict_and_verify_path_to_current_user(&self.dir)?;
+        }
         let target = self.dir.join(file);
         let bak = self.dir.join(format!("{file}.bak"));
         let tmp = self.dir.join(format!("{file}.{}.tmp", Uuid::new_v4()));
@@ -195,6 +218,12 @@ impl AppStorage {
             let mut f = fs::File::create(&tmp).map_err(|e| e.to_string())?;
             f.write_all(json.as_bytes()).map_err(|e| e.to_string())?;
             f.sync_all().map_err(|e| e.to_string())?;
+        }
+        if sensitive {
+            if let Err(e) = restrict_and_verify_path_to_current_user(&tmp) {
+                let _ = fs::remove_file(&tmp);
+                return Err(format!("Failed enforcing ACL on temp file for '{file}': {e}"));
+            }
         }
 
         if target.exists() {
@@ -206,7 +235,15 @@ impl AppStorage {
                     if let Ok(mut bf) = fs::File::create(&bak_tmp) {
                         if bf.write_all(existing.as_bytes()).is_ok() && bf.sync_all().is_ok() {
                             drop(bf);
-                            if atomic_replace_file(&bak_tmp, &bak).is_err() {
+                            if sensitive {
+                                if restrict_and_verify_path_to_current_user(&bak_tmp).is_err() {
+                                    let _ = fs::remove_file(&bak_tmp);
+                                } else if atomic_replace_file(&bak_tmp, &bak).is_err() {
+                                    let _ = fs::remove_file(&bak_tmp);
+                                } else {
+                                    let _ = restrict_and_verify_path_to_current_user(&bak);
+                                }
+                            } else if atomic_replace_file(&bak_tmp, &bak).is_err() {
                                 let _ = fs::remove_file(&bak_tmp);
                             }
                         } else {
@@ -221,16 +258,8 @@ impl AppStorage {
             let _ = fs::remove_file(&tmp);
             return Err(e);
         }
-        if matches!(
-            file,
-            "audit_hmac.key"
-                | "key_vault.json"
-                | "identities.json"
-                | "settings.json"
-                | "subscriptions.json"
-                | "lantern_account.json"
-        ) {
-            let _ = restrict_path_to_current_user(&target);
+        if sensitive {
+            restrict_and_verify_path_to_current_user(&target)?;
         }
         Ok(())
     }
@@ -533,14 +562,28 @@ impl AppStorage {
         let _ = fs::remove_file(self.dir.join("runtime.port"));
     }
 
-    pub fn save_runtime_token(&self, token: &str) {
+    pub fn save_runtime_token(&self, token: &str) -> Result<(), String> {
         let _guard = lock_unpoison(&self.io_lock);
         let _xproc = acquire_cross_process_lock(&self.process_lock_name);
-        let _ = fs::create_dir_all(&self.dir);
-        let _ = restrict_path_to_current_user(&self.dir);
-        let p = self.dir.join("runtime.token");
-        let _ = fs::write(&p, token.trim());
-        let _ = restrict_path_to_current_user(&p);
+        fs::create_dir_all(&self.dir).map_err(|e| format!("Failed creating data dir: {e}"))?;
+        restrict_and_verify_path_to_current_user(&self.dir)?;
+        let target = self.dir.join("runtime.token");
+        let tmp = self.dir.join(format!("runtime.token.{}.tmp", Uuid::new_v4()));
+        {
+            let mut f = fs::File::create(&tmp).map_err(|e| e.to_string())?;
+            f.write_all(token.trim().as_bytes()).map_err(|e| e.to_string())?;
+            f.sync_all().map_err(|e| e.to_string())?;
+        }
+        if let Err(e) = restrict_and_verify_path_to_current_user(&tmp) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("Failed enforcing ACL on runtime.token temp file: {e}"));
+        }
+        if let Err(e) = atomic_replace_file(&tmp, &target) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        restrict_and_verify_path_to_current_user(&target)?;
+        Ok(())
     }
 
     pub fn load_runtime_token(&self) -> Option<String> {
@@ -556,41 +599,90 @@ impl AppStorage {
         let _ = fs::remove_file(self.dir.join("runtime.token"));
     }
 
-    fn load_audit_keyring_unlocked(&self) -> Option<AuditKeyRing> {
+    fn inspect_audit_keyring_unlocked(&self) -> KeyRingLoadState {
         let key_path = self.dir.join("audit_hmac.key");
-        let raw = fs::read_to_string(&key_path).ok()?;
+        let raw = match fs::read_to_string(&key_path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Distinguish truly absent from an existing directory/symlink edge case
+                if key_path.exists() {
+                    return KeyRingLoadState::CorruptedOrUnreadable(
+                        "audit_hmac.key exists but is not a readable regular file".into(),
+                    );
+                }
+                return KeyRingLoadState::Absent;
+            }
+            Err(e) => {
+                return KeyRingLoadState::CorruptedOrUnreadable(format!(
+                    "Failed reading audit_hmac.key: {e}"
+                ));
+            }
+        };
         let decoded = if is_dpapi_ciphertext(raw.trim()) {
-            dpapi_decrypt_string(raw.trim()).ok()?
+            match dpapi_decrypt_string(raw.trim()) {
+                Ok(p) => p,
+                Err(e) => {
+                    return KeyRingLoadState::CorruptedOrUnreadable(format!(
+                        "DPAPI decrypt failed for audit_hmac.key: {e}"
+                    ));
+                }
+            }
         } else {
             raw
         };
-        let ring = serde_json::from_str::<AuditKeyRing>(&decoded).ok()?;
-        if !ring.active_key_id.is_empty() && ring.keys.contains_key(&ring.active_key_id) {
-            Some(ring)
-        } else {
-            None
+        let ring = match serde_json::from_str::<AuditKeyRing>(&decoded) {
+            Ok(r) => r,
+            Err(e) => {
+                return KeyRingLoadState::CorruptedOrUnreadable(format!(
+                    "Invalid JSON in audit_hmac.key: {e}"
+                ));
+            }
+        };
+        if ring.active_key_id.is_empty() || !ring.keys.contains_key(&ring.active_key_id) {
+            return KeyRingLoadState::CorruptedOrUnreadable(
+                "audit_hmac.key missing active_key_id entry".into(),
+            );
         }
+        KeyRingLoadState::Valid(ring)
     }
 
-    fn load_or_create_audit_keyring_unlocked(&self) -> Result<AuditKeyRing, String> {
-        if let Some(ring) = self.load_audit_keyring_unlocked() {
-            return Ok(ring);
+    fn load_or_create_audit_keyring_unlocked(
+        &self,
+        existing_logs: &[AuditEvent],
+    ) -> Result<AuditKeyRing, String> {
+        match self.inspect_audit_keyring_unlocked() {
+            KeyRingLoadState::Valid(ring) => Ok(ring),
+            KeyRingLoadState::CorruptedOrUnreadable(reason) => Err(format!(
+                "Refusing to replace invalid audit_hmac.key: {reason}"
+            )),
+            KeyRingLoadState::Absent => {
+                let has_hmac_history = existing_logs
+                    .iter()
+                    .any(|e| !e.hmac.is_empty() || !e.key_id.is_empty());
+                if has_hmac_history {
+                    return Err(
+                        "Refusing to auto-create audit_hmac.key while HMAC-authenticated audit history exists"
+                            .into(),
+                    );
+                }
+                let mut raw_key = [0u8; 32];
+                rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut raw_key);
+                let key_id = format!("k-{}", &Uuid::new_v4().simple().to_string()[..8]);
+                let mut keys = std::collections::HashMap::new();
+                keys.insert(key_id.clone(), hex_lower(&raw_key));
+                let ring = AuditKeyRing {
+                    active_key_id: key_id,
+                    keys,
+                };
+                self.save_audit_keyring_unlocked(&ring)?;
+                Ok(ring)
+            }
         }
-        let mut raw_key = [0u8; 32];
-        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut raw_key);
-        let key_id = format!("k-{}", &Uuid::new_v4().simple().to_string()[..8]);
-        let mut keys = std::collections::HashMap::new();
-        keys.insert(key_id.clone(), hex_lower(&raw_key));
-        let ring = AuditKeyRing {
-            active_key_id: key_id,
-            keys,
-        };
-        self.save_audit_keyring_unlocked(&ring)?;
-        Ok(ring)
     }
 
     fn save_audit_keyring_unlocked(&self, ring: &AuditKeyRing) -> Result<(), String> {
-        let _ = fs::create_dir_all(&self.dir);
+        fs::create_dir_all(&self.dir).map_err(|e| format!("Failed creating data dir: {e}"))?;
+        restrict_and_verify_path_to_current_user(&self.dir)?;
         let plain = serde_json::to_string_pretty(ring).map_err(|e| e.to_string())?;
         let to_store = if is_dpapi_available() {
             dpapi_encrypt_string(&plain)?
@@ -604,16 +696,23 @@ impl AppStorage {
             f.write_all(to_store.as_bytes()).map_err(|e| e.to_string())?;
             f.sync_all().map_err(|e| e.to_string())?;
         }
-        let _ = restrict_path_to_current_user(&tmp);
-        atomic_replace_file(&tmp, &target)?;
-        let _ = restrict_path_to_current_user(&target);
+        if let Err(e) = restrict_and_verify_path_to_current_user(&tmp) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("Failed enforcing ACL on audit_hmac.key temp file: {e}"));
+        }
+        if let Err(e) = atomic_replace_file(&tmp, &target) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        restrict_and_verify_path_to_current_user(&target)?;
         Ok(())
     }
 
     pub fn rotate_audit_key(&self) -> Result<String, String> {
         let _guard = lock_unpoison(&self.io_lock);
         let _xproc = acquire_cross_process_lock(&self.process_lock_name);
-        let mut ring = self.load_or_create_audit_keyring_unlocked()?;
+        let existing_logs: Vec<AuditEvent> = self.read_json_unlocked("audit_log.json");
+        let mut ring = self.load_or_create_audit_keyring_unlocked(&existing_logs)?;
         let mut raw_key = [0u8; 32];
         rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut raw_key);
         let new_id = format!("k-{}", &Uuid::new_v4().simple().to_string()[..8]);
@@ -623,17 +722,38 @@ impl AppStorage {
         Ok(new_id)
     }
 
-    pub fn append_audit(
+    /// Appends an HMAC-authenticated audit record. Fails closed without writing any
+    /// downgraded hash-only entry if the key ring is corrupted, unreadable, or missing
+    /// while authenticated history exists.
+    pub fn try_append_audit(
         &self,
         level: &str,
         event_type: &str,
         summary: impl Into<String>,
         duration_ms: Option<u64>,
         details: Option<String>,
-    ) {
+    ) -> Result<(), String> {
         let _guard = lock_unpoison(&self.io_lock);
         let _xproc = acquire_cross_process_lock(&self.process_lock_name);
         let mut logs: Vec<AuditEvent> = self.read_json_unlocked("audit_log.json");
+
+        // Load or create key ring BEFORE constructing/persisting any new record (never downgrade)
+        let ring = match self.load_or_create_audit_keyring_unlocked(&logs) {
+            Ok(r) => r,
+            Err(e) => {
+                let mut h = lock_unpoison(&self.health);
+                h.audit_write_failures += 1;
+                return Err(e);
+            }
+        };
+        let key_hex = ring
+            .keys
+            .get(&ring.active_key_id)
+            .ok_or_else(|| {
+                let mut h = lock_unpoison(&self.health);
+                h.audit_write_failures += 1;
+                "Active HMAC key missing from key ring".to_string()
+            })?;
 
         let id = Uuid::new_v4().to_string();
         let timestamp = Utc::now().to_rfc3339();
@@ -659,18 +779,7 @@ impl AppStorage {
             duration_ms,
             details_clean.as_deref(),
         );
-        let (key_id, hmac) = match self.load_or_create_audit_keyring_unlocked() {
-            Ok(ring) => {
-                let k = ring.keys.get(&ring.active_key_id).map(|s| s.as_str()).unwrap_or("");
-                let mac = compute_audit_hmac(k, &ring.active_key_id, &entry_hash, &prev_hash);
-                (ring.active_key_id, mac)
-            }
-            Err(_) => {
-                let mut h = lock_unpoison(&self.health);
-                h.audit_write_failures += 1;
-                (String::new(), String::new())
-            }
-        };
+        let hmac = compute_audit_hmac(key_hex, &ring.active_key_id, &entry_hash, &prev_hash);
 
         logs.insert(
             0,
@@ -684,15 +793,28 @@ impl AppStorage {
                 details: details_clean,
                 prev_hash,
                 entry_hash,
-                key_id,
+                key_id: ring.active_key_id,
                 hmac,
             },
         );
         logs.truncate(200);
-        if self.write_json_atomic_unlocked("audit_log.json", &logs).is_err() {
+        if let Err(e) = self.write_json_atomic_unlocked("audit_log.json", &logs) {
             let mut h = lock_unpoison(&self.health);
             h.audit_write_failures += 1;
+            return Err(e);
         }
+        Ok(())
+    }
+
+    pub fn append_audit(
+        &self,
+        level: &str,
+        event_type: &str,
+        summary: impl Into<String>,
+        duration_ms: Option<u64>,
+        details: Option<String>,
+    ) {
+        let _ = self.try_append_audit(level, event_type, summary, duration_ms, details);
     }
 
     pub fn verify_audit_chain(&self) -> AuditChainStatus {
@@ -739,10 +861,28 @@ impl AppStorage {
             Vec::new()
         };
 
-        let keyring = {
+        let keyring_state = {
             let _guard = lock_unpoison(&self.io_lock);
             let _xproc = acquire_cross_process_lock(&self.process_lock_name);
-            self.load_audit_keyring_unlocked()
+            self.inspect_audit_keyring_unlocked()
+        };
+        let keyring = match keyring_state {
+            KeyRingLoadState::Valid(r) => Some(r),
+            KeyRingLoadState::Absent => None,
+            KeyRingLoadState::CorruptedOrUnreadable(reason) => {
+                return AuditChainStatus {
+                    valid: false,
+                    total_entries: logs.len(),
+                    verified_entries: 0,
+                    hmac_verified_entries: 0,
+                    hash_only_entries: 0,
+                    legacy_entries: 0,
+                    active_key_id: String::new(),
+                    corrupted_log_quarantined,
+                    broken_at_id: None,
+                    reason: Some(format!("Audit HMAC key ring corrupted or unreadable: {reason}")),
+                };
+            }
         };
         let active_key_id = keyring
             .as_ref()
@@ -754,6 +894,7 @@ impl AppStorage {
         let mut hmac_verified = 0usize;
         let mut hash_only = 0usize;
         let mut legacy = 0usize;
+        let mut saw_hmac_entry = false;
         let mut expected_prev: Option<String> = None;
 
         for e in logs.iter().rev() {
@@ -837,6 +978,21 @@ impl AppStorage {
                 };
             }
 
+            if e.hmac.is_empty() != e.key_id.is_empty() {
+                return AuditChainStatus {
+                    valid: false,
+                    total_entries: total,
+                    verified_entries: verified,
+                    hmac_verified_entries: hmac_verified,
+                    hash_only_entries: hash_only,
+                    legacy_entries: legacy,
+                    active_key_id,
+                    corrupted_log_quarantined,
+                    broken_at_id: Some(e.id.clone()),
+                    reason: Some("Incomplete audit HMAC metadata (hmac/key_id mismatch)".into()),
+                };
+            }
+
             if !e.hmac.is_empty() && !e.key_id.is_empty() {
                 if let Some(ref ring) = keyring {
                     if let Some(k) = ring.keys.get(&e.key_id) {
@@ -855,6 +1011,7 @@ impl AppStorage {
                                 reason: Some("Audit HMAC mismatch (forged or tampered entry)".into()),
                             };
                         }
+                        saw_hmac_entry = true;
                         hmac_verified += 1;
                     } else {
                         return AuditChainStatus {
@@ -885,6 +1042,20 @@ impl AppStorage {
                     };
                 }
             } else {
+                if saw_hmac_entry {
+                    return AuditChainStatus {
+                        valid: false,
+                        total_entries: total,
+                        verified_entries: verified,
+                        hmac_verified_entries: hmac_verified,
+                        hash_only_entries: hash_only,
+                        legacy_entries: legacy,
+                        active_key_id,
+                        corrupted_log_quarantined,
+                        broken_at_id: Some(e.id.clone()),
+                        reason: Some("HMAC security downgrade detected: unsigned entry after HMAC-authenticated entries".into()),
+                    };
+                }
                 hash_only += 1;
             }
 

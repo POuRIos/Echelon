@@ -34,6 +34,7 @@ jobs:
           WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           if ([string]::IsNullOrEmpty($env:WINDOWS_CERT_PFX)) {
             Write-Host "No WINDOWS_CERT_PFX configured; skipping Authenticode signing."
             "signed=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
@@ -54,28 +55,69 @@ jobs:
             if (Test-Path $pfxPath) { Remove-Item -Force $pfxPath }
           }
 
-      - name: Bundle runtime DLLs, archive & provenance
+      - name: Discover runtime DLLs, validate PE x64, package & clean-dir smoke test
+        id: pkg
         shell: pwsh
         env:
           SIGNED: ${{ steps.sign.outputs.signed }}
         run: |
           $ErrorActionPreference = "Stop"
           $tag = "${{ github.ref_name }}"
+          $cargoToml = Get-Content "Cargo.toml" -Raw
+          if ($cargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw "Could not parse version from Cargo.toml"
+          }
+          $expectedVersion = $Matches[1]
+
+          function Assert-PeX64([string]$filePath) {
+            $bytes = [IO.File]::ReadAllBytes($filePath)
+            if ($bytes.Length -lt 64 -or $bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) {
+              throw "Not a valid PE binary (missing MZ): $filePath"
+            }
+            $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
+            if ($peOffset -lt 0 -or ($peOffset + 6) -gt $bytes.Length) {
+              throw "Invalid PE header offset in: $filePath"
+            }
+            if ($bytes[$peOffset] -ne 0x50 -or $bytes[$peOffset + 1] -ne 0x45 -or $bytes[$peOffset + 2] -ne 0 -or $bytes[$peOffset + 3] -ne 0) {
+              throw "Invalid PE signature in: $filePath"
+            }
+            $machine = [BitConverter]::ToUInt16($bytes, $peOffset + 4)
+            if ($machine -ne 0x8664) {
+              throw "Expected AMD64 (0x8664) PE machine type in $filePath, got 0x$($machine.ToString('X4'))"
+            }
+            Write-Host "PE x64 OK: $filePath ($($bytes.Length) bytes)"
+          }
+
           $stage = Join-Path $env:RUNNER_TEMP "echelon_stage"
           if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "target\release\Echelon.exe" $stage
 
-          $wv2 = Get-ChildItem "target\release\build\webview2-com-sys-*" -Recurse -Filter "WebView2Loader.dll" |
-            Where-Object { $_.FullName -like "*x64*" } | Select-Object -First 1
-          if ($wv2) {
-            Copy-Item $wv2.FullName $stage
-          } else {
-            throw "WebView2Loader.dll (x64) not found in target\release\build\webview2-com-sys-*"
+          # Robust non-wildcard WebView2Loader.dll discovery
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
+          $wv2 = $null
+          $searchSpecs = @(
+            @{ Root = "target\release\build"; Regex = '\\x64\\WebView2Loader\.dll$' },
+            @{ Root = "target"; Regex = '\\x64\\WebView2Loader\.dll$' },
+            @{ Root = (Join-Path $cargoHome "registry\src"); Regex = 'webview2-com-sys-.*\\x64\\WebView2Loader\.dll$' }
+          )
+          foreach ($spec in $searchSpecs) {
+            if (-not $wv2 -and (Test-Path $spec.Root)) {
+              $wv2 = Get-ChildItem -Path $spec.Root -Recurse -File -Filter "WebView2Loader.dll" -ErrorAction SilentlyContinue |
+                Where-Object { $_.FullName -match $spec.Regex } |
+                Select-Object -First 1
+              if ($wv2) { Write-Host "Discovered WebView2Loader.dll via '$($spec.Root)': $($wv2.FullName)" }
+            }
           }
+          if (-not $wv2) {
+            throw "WebView2Loader.dll (x64) could not be discovered in target/release/build, target, or Cargo registry src."
+          }
+          Copy-Item $wv2.FullName (Join-Path $stage "WebView2Loader.dll")
 
+          # Download SHA-256-pinned wintun-0.14.1.zip
           $wintunZip = Join-Path $env:RUNNER_TEMP "wintun-0.14.1.zip"
           $wintunExtract = Join-Path $env:RUNNER_TEMP "wintun_extract"
+          if (Test-Path $wintunExtract) { Remove-Item -Recurse -Force $wintunExtract }
           Invoke-WebRequest -Uri "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile $wintunZip -UseBasicParsing
           $expectedWintunSha = "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51"
           $actualWintunSha = (Get-FileHash $wintunZip -Algorithm SHA256).Hash.ToLower()
@@ -83,16 +125,22 @@ jobs:
             throw "wintun-0.14.1.zip SHA-256 mismatch: expected $expectedWintunSha, got $actualWintunSha"
           }
           Expand-Archive -Path $wintunZip -DestinationPath $wintunExtract -Force
-          Copy-Item (Join-Path $wintunExtract "wintun\bin\amd64\wintun.dll") $stage
+          Copy-Item (Join-Path $wintunExtract "wintun\bin\amd64\wintun.dll") (Join-Path $stage "wintun.dll")
 
-          foreach ($doc in @("README.md","SECURITY.md","BENCHMARKS.md","CHANGELOG.md","LICENSE")) {
+          # Validate PE x64 architecture on all shipped binaries/DLLs
+          Assert-PeX64 (Join-Path $stage "Echelon.exe")
+          Assert-PeX64 (Join-Path $stage "WebView2Loader.dll")
+          Assert-PeX64 (Join-Path $stage "wintun.dll")
+
+          foreach ($doc in @("README.md","SECURITY.md","BENCHMARKS.md","ARCHITECTURE.md","CHANGELOG.md","LICENSE")) {
             if (Test-Path $doc) { Copy-Item $doc $stage }
           }
           $zip = "Echelon-$tag-win64.zip"
           if (Test-Path $zip) { Remove-Item -Force $zip }
           Compress-Archive -Path "$stage\*" -DestinationPath $zip -CompressionLevel Optimal
+
           $zipHash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
-          $exeHash = (Get-FileHash "target\release\Echelon.exe" -Algorithm SHA256).Hash.ToLower()
+          $exeHash = (Get-FileHash (Join-Path $stage "Echelon.exe") -Algorithm SHA256).Hash.ToLower()
           $wv2Hash = (Get-FileHash (Join-Path $stage "WebView2Loader.dll") -Algorithm SHA256).Hash.ToLower()
           $wtHash = (Get-FileHash (Join-Path $stage "wintun.dll") -Algorithm SHA256).Hash.ToLower()
           $lockHash = (Get-FileHash "Cargo.lock" -Algorithm SHA256).Hash.ToLower()
@@ -102,6 +150,7 @@ jobs:
             "$wv2Hash  WebView2Loader.dll",
             "$wtHash  wintun.dll"
           ) | Set-Content -Path "SHA256SUMS.txt" -Encoding ascii
+
           $prov = [ordered]@{
             product = "Echelon"
             version = $tag
@@ -110,15 +159,65 @@ jobs:
             rustc_version = (rustc --version)
             cargo_version = (cargo --version)
             target = "x86_64-pc-windows-msvc"
+            webview2_linkage = "static (WebView2LoaderStatic.lib on MSVC; x64 WebView2Loader.dll also bundled for parity/runtime loaders)"
             authenticode_signed = ($env:SIGNED -eq "true")
             artifacts = @(
               @{ name = $zip; sha256 = $zipHash; size = (Get-Item $zip).Length },
-              @{ name = "Echelon.exe"; sha256 = $exeHash; size = (Get-Item "target\release\Echelon.exe").Length },
+              @{ name = "Echelon.exe"; sha256 = $exeHash; size = (Get-Item (Join-Path $stage "Echelon.exe")).Length },
               @{ name = "WebView2Loader.dll"; sha256 = $wv2Hash; size = (Get-Item (Join-Path $stage "WebView2Loader.dll")).Length },
               @{ name = "wintun.dll"; sha256 = $wtHash; size = (Get-Item (Join-Path $stage "wintun.dll")).Length }
             )
           }
           $prov | ConvertTo-Json -Depth 5 | Set-Content -Path "PROVENANCE.json" -Encoding utf8
+          "zip_sha256=$zipHash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+          # Clean-directory archive extraction, hash validation & runtime launch test
+          $cleanDir = Join-Path $env:RUNNER_TEMP "echelon_clean_verify"
+          if (Test-Path $cleanDir) { Remove-Item -Recurse -Force $cleanDir }
+          New-Item -ItemType Directory -Force -Path $cleanDir | Out-Null
+          Expand-Archive -Path $zip -DestinationPath $cleanDir -Force
+          foreach ($req in @("Echelon.exe","WebView2Loader.dll","wintun.dll","README.md","SECURITY.md","LICENSE")) {
+            $p = Join-Path $cleanDir $req
+            if (-not (Test-Path $p)) { throw "Required packaged file missing in archive: $req" }
+          }
+          if ((Get-FileHash (Join-Path $cleanDir "Echelon.exe") -Algorithm SHA256).Hash.ToLower() -ne $exeHash) { throw "Extracted Echelon.exe hash mismatch" }
+          if ((Get-FileHash (Join-Path $cleanDir "WebView2Loader.dll") -Algorithm SHA256).Hash.ToLower() -ne $wv2Hash) { throw "Extracted WebView2Loader.dll hash mismatch" }
+          if ((Get-FileHash (Join-Path $cleanDir "wintun.dll") -Algorithm SHA256).Hash.ToLower() -ne $wtHash) { throw "Extracted wintun.dll hash mismatch" }
+
+          $outLog = Join-Path $env:RUNNER_TEMP "echelon_pkg_stdout.log"
+          $errLog = Join-Path $env:RUNNER_TEMP "echelon_pkg_stderr.log"
+          $proc = Start-Process -FilePath (Join-Path $cleanDir "Echelon.exe") `
+            -ArgumentList "--headless","--port","18993" `
+            -WorkingDirectory $cleanDir `
+            -RedirectStandardOutput $outLog `
+            -RedirectStandardError $errLog `
+            -PassThru
+          try {
+            $ok = $false
+            for ($i = 0; $i -lt 40; $i++) {
+              Start-Sleep -Milliseconds 300
+              if ($proc.HasExited) { throw "Packaged Echelon.exe exited early with code $($proc.ExitCode)" }
+              try {
+                $r = Invoke-WebRequest -Uri "http://127.0.0.1:18993/health" -TimeoutSec 2 -UseBasicParsing
+                $j = $r.Content | ConvertFrom-Json
+                if ($r.StatusCode -eq 200 -and $j.ok -eq $true -and $j.app -eq "Echelon" -and $j.version -eq $expectedVersion) {
+                  $pos = (Invoke-WebRequest -Uri "http://127.0.0.1:18993/api/security/posture" -TimeoutSec 2 -UseBasicParsing).Content | ConvertFrom-Json
+                  if ($pos.ok -eq $true -and $pos.audit_chain_ok -eq $true) {
+                    $ok = $true
+                    break
+                  }
+                }
+              } catch {}
+            }
+            if (-not $ok) {
+              if (Test-Path $outLog) { Write-Host "=== STDOUT ==="; Get-Content $outLog }
+              if (Test-Path $errLog) { Write-Host "=== STDERR ==="; Get-Content $errLog }
+              throw "Clean-directory packaged launch verification failed."
+            }
+            Write-Host "Clean-directory packaged runtime verification PASSED."
+          } finally {
+            if ($proc -and -not $proc.HasExited) { Stop-Process -Id $proc.Id -Force }
+          }
 
       - name: Generate build provenance attestation
         uses: actions/attest-build-provenance@v2
@@ -128,25 +227,44 @@ jobs:
             SHA256SUMS.txt
             PROVENANCE.json
 
-      - name: Publish or update GitHub Release
+      - name: Publish GitHub Release and verify uploaded assets
         env:
           GH_TOKEN: ${{ github.token }}
+          EXPECTED_ZIP_SHA: ${{ steps.pkg.outputs.zip_sha256 }}
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           $tag = "${{ github.ref_name }}"
+          $zip = "Echelon-$tag-win64.zip"
           gh release view $tag 2>$null | Out-Null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag "Echelon-$tag-win64.zip" "SHA256SUMS.txt" "PROVENANCE.json" --clobber
-            if ($LASTEXITCODE -ne 0) { throw "gh release upload failed" }
-            if (Test-Path "RELEASE_NOTES_$tag.md") {
-              gh release edit $tag --notes-file "RELEASE_NOTES_$tag.md"
-              if ($LASTEXITCODE -ne 0) { throw "gh release edit failed" }
+            if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+              gh release upload $tag $zip "SHA256SUMS.txt" "PROVENANCE.json" --clobber
+              if ($LASTEXITCODE -ne 0) { throw "gh release upload failed" }
+            } else {
+              throw "Release $tag already exists; refusing to overwrite existing release on tag push."
             }
           } else {
             if (Test-Path "RELEASE_NOTES_$tag.md") {
-              gh release create $tag "Echelon-$tag-win64.zip" "SHA256SUMS.txt" "PROVENANCE.json" --title "Echelon $tag" --notes-file "RELEASE_NOTES_$tag.md"
+              gh release create $tag $zip "SHA256SUMS.txt" "PROVENANCE.json" --title "Echelon $tag" --notes-file "RELEASE_NOTES_$tag.md"
             } else {
-              gh release create $tag "Echelon-$tag-win64.zip" "SHA256SUMS.txt" "PROVENANCE.json" --title "Echelon $tag" --generate-notes
+              gh release create $tag $zip "SHA256SUMS.txt" "PROVENANCE.json" --title "Echelon $tag" --generate-notes
             }
             if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
           }
+
+          # Re-download published assets and verify SHA-256 against build output & SHA256SUMS.txt
+          $verifyDir = Join-Path $env:RUNNER_TEMP "echelon_release_verify"
+          if (Test-Path $verifyDir) { Remove-Item -Recurse -Force $verifyDir }
+          New-Item -ItemType Directory -Force -Path $verifyDir | Out-Null
+          gh release download $tag -D $verifyDir
+          if ($LASTEXITCODE -ne 0) { throw "gh release download failed" }
+          $dlZipHash = (Get-FileHash (Join-Path $verifyDir $zip) -Algorithm SHA256).Hash.ToLower()
+          if ($dlZipHash -ne $env:EXPECTED_ZIP_SHA) {
+            throw "Uploaded archive SHA-256 mismatch! Expected $($env:EXPECTED_ZIP_SHA), downloaded $dlZipHash"
+          }
+          $sumsText = Get-Content (Join-Path $verifyDir "SHA256SUMS.txt") -Raw
+          if ($sumsText -notmatch $dlZipHash) {
+            throw "Downloaded SHA256SUMS.txt does not contain verified zip digest $dlZipHash"
+          }
+          Write-Host "Post-upload verification PASSED for $tag ($dlZipHash)"

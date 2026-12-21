@@ -170,5 +170,5 @@ fn test_v2_2_all_10_tactile_motion_patterns_and_i18n_parity() {
     assert!(html.contains("data-proto=\"anytls\""));
     assert!(html.contains("data-proto=\"amneziawg\""));
     assert!(html.contains("id=\"forensicsCard\""));
-    assert!(html.contains("<title>Echelon v3.2.0</title>"));
+    assert!(html.contains("<title>Echelon v3.2.1</title>"));
 }

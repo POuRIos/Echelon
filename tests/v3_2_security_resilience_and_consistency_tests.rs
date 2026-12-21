@@ -169,7 +169,7 @@ async fn v3_2_local_api_csrf_host_port_and_cors_hardening() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(body["version"], "3.2.0");
+    assert_eq!(body["version"], "3.2.1");
     assert_eq!(body["csrf_token_active"], true);
     assert_eq!(body["exact_port_cors"], true);
     assert_eq!(body["ssrf_dns_pinning"], true);
@@ -200,6 +200,7 @@ fn v3_2_ssrf_url_proxy_and_payload_hardening() {
 
     assert!(validate_local_proxy_url("http://127.0.0.1:17890").is_ok());
     assert!(validate_local_proxy_url("socks5://127.0.0.1:1080").is_ok());
+    assert!(validate_local_proxy_url("socks5h://127.0.0.1:1080").is_err());
     assert!(validate_local_proxy_url("http://10.0.0.5:8080").is_err());
     assert!(validate_local_proxy_url("ftp://127.0.0.1:21").is_err());
 
@@ -260,13 +261,13 @@ fn v3_2_documentation_and_version_consistency() {
     let arch = include_str!("../ARCHITECTURE.md");
     let bench = include_str!("../BENCHMARKS.md");
     let changelog = include_str!("../CHANGELOG.md");
-    let notes = include_str!("../RELEASE_NOTES_v3.2.0.md");
+    let notes = include_str!("../RELEASE_NOTES_v3.2.1.md");
 
-    assert!(cargo.contains("version = \"3.2.0\""));
-    assert!(rc.contains("3,2,0,0"));
-    assert!(manifest.contains("version=\"3.2.0.0\""));
-    assert!(html.contains("<title>Echelon v3.2.0</title>"));
-    assert_eq!(html.matches("v3.2.0").count(), 3);
+    assert!(cargo.contains("version = \"3.2.1\""));
+    assert!(rc.contains("3,2,1,0"));
+    assert!(manifest.contains("version=\"3.2.1.0\""));
+    assert!(html.contains("<title>Echelon v3.2.1</title>"));
+    assert_eq!(html.matches("v3.2.1").count(), 3);
 
     for (name, doc) in [
         ("SECURITY.md", security),
@@ -274,9 +275,9 @@ fn v3_2_documentation_and_version_consistency() {
         ("ARCHITECTURE.md", arch),
         ("BENCHMARKS.md", bench),
         ("CHANGELOG.md", changelog),
-        ("RELEASE_NOTES_v3.2.0.md", notes),
+        ("RELEASE_NOTES_v3.2.1.md", notes),
     ] {
-        assert!(doc.contains("3.2.0"), "{name} missing 3.2.0");
+        assert!(doc.contains("3.2.1"), "{name} missing 3.2.1");
         let lower = doc.to_ascii_lowercase();
         assert!(!lower.contains("pattng"), "{name} contains pattng");
         assert!(!lower.contains("freesocks"), "{name} contains freesocks");
@@ -337,7 +338,7 @@ fn test_v3_2_full_english_ui_parity_and_device_agnostic_docs() {
         ("ARCHITECTURE.md", include_str!("../ARCHITECTURE.md")),
         ("CHANGELOG.md", include_str!("../CHANGELOG.md")),
         ("CONTRIBUTING.md", include_str!("../CONTRIBUTING.md")),
-        ("RELEASE_NOTES_v3.2.0.md", include_str!("../RELEASE_NOTES_v3.2.0.md")),
+        ("RELEASE_NOTES_v3.2.1.md", include_str!("../RELEASE_NOTES_v3.2.1.md")),
     ] {
         for needle in forbidden_hw {
             assert!(
@@ -346,5 +347,5 @@ fn test_v3_2_full_english_ui_parity_and_device_agnostic_docs() {
             );
         }
     }
-    assert!(include_str!("../README.md").contains("Echelon-v3.2.0-win64.zip"));
+    assert!(include_str!("../README.md").contains("Echelon-v3.2.1-win64.zip"));
 }

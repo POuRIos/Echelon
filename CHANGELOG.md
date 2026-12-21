@@ -4,6 +4,25 @@ All notable changes to **Echelon** are documented in this file. Format follows [
 
 ---
 
+## [3.2.1] - 2026-12-21
+
+### Fixed (P0 — Release Blocking)
+- **CI Health Smoke Test (`.github/workflows/ci.yml`):** Validates actual `/health` schema (`HTTP 200`, `ok == true`, `app == "Echelon"`, `version == Cargo.toml`), captures stdout/stderr logs, adds a negative mismatched `Host` port test (`HTTP 403`), and enforces an exact `#[ignore]` gate (`bench_echelon_suite` only).
+- **Release Packaging & `WebView2Loader.dll` Discovery (`.github/workflows/release.yml`):** Replaced wildcard `Get-ChildItem` discovery with non-wildcard multi-root lookup (`target\release\build`, `target`, Cargo registry `src`), added PE x64 header checks, clean-directory archive extraction & runtime `/health` + `/api/security/posture` smoke test, `actions/attest-build-provenance@v2`, non-destructive `v3.2.1` release publishing, and post-upload SHA-256 verification.
+
+### Security (P1)
+- **Fail-Closed DNS & Client-Pinned Proxy Fetch (`src/lantern/mod.rs`, `src/vpn.rs`, `src/server.rs`):** DNS timeout/error/empty results now fail closed on every hop (direct and proxied). Explicitly rejects `socks5h://`; `socks5://` sends client-pinned numeric IPs (`ATYP=0x01`/`0x04`); `http://` proxy pins `http://` targets to numeric IPs with preserved `Host` header and fails closed for `https://hostname` CONNECT.
+- **Mandatory Win32 DACL Enforcement (`src/win_native.rs`, `src/storage.rs`, `src/vpn.rs`):** Added `verify_path_restricted_to_current_user` (checks `SE_DACL_PROTECTED` and every ACE SID) and `restrict_and_verify_path_to_current_user`; removed all ignored `let _ =` DACL calls on sensitive files/temps.
+- **Independent Proxy Field Recovery (`ProxyGuardRecord` v3):** Tracks `applied_proxy_enable`, `applied_proxy_server`, and `applied_proxy_override` independently via `compute_proxy_restore_plan` / `apply_proxy_restore_plan` so user edits to `ProxyOverride` are never overwritten.
+- **Unambiguous Process Recovery States (`src/win_native.rs`):** Splits `ProcessNotFound` from `AccessDenied` / `OpenFailed` / `InspectFailed` / `TerminationTimedOut` / `TerminationUnverified`, validates `WaitForSingleObject` + `GetExitCodeProcess`, and preserves `proxy_guard.json` and runtime configs when process status is unresolved.
+- **Eliminated Audit HMAC Downgrade (`src/storage.rs`):** `try_append_audit` fails closed without writing hash-only entries when `audit_hmac.key` is corrupted/unreadable/missing-with-history; invalid key rings are never auto-replaced; unsigned entries after HMAC entries fail verification.
+
+### Changed & Tested (P2)
+- Replaced custom SHA-256/HMAC-SHA256 in `src/security.rs` with audited RustCrypto `sha2 = "0.10"`, `hmac = "0.12"`, and `subtle = "2"` (`ConstantTimeEq`).
+- Added comprehensive behavioral regression suite `tests/v3_2_1_security_and_packaging_tests.rs` (`25 / 25` targets).
+
+---
+
 ## [3.2.0] - 2026-12-20
 
 ### Security

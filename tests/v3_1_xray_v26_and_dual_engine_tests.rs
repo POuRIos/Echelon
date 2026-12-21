@@ -11,14 +11,14 @@ use serde_json::{json, Value};
 #[test]
 fn v3_1_version_alignment_and_ui_markers() {
     let cargo = include_str!("../Cargo.toml");
-    assert!(cargo.contains("version = \"3.2.0\""));
+    assert!(cargo.contains("version = \"3.2.1\""));
     let rc = include_str!("../assets/app.rc");
-    assert!(rc.contains("3,2,0,0"));
+    assert!(rc.contains("3,2,1,0"));
     let manifest = include_str!("../assets/app.manifest");
-    assert!(manifest.contains("version=\"3.2.0.0\""));
+    assert!(manifest.contains("version=\"3.2.1.0\""));
     let html = include_str!("../src/ui/index.html");
-    assert!(html.contains("<title>Echelon v3.2.0</title>"));
-    assert_eq!(html.matches("v3.2.0").count(), 3);
+    assert!(html.contains("<title>Echelon v3.2.1</title>"));
+    assert_eq!(html.matches("v3.2.1").count(), 3);
     for marker in [
         "id=\"vpnEngineSeg\"",
         "data-vengine=\"xray\"",
